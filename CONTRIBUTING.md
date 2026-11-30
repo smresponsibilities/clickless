@@ -87,3 +87,13 @@ A running executable may lock its target directory. Prefer a separate `--target-
 - One behavior change per commit.
 - Report red/green, gates, native evidence, and unverified platforms.
 - Never describe compilation as native support.
+
+## Start here as a new contributor
+
+Browse the [open issues](https://github.com/smresponsibilities/clickless/issues) and check for existing work before proposing a change. Useful small contributions include correcting configuration documentation, adding focused core regression tests, and reporting reproducible platform-specific bugs. If a task references an internal ticket or a workspace file you cannot access, ask the maintainer before starting rather than inventing its requirements.
+
+Fork the repository and work on a branch from `main`. For a bug report, include Clickless version, OS/version, display backend (X11 or Wayland on Linux), display scaling, relevant bindings, expected and actual behavior, and the smallest reproduction. Remove private paths, logs or input content before posting. Test native hooks only on a machine where you can recover control; keep the existing safety and cleanup rules above.
+
+For documentation-only changes, verify the commands and links you edit and state that runtime checks were not applicable. For code changes, follow the gates and native checks above; never mark an untested platform as verified. If a required check is unavailable, state that explicitly.
+
+Keep each PR narrowly scoped. Disclose material AI assistance, review every changed line, and avoid generated filler, speculative fixes, unnecessary rewrites and fabricated evidence. Contributions are under the project's MIT OR Apache-2.0 license terms. Obtain owner approval before committing or pushing changes to the owner's repository; use your own fork for proposed contributions.
