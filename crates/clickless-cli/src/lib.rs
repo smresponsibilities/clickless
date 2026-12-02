@@ -260,6 +260,8 @@ fn run_with_mode(gui: bool) -> Result<(), String> {
             motion,
         );
         hook.sm_mut().set_hold_ms(config.settings.hold_ms);
+        hook.sm_mut()
+            .set_shift_tap_grid(config.settings.shift_tap_grid);
         // Ticket 048: enumerate every monitor, not just the main display, so the
         // grid can follow the pointer onto a second screen and survive a display
         // change. Falls back to the main display when enumeration reports
@@ -399,6 +401,8 @@ fn run_with_mode(gui: bool) -> Result<(), String> {
             motion,
         );
         hook.sm_mut().set_hold_ms(config.settings.hold_ms);
+        hook.sm_mut()
+            .set_shift_tap_grid(config.settings.shift_tap_grid);
         hook.set_scroll_step(config.settings.scroll_step);
         enable_grid_runtime(hook.sm_mut(), display, cursor, config.grid.clone(), gui);
         match clickless_platform::linux::overlay::LinuxOverlay::new() {
@@ -497,6 +501,8 @@ fn run_with_mode(gui: bool) -> Result<(), String> {
                                                 next.settings.hold_ms,
                                                 next.settings.scroll_step,
                                             )?;
+                                            hook.sm_mut()
+                                                .set_shift_tap_grid(next.settings.shift_tap_grid);
                                             hook.set_paused(!next.enabled || window.focused)?;
                                             hook.set_overlay(Box::new(
                                                 overlay.with_theme(next.theme.to_overlay_theme()),
@@ -590,6 +596,8 @@ fn run_with_mode(gui: bool) -> Result<(), String> {
             motion,
         );
         hook.sm_mut().set_hold_ms(config.settings.hold_ms);
+        hook.sm_mut()
+            .set_shift_tap_grid(config.settings.shift_tap_grid);
         hook.set_scroll_step(config.settings.scroll_step);
         enable_grid_runtime(hook.sm_mut(), display, cursor, config.grid.clone(), gui);
         match clickless_platform::macos::overlay::MacosOverlay::new() {
@@ -688,6 +696,8 @@ fn run_with_mode(gui: bool) -> Result<(), String> {
                                                 next.settings.hold_ms,
                                                 next.settings.scroll_step,
                                             )?;
+                                            hook.sm_mut()
+                                                .set_shift_tap_grid(next.settings.shift_tap_grid);
                                             hook.set_paused(!next.enabled || window.focused)?;
                                             hook.set_overlay(Box::new(
                                                 overlay.with_theme(next.theme.to_overlay_theme()),

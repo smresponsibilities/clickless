@@ -410,6 +410,7 @@ pub struct StateMachine {
     /// Count of invalid printable presses swallowed while Grid owns input.
     /// Renderers can flash on change; geometry never changes for feedback.
     invalid_presses: u64,
+    shift_tap_grid: bool,
 }
 
 impl StateMachine {
@@ -447,6 +448,7 @@ impl StateMachine {
             mult_pct: 100,
             paused: false,
             invalid_presses: 0,
+            shift_tap_grid: true,
         }
     }
 
@@ -616,6 +618,18 @@ impl StateMachine {
         self.hold_ms
     }
 
+    pub fn set_shift_tap_grid(&mut self, enabled: bool) {
+        self.shift_tap_grid = enabled;
+        if !enabled {
+            self.shift_tap_pressed_at = None;
+            self.shift_tap_interrupted = false;
+        }
+    }
+
+    pub fn shift_tap_grid(&self) -> bool {
+        self.shift_tap_grid
+    }
+
     /// Event entry point for existing callers: returns only the action.
     pub fn on_event(&mut self, event: KeyEvent, now_ms: u64) -> Option<Action> {
         self.on_event_outcome(event, now_ms).action
@@ -645,7 +659,8 @@ impl StateMachine {
             self.free_key_tap_interrupted = true;
         }
 
-        if event.key == LogicalKey::ShiftLeft
+        if self.shift_tap_grid
+            && event.key == LogicalKey::ShiftLeft
             && leader != LogicalKey::ShiftLeft
             && matches!(self.layer, Layer::Initial | Layer::Grid)
         {
@@ -1324,6 +1339,15 @@ mod tests {
         sm.on_event(press(ShiftLeft), 200);
         sm.on_event(press(A), 250);
         sm.on_event(release(ShiftLeft), 300);
+        assert_eq!(sm.layer(), Layer::Initial);
+    }
+
+    #[test]
+    fn t78b_shift_tap_grid_disabled_leaves_shift_tap_in_initial() {
+        let mut sm = grid_machine();
+        sm.set_shift_tap_grid(false);
+        assert_eq!(sm.on_event_outcome(press(ShiftLeft), 0), Outcome::PASS);
+        assert_eq!(sm.on_event_outcome(release(ShiftLeft), 100), Outcome::PASS);
         assert_eq!(sm.layer(), Layer::Initial);
     }
 

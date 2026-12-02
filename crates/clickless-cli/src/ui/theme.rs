@@ -23,7 +23,7 @@ impl Palette {
             ]
         } else {
             [
-                0xfafafc, 0xf0f0f4, 0xffffff, 0x252630, 0x5b5d6b, 0xd4d5df, 0xe6e1f4, 0x66529b,
+                0xfafafc, 0xf0f0f4, 0xffffff, 0x252630, 0x5b5d6b, 0xc0c4d2, 0xe6e1f4, 0x66529b,
                 0xb42336,
             ]
         };
@@ -79,4 +79,6 @@ pub fn apply(dark: bool, window: Option<&mut Window>, cx: &mut App) {
     theme.button_primary_active = p.accent;
     theme.button_primary_foreground = p.rail;
     Theme::sync_base(cx);
+    #[cfg(windows)]
+    clickless_platform::windows::window_style::set_current_process_dark_mode(dark);
 }

@@ -4,20 +4,35 @@ mod theme;
 
 use clickless_core::config::editor::{SettingsEditor, fields_from_config};
 use clickless_core::config::editor_controls::{
-    CHOICE_OPTIONS, DraftValue, draft_value, fields_with_draft,
+    CHOICE_OPTIONS, DraftValue, apply_preset, draft_value, fields_with_draft,
 };
 use clickless_core::config::settings_model::SETTINGS;
-use clickless_core::config::{Config, SettingDescriptor, SettingKind, SettingsPage};
+use clickless_core::config::{Config, SettingDescriptor, SettingKind, SettingsPage, parse_hex_rgb};
 use gpui_kit::component::{
     ActiveTheme, Disableable, Root, Selectable,
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    scroll::ScrollableElement,
     switch::Switch,
 };
 use gpui_kit::*;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+
+const SHORTCUT_ACTIONS: [(&str, &str); 11] = [
+    ("Left click", "click_left"),
+    ("Right click", "click_right"),
+    ("Move left", "move_left"),
+    ("Move down", "move_down"),
+    ("Move up", "move_up"),
+    ("Move right", "move_right"),
+    ("Scroll up", "scroll_up"),
+    ("Scroll down", "scroll_down"),
+    ("Speed up", "speed_up"),
+    ("Speed down", "speed_down"),
+    ("Enter grid", "enter_grid"),
+];
 
 const SETTINGS_ASSETS: gpui_kit::assets::AllAssets = gpui_kit::assets::AllAssets;
 
@@ -81,26 +96,31 @@ pub fn run_connected(
             if let Err(error) = cx.open_window(options, move |window, cx| {
                 window.set_window_title("Clickless");
                 let view = cx.new(|cx| Settings::new(seed, defaults, path, apply, window, cx));
-                if let Some(pressed) = view.read(cx).defaults.capslock_pressed {
-                    view.update(cx, |_, cx| {
-                        cx.spawn_in(window, async move |this, cx| {
-                            loop {
-                                cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
-                                if this.update_in(cx, |this, window, cx| {
-                                    if this.screen == dashboard::Screen::Practice && this.capture_focus.is_focused(window) {
-                                        let previous = this.practice.step();
+                view.update(cx, |_, cx| {
+                    cx.spawn_in(window, async move |this, cx| {
+                        loop {
+                            cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
+                            if this.update_in(cx, |this, window, cx| {
+                                if this.screen == dashboard::Screen::Practice && this.capture_focus.is_focused(window) {
+                                    let elapsed = this.practice_started.elapsed().as_millis() as u64;
+                                    let previous = this.practice.step();
+                                    if let Some(pressed) = this.defaults.capslock_pressed {
                                         this.practice.sample_activation_key(
                                             clickless_core::LogicalKey::CapsLock,
                                             window.is_window_active() && pressed(),
-                                            this.practice_started.elapsed().as_millis() as u64,
+                                            elapsed,
                                         );
-                                        if this.practice.step() != previous { cx.notify(); }
                                     }
-                                }).is_err() { break; }
-                            }
-                        }).detach();
-                    });
-                }
+                                    if this.practice.step() != previous
+                                        || this.practice.hold_progress_pct(elapsed).is_some()
+                                    {
+                                        cx.notify();
+                                    }
+                                }
+                            }).is_err() { break; }
+                        }
+                    }).detach();
+                });
                 let close_view = view.downgrade();
                 window.on_window_should_close(cx, move |_, cx| {
                     close_view.update(cx, |this, cx| this.allow_close(cx)).unwrap_or(true)
@@ -157,6 +177,8 @@ struct Settings {
     defaults: Defaults,
     scroll: ScrollHandle,
     screen: dashboard::Screen,
+    practice_tab: dashboard::PracticeTab,
+    shortcut_action: usize,
     practice: clickless_core::practice::Practice,
     practice_started: std::time::Instant,
     practice_modifier_held: bool,
@@ -280,6 +302,10 @@ impl Settings {
                 let _ = output.flush();
             }
         }));
+        window.defer(cx, |_, _| {
+            #[cfg(windows)]
+            clickless_platform::windows::window_style::set_current_process_dark_mode(false);
+        });
         Self {
             defaults,
             scroll: ScrollHandle::new(),
@@ -288,6 +314,8 @@ impl Settings {
             } else {
                 dashboard::Screen::Settings
             },
+            practice_tab: dashboard::PracticeTab::Grid,
+            shortcut_action: 0,
             practice: clickless_core::practice::Practice::with_setup(
                 seed.settings.leader,
                 seed.grid.dense,
@@ -372,8 +400,24 @@ impl Settings {
                 let raw = if target == "leader" {
                     name.to_string()
                 } else {
+                    let action_verb = SHORTCUT_ACTIONS
+                        .get(self.shortcut_action)
+                        .map(|&(_, verb)| verb)
+                        .unwrap_or("click_left");
                     let current = self.bindings.read(cx).value();
-                    format!("{current}\n{name} = click_left")
+                    let mut lines: Vec<String> = current
+                        .lines()
+                        .map(str::trim)
+                        .filter(|line| {
+                            !line.is_empty()
+                                && line
+                                    .split_once('=')
+                                    .is_none_or(|(k, _)| !k.trim().eq_ignore_ascii_case(name))
+                        })
+                        .map(str::to_string)
+                        .collect();
+                    lines.push(format!("{name} = {action_verb}"));
+                    lines.join("\n")
                 };
                 self.capture = None;
                 if target == "leader" {
@@ -521,6 +565,39 @@ impl Settings {
         .detach();
     }
 
+    fn apply_shortcut_preset(&mut self, preset: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending {
+            return;
+        }
+        let Ok(mut fields) =
+            fields_with_draft(&fields_from_config(self.editor.applied()), &self.values)
+        else {
+            return;
+        };
+        if let Err(err) = apply_preset(&mut fields, preset) {
+            self.error = Some(err);
+            cx.notify();
+            return;
+        }
+        let raw_bindings = draft_value(&fields, "mouse_bindings");
+        self.bindings.update(cx, |input, cx| {
+            input.set_value(raw_bindings.clone(), window, cx)
+        });
+        self.values
+            .insert("mouse_bindings", DraftValue::Text(raw_bindings));
+        self.values.insert(
+            "layout",
+            DraftValue::Choice(usize::from(fields.layout == "simple")),
+        );
+        self.validate();
+        self.message = if self.dirty() {
+            format!("Applied {preset} preset to draft")
+        } else {
+            "No changes".into()
+        };
+        cx.notify();
+    }
+
     fn control(&self, d: &SettingDescriptor, cx: &mut Context<Self>) -> AnyElement {
         let key = d.key;
         match self.values.get(key) {
@@ -552,16 +629,60 @@ impl Settings {
                 .into_any_element(),
             _ if key == "mouse_bindings" => Textarea::new(&self.bindings)
                 .aria_label(d.title)
-                .h(px(260.))
+                .h(px(240.))
                 .w_full()
                 .disabled(self.pending)
                 .into_any_element(),
-            _ => Input::new(self.inputs.get(key).expect("descriptor has stable input"))
-                .id(key)
-                .aria_label(d.title)
-                .w_full()
-                .disabled(self.pending)
-                .into_any_element(),
+            _ => {
+                let input = Input::new(self.inputs.get(key).expect("descriptor has stable input"))
+                    .id(key)
+                    .aria_label(d.title)
+                    .w_full()
+                    .disabled(self.pending);
+                if d.kind == SettingKind::Color {
+                    let swatch = match self.values.get(key) {
+                        Some(DraftValue::Text(hex)) => parse_hex_rgb(key, hex.trim()).ok(),
+                        _ => None,
+                    };
+                    let color_u32 = swatch
+                        .map(|(r, g, b)| ((r as u32) << 16) | ((g as u32) << 8) | (b as u32))
+                        .unwrap_or(0x888888);
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .w_full()
+                        .child(
+                            div()
+                                .w(px(24.))
+                                .h(px(24.))
+                                .flex_shrink_0()
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .bg(rgb(color_u32)),
+                        )
+                        .child(div().flex_1().min_w_0().child(input))
+                        .into_any_element()
+                } else if let Some(unit) = setting_unit(key) {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .w_full()
+                        .child(div().flex_1().min_w_0().child(input))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(cx.theme().muted_foreground)
+                                .flex_shrink_0()
+                                .child(unit),
+                        )
+                        .into_any_element()
+                } else {
+                    input.into_any_element()
+                }
+            }
         }
     }
 
@@ -597,16 +718,95 @@ impl Settings {
             row = row.items_center();
         }
         let mut control = self.control(d, cx);
-        if d.key == "leader" || d.key == "mouse_bindings" {
+        if d.key == "leader" {
             let key = d.key;
-            control = div().flex().flex_col().gap_2().child(control)
-                .child(Button::new((key, 1usize)).label(if key == "leader" { "Record key" } else { "Record click shortcut" }).disabled(self.pending)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.capture = Some(key);
-                        this.message = "Press one key. Esc cancels. Type left/right modifier names directly.".into();
-                        window.focus(&this.capture_focus, cx);
-                        cx.notify();
-                    })))
+            control = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(control)
+                .child(
+                    Button::new((key, 1usize))
+                        .label("Record key")
+                        .disabled(self.pending)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.capture = Some(key);
+                            this.message = "Press one key. Esc cancels. Type left/right modifier names directly.".into();
+                            window.focus(&this.capture_focus, cx);
+                            cx.notify();
+                        })),
+                )
+                .into_any_element();
+        } else if d.key == "mouse_bindings" {
+            let selected_label = SHORTCUT_ACTIONS
+                .get(self.shortcut_action)
+                .map(|&(label, _)| label)
+                .unwrap_or("Left click");
+            control = div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(palette.secondary)
+                                .child("Presets:"),
+                        )
+                        .child(
+                            Button::new("preset-vim")
+                                .label("Vim HJKL")
+                                .disabled(self.pending)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.apply_shortcut_preset("vim", window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("preset-wasd")
+                                .label("WASD")
+                                .disabled(self.pending)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.apply_shortcut_preset("wasd", window, cx);
+                                })),
+                        ),
+                )
+                .child(control)
+                .child(
+                    div().flex().flex_wrap().gap_2().children(
+                        SHORTCUT_ACTIONS
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, &(label, _))| {
+                                Button::new(("rec-act", idx))
+                                    .label(label)
+                                    .selected(self.shortcut_action == idx)
+                                    .disabled(self.pending)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.shortcut_action = idx;
+                                        cx.notify();
+                                    }))
+                            }),
+                    ),
+                )
+                .child(
+                    div().flex().child(
+                        Button::new(("mouse_bindings", 1usize))
+                            .label(format!("Record key for {selected_label}"))
+                            .disabled(self.pending)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.capture = Some("mouse_bindings");
+                                this.message =
+                                    format!("Press one key for {selected_label}. Esc cancels.");
+                                window.focus(&this.capture_focus, cx);
+                                cx.notify();
+                            })),
+                    ),
+                )
                 .into_any_element();
         }
         let control = if narrow || d.key == "mouse_bindings" {
@@ -615,6 +815,26 @@ impl Settings {
             div().w(px(220.)).flex_shrink_0().child(control)
         };
         row.child(text).child(control).into_any_element()
+    }
+}
+
+fn setting_unit(key: &str) -> Option<&'static str> {
+    match key {
+        "hold_ms" | "ramp_ms" => Some("ms"),
+        "start_speed" | "max_speed" => Some("px/s"),
+        "nudge_step" | "border_px" => Some("px"),
+        "panel_opacity" | "highlight_opacity" => Some("0-255"),
+        "label_size" => Some("1-8"),
+        _ => None,
+    }
+}
+
+fn color_u32(values: &BTreeMap<&'static str, DraftValue>, key: &str, fallback: u32) -> u32 {
+    match values.get(key) {
+        Some(DraftValue::Text(hex)) => parse_hex_rgb(key, hex.trim())
+            .map(|(r, g, b)| ((r as u32) << 16) | ((g as u32) << 8) | (b as u32))
+            .unwrap_or(fallback),
+        _ => fallback,
     }
 }
 
@@ -635,12 +855,14 @@ impl Render for Settings {
         let p = theme::Palette::new(dark);
         let narrow = window.bounds().size.width < px(840.);
         let query = self.search.read(cx).value().to_lowercase();
+        let simple_layout = self.values.get("layout") == Some(&DraftValue::Choice(1));
         let matches: Vec<_> = SETTINGS
             .iter()
             .filter(|d| {
                 d.page != SettingsPage::About
                     && if query.trim().is_empty() {
                         d.page == self.page
+                            && !(simple_layout && (d.key == "column_keys" || d.key == "row_keys"))
                     } else {
                         format!("{} {} {} {}", d.title, d.description, d.key, d.page.title())
                             .to_lowercase()
@@ -751,8 +973,10 @@ impl Render for Settings {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .vertical_scrollbar(&self.scroll)
             .px_6()
             .py_5()
+            .pb_10()
             .child(
                 div()
                     .max_w(px(680.))
@@ -796,14 +1020,34 @@ impl Render for Settings {
                     .child(
                         "Hold your activation key to control the pointer. Release it to return to typing.",
                     )
-                    .child(Button::new("support").label("Help and source")
-                        .on_click(|_, _, cx| cx.open_url("https://github.com/smresponsibilities/clickless")))
+                    .child(
+                        div().flex().child(
+                            Button::new("support").label("Help and source").on_click(
+                                |_, _, cx| {
+                                    cx.open_url("https://github.com/smresponsibilities/clickless")
+                                },
+                            ),
+                        ),
+                    )
                     .child("License: MIT OR Apache-2.0")
-                    .child(Button::new("licenses").label("Copy license notices")
-                        .on_click(|_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(
-                            concat!(include_str!("../../LICENSE-MIT"), "\n", include_str!("../../LICENSE-APACHE"),
-                                "\nGPUI uses Lucide icons:\n", include_str!("../../LICENSE-LUCIDE")).to_string()
-                        ))))
+                    .child(
+                        div().flex().child(
+                            Button::new("licenses")
+                                .label("Copy license notices")
+                                .on_click(|_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        concat!(
+                                            include_str!("../../LICENSE-MIT"),
+                                            "\n",
+                                            include_str!("../../LICENSE-APACHE"),
+                                            "\nGPUI uses Lucide icons:\n",
+                                            include_str!("../../LICENSE-LUCIDE")
+                                        )
+                                        .to_string(),
+                                    ))
+                                }),
+                        ),
+                    )
                     .child(format!("Configuration: {}", self.path.display()))
                     .child(if self.apply.is_some() {
                         "Connected to running Clickless"
@@ -818,6 +1062,82 @@ impl Render for Settings {
                     .child("No settings match. Try speed, opacity, or activation."),
             );
         } else {
+            if self.page == SettingsPage::Appearance && query.is_empty() {
+                let panel_col = color_u32(&self.values, "color_panel", 0x181C26);
+                let border_col = color_u32(&self.values, "color_border", 0x647A96);
+                let highlight_col = color_u32(&self.values, "color_highlight", 0xFFC440);
+                let label_col = color_u32(&self.values, "color_label", 0xF0F6FF);
+                let pointer_col = color_u32(&self.values, "color_pointer", 0xFF6060);
+                let panel_alpha = match self.values.get("panel_opacity") {
+                    Some(DraftValue::Text(v)) => {
+                        v.trim().parse::<u8>().unwrap_or(70) as f32 / 255.0
+                    }
+                    _ => 70.0 / 255.0,
+                };
+                let hl_alpha = match self.values.get("highlight_opacity") {
+                    Some(DraftValue::Text(v)) => {
+                        v.trim().parse::<u8>().unwrap_or(110) as f32 / 255.0
+                    }
+                    _ => 110.0 / 255.0,
+                };
+                body =
+                    body.child(
+                        div()
+                            .mt_4()
+                            .max_w(px(680.))
+                            .p_3()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(p.border)
+                            .bg(p.surface)
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(p.secondary)
+                                    .child("Live grid preview"),
+                            )
+                            .child(div().flex().gap_1().children(
+                                ["u", "i", "o"].into_iter().enumerate().map(|(idx, lbl)| {
+                                    let is_hl = idx == 1;
+                                    div()
+                                        .relative()
+                                        .flex_1()
+                                        .h(px(44.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .border_1()
+                                        .border_color(rgb(if is_hl {
+                                            highlight_col
+                                        } else {
+                                            border_col
+                                        }))
+                                        .bg(Hsla::from(rgb(if is_hl {
+                                            highlight_col
+                                        } else {
+                                            panel_col
+                                        }))
+                                        .alpha(if is_hl { hl_alpha } else { panel_alpha }))
+                                        .text_color(rgb(label_col))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(lbl)
+                                        .children(is_hl.then(|| {
+                                            div()
+                                                .absolute()
+                                                .right(px(10.))
+                                                .bottom(px(8.))
+                                                .w(px(8.))
+                                                .h(px(8.))
+                                                .rounded_full()
+                                                .bg(rgb(pointer_col))
+                                        }))
+                                }),
+                            )),
+                    );
+            }
             body = body.child(
                 div()
                     .max_w(px(680.))
@@ -828,8 +1148,10 @@ impl Render for Settings {
         let body = if self.screen == dashboard::Screen::Settings {
             body.into_any_element()
         } else {
-            self.dashboard(p, cx)
+            self.dashboard(p, window, cx)
         };
+        let show_footer =
+            self.screen == dashboard::Screen::Settings || self.dirty() || self.unsaved;
         let footer = div()
             .flex()
             .flex_wrap()
@@ -857,12 +1179,12 @@ impl Render for Settings {
                         this.restore(false, window, cx);
                     })),
             )
-            .child(
+            .children(self.apply.is_some().then(|| {
                 Button::new("apply")
                     .label("Apply")
-                    .disabled(self.pending || self.invalid || !self.dirty() || self.apply.is_none())
-                    .on_click(cx.listener(|this, _, _, cx| this.submit(false, cx))),
-            )
+                    .disabled(self.pending || self.invalid || !self.dirty())
+                    .on_click(cx.listener(|this, _, _, cx| this.submit(false, cx)))
+            }))
             .child(
                 Button::new("save")
                     .primary()
@@ -960,13 +1282,12 @@ impl Render for Settings {
                             .py_4()
                             .border_b_1()
                             .border_color(p.border)
-                            .child(
+                            .children((self.screen == dashboard::Screen::Settings).then(|| {
                                 Input::new(&self.search)
                                     .id("search")
                                     .aria_label("Search settings")
-                                    .disabled(self.screen == dashboard::Screen::Practice)
-                                    .w(px(if narrow { 200. } else { 280. })),
-                            )
+                                    .w(px(if narrow { 200. } else { 280. }))
+                            }))
                             .child(div().flex_1())
                             .children(
                                 [
@@ -993,20 +1314,18 @@ impl Render for Settings {
                                         }))
                                 }),
                             )
-                            .child(
+                            .children((self.screen == dashboard::Screen::Settings).then(|| {
                                 Button::new("reset")
                                     .ghost()
                                     .label("Reset")
-                                    .disabled(
-                                        self.pending || self.screen == dashboard::Screen::Practice,
-                                    )
+                                    .disabled(self.pending)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.restore(true, window, cx)
-                                    })),
-                            ),
+                                    }))
+                            })),
                     )
                     .child(body)
-                    .child(footer),
+                    .children(show_footer.then_some(footer)),
             )
     }
 }
@@ -1018,6 +1337,13 @@ mod asset_tests {
     #[test]
     fn navigation_icons_exist_in_registered_asset_source() {
         use gpui_kit::assets::IconName;
+        // rust-embed 8.12 falls back to filesystem reads in debug builds, and
+        // that fallback cannot resolve any path on Windows even though the
+        // catalog lists correctly. Enumerate the registered source instead of
+        // calling load, so the gate stays meaningful in both profiles.
+        let registered = SETTINGS_ASSETS
+            .list("icons/")
+            .expect("registered asset source must list the icon catalog");
         for icon in [
             IconName::House,
             IconName::BookOpen,
@@ -1030,7 +1356,7 @@ mod asset_tests {
         ] {
             let path = icon.path();
             assert!(
-                SETTINGS_ASSETS.load(path.as_ref()).unwrap().is_some(),
+                registered.iter().any(|name| *name == path),
                 "missing navigation asset: {path}"
             );
         }

@@ -15,8 +15,8 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
-    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, ReleaseDC,
-    SelectObject,
+    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HBITMAP,
+    HDC, HGDIOBJ, ReleaseDC, SelectObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, RegisterClassW, SW_HIDE,
@@ -70,11 +70,31 @@ fn register_class() -> Result<(), String> {
     failure.clone().map_or(Ok(()), Err)
 }
 
+struct CachedSurface {
+    width: i32,
+    height: i32,
+    mem_dc: HDC,
+    dib: HBITMAP,
+    previous: HGDIOBJ,
+    bits: *mut u8,
+}
+
+impl Drop for CachedSurface {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.mem_dc, self.previous);
+            DeleteObject(self.dib as _);
+            DeleteDC(self.mem_dc);
+        }
+    }
+}
+
 /// Transparent, click-through, always-on-top overlay window.
 pub struct WindowsOverlay {
     hwnd: HWND,
     visible: bool,
     theme: OverlayTheme,
+    surface: Option<CachedSurface>,
 }
 
 // The window is created on the thread that runs the hook loop and Win32 delivers
@@ -114,6 +134,7 @@ impl WindowsOverlay {
             hwnd,
             visible: false,
             theme: OverlayTheme::default(),
+            surface: None,
         })
     }
 
@@ -127,6 +148,53 @@ impl WindowsOverlay {
         self.visible
     }
 
+    fn ensure_surface(
+        &mut self,
+        screen_dc: HDC,
+        width: i32,
+        height: i32,
+    ) -> Result<&CachedSurface, String> {
+        let needs_rebuild = self
+            .surface
+            .as_ref()
+            .is_none_or(|s| s.width != width || s.height != height);
+        if needs_rebuild {
+            self.surface = None;
+            unsafe {
+                let mem_dc = CreateCompatibleDC(screen_dc);
+                if mem_dc.is_null() {
+                    return Err("CreateCompatibleDC failed for the overlay window".to_string());
+                }
+                let mut header: BITMAPINFOHEADER = std::mem::zeroed();
+                header.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+                header.biWidth = width;
+                header.biHeight = -height; // top-down rows
+                header.biPlanes = 1;
+                header.biBitCount = 32;
+                header.biCompression = BI_RGB;
+                let mut info: BITMAPINFO = std::mem::zeroed();
+                info.bmiHeader = header;
+
+                let mut bits: *mut c_void = null_mut();
+                let dib = CreateDIBSection(mem_dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+                if dib.is_null() || bits.is_null() {
+                    DeleteDC(mem_dc);
+                    return Err("CreateDIBSection failed for the overlay window".to_string());
+                }
+                let previous = SelectObject(mem_dc, dib as _);
+                self.surface = Some(CachedSurface {
+                    width,
+                    height,
+                    mem_dc,
+                    dib,
+                    previous,
+                    bits: bits as *mut u8,
+                });
+            }
+        }
+        Ok(self.surface.as_ref().expect("surface initialized"))
+    }
+
     fn render(&mut self, frame: &OverlayFrame) -> Result<(), String> {
         let Some(target) = render_frame_with_theme(frame, &self.theme) else {
             return self.hide();
@@ -135,35 +203,19 @@ impl WindowsOverlay {
         let height = target.height as i32;
 
         unsafe {
+            let hwnd = self.hwnd;
             let screen_dc = GetDC(null_mut());
             if screen_dc.is_null() {
                 return Err("GetDC failed for the overlay window".to_string());
             }
-            let mem_dc = CreateCompatibleDC(screen_dc);
-            if mem_dc.is_null() {
-                ReleaseDC(null_mut(), screen_dc);
-                return Err("CreateCompatibleDC failed for the overlay window".to_string());
-            }
-
-            let mut header: BITMAPINFOHEADER = std::mem::zeroed();
-            header.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-            header.biWidth = width;
-            header.biHeight = -height; // top-down rows
-            header.biPlanes = 1;
-            header.biBitCount = 32;
-            header.biCompression = BI_RGB;
-            let mut info: BITMAPINFO = std::mem::zeroed();
-            info.bmiHeader = header;
-
-            let mut bits: *mut c_void = null_mut();
-            let dib = CreateDIBSection(mem_dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-            if dib.is_null() || bits.is_null() {
-                DeleteDC(mem_dc);
-                ReleaseDC(null_mut(), screen_dc);
-                return Err("CreateDIBSection failed for the overlay window".to_string());
-            }
-            let previous = SelectObject(mem_dc, dib);
-            let buffer = std::slice::from_raw_parts_mut(bits as *mut u8, target.pixels.len());
+            let surface = match self.ensure_surface(screen_dc, width, height) {
+                Ok(surface) => surface,
+                Err(err) => {
+                    ReleaseDC(null_mut(), screen_dc);
+                    return Err(err);
+                }
+            };
+            let buffer = std::slice::from_raw_parts_mut(surface.bits, target.pixels.len());
             buffer.copy_from_slice(&target.pixels);
 
             let destination = POINT {
@@ -183,7 +235,7 @@ impl WindowsOverlay {
             };
 
             SetWindowPos(
-                self.hwnd,
+                hwnd,
                 HWND_TOPMOST,
                 destination.x,
                 destination.y,
@@ -192,20 +244,17 @@ impl WindowsOverlay {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
             let updated = UpdateLayeredWindow(
-                self.hwnd,
+                hwnd,
                 screen_dc,
                 &destination,
                 &size,
-                mem_dc,
+                surface.mem_dc,
                 &source,
                 0,
                 &blend,
                 ULW_ALPHA,
             );
 
-            SelectObject(mem_dc, previous);
-            DeleteObject(dib);
-            DeleteDC(mem_dc);
             ReleaseDC(null_mut(), screen_dc);
 
             if updated == 0 {

@@ -44,6 +44,7 @@ pub fn draft_value(fields: &Fields, key: &str) -> String {
         "nudge_step" => fields.nudge_step_px.clone(),
         "drag_after_select" => on_off(fields.drag_after_select),
         "auto_free_mode" => on_off(fields.auto_free_mode),
+        "shift_tap_grid" => on_off(fields.shift_tap_grid),
         "panel_opacity" => fields.panel_opacity.clone(),
         "color_border" => fields.border.clone(),
         "border_px" => fields.border_px.clone(),
@@ -124,6 +125,7 @@ pub fn fields_with_draft(
             }
             ("drag_after_select", DraftValue::Flag(on)) => fields.drag_after_select = *on,
             ("auto_free_mode", DraftValue::Flag(on)) => fields.auto_free_mode = *on,
+            ("shift_tap_grid", DraftValue::Flag(on)) => fields.shift_tap_grid = *on,
             ("panel_opacity", DraftValue::Text(text)) => {
                 fields.panel_opacity = text.trim().to_string()
             }

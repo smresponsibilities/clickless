@@ -1720,6 +1720,7 @@ mod tests {
             DraftValue::Flag(base.drag_after_select),
         );
         values.insert("auto_free_mode", DraftValue::Flag(base.auto_free_mode));
+        values.insert("shift_tap_grid", DraftValue::Flag(base.shift_tap_grid));
 
         for page in SettingsPage::ALL {
             for row in card_rows(&SettingsEditor::new(Config::default()), page) {

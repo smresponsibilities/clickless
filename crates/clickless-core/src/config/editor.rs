@@ -34,6 +34,7 @@ pub struct Fields {
     pub nudge_step_px: String,
     pub drag_after_select: bool,
     pub auto_free_mode: bool,
+    pub shift_tap_grid: bool,
     pub panel: String,
     pub panel_opacity: String,
     pub border: String,
@@ -99,6 +100,7 @@ pub fn fields_from_config(config: &Config) -> Fields {
         nudge_step_px: config.grid.nudge_step_px.to_string(),
         drag_after_select: config.grid.drag_after_select,
         auto_free_mode: config.grid.auto_free_mode_after_move,
+        shift_tap_grid: config.settings.shift_tap_grid,
         panel: hex(config.theme.panel),
         panel_opacity: config.theme.panel_opacity.to_string(),
         border: hex(config.theme.border),
@@ -167,6 +169,7 @@ pub fn apply_fields(config: &mut Config, fields: &Fields) -> Result<(), String> 
     config.grid.nudge_step_px = parse_i64("nudge step", &fields.nudge_step_px)?;
     config.grid.drag_after_select = fields.drag_after_select;
     config.grid.auto_free_mode_after_move = fields.auto_free_mode;
+    config.settings.shift_tap_grid = fields.shift_tap_grid;
     config.validate().map_err(|error| match error {
         ConfigError::InvalidStartSpeed(value) => {
             format!("start speed must be above 0, got {value}")

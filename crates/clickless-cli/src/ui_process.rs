@@ -126,27 +126,50 @@ impl Drop for UiProcess {
     }
 }
 
-pub fn run() -> Result<(), String> {
-    let mut path = None;
-    let mut args = std::env::args().skip(1);
+pub(crate) struct SettingsLaunchArgs {
+    pub config_path: Option<std::path::PathBuf>,
+    pub connected: bool,
+    pub help: bool,
+}
+
+pub(crate) fn parse_settings_args(
+    args: impl IntoIterator<Item = String>,
+) -> Result<SettingsLaunchArgs, String> {
+    let mut parsed = SettingsLaunchArgs {
+        config_path: None,
+        connected: false,
+        help: false,
+    };
+    let mut args = args.into_iter().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--config" | "-c" => {
-                path = Some(args.next().ok_or("--config requires a file path")?.into())
+                parsed.config_path =
+                    Some(args.next().ok_or("--config requires a file path")?.into());
             }
-            "--home" | "--gpui" | "--runtime-unix" => {}
+            "--home" | "--gpui" => {}
+            "--runtime" | "--runtime-unix" => parsed.connected = true,
             "--help" | "-h" => {
-                println!("clickless-settings [--home] [--config FILE]");
-                return Ok(());
+                parsed.help = true;
+                return Ok(parsed);
             }
             _ => return Err(format!("Unknown Settings argument: {arg}")),
         }
     }
-    let path = match path {
+    Ok(parsed)
+}
+
+pub fn run() -> Result<(), String> {
+    let parsed = parse_settings_args(std::env::args())?;
+    if parsed.help {
+        println!("clickless-settings [--home] [--config FILE]");
+        return Ok(());
+    }
+    let path = match parsed.config_path {
         Some(path) => path,
         None => clickless_core::config::default_config_path().map_err(|e| e.to_string())?,
     };
-    let connected = std::env::args().any(|arg| arg == "--runtime-unix" || arg == "--runtime");
+    let connected = parsed.connected;
     let mut input = BufReader::new(std::io::stdin());
     let seed = if connected {
         ui_protocol::read_config(&mut input)?
@@ -252,5 +275,24 @@ mod tests {
         assert!(ui.closed().unwrap());
         assert!(ui.reply(Ok(())).is_err());
         assert!(ui.closed().unwrap());
+    }
+
+    #[test]
+    fn settings_args_accept_windows_runtime_flag() {
+        let args = [
+            "clickless-settings",
+            "--runtime",
+            "--home",
+            "--config",
+            "clickless.toml",
+        ]
+        .into_iter()
+        .map(String::from);
+        let parsed = parse_settings_args(args).expect("--runtime must be accepted");
+        assert!(parsed.connected);
+        assert_eq!(
+            parsed.config_path,
+            Some(std::path::PathBuf::from("clickless.toml"))
+        );
     }
 }

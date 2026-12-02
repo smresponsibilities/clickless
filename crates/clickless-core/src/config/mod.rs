@@ -90,6 +90,8 @@ pub struct Settings {
     pub hold_ms: u64,
     /// Scroll notches per ScrollUp/Down action. Default 1.
     pub scroll_step: i64,
+    /// Whether a quick standalone Left Shift tap opens the grid.
+    pub shift_tap_grid: bool,
 }
 
 impl Default for Settings {
@@ -101,6 +103,7 @@ impl Default for Settings {
             ramp_ms: 500,
             hold_ms: 200,
             scroll_step: 1,
+            shift_tap_grid: false,
         }
     }
 }
@@ -292,6 +295,7 @@ struct RawSettings {
     ramp_ms: Option<u64>,
     hold_ms: Option<u64>,
     scroll_step: Option<i64>,
+    shift_tap_grid: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -454,6 +458,9 @@ impl Config {
                     return Err(ConfigError::InvalidScrollStep(step));
                 }
                 config.settings.scroll_step = step;
+            }
+            if let Some(shift_tap_grid) = s.shift_tap_grid {
+                config.settings.shift_tap_grid = shift_tap_grid;
             }
         }
 
@@ -727,6 +734,10 @@ impl Config {
         out.push_str(&format!("ramp_ms = {}\n", self.settings.ramp_ms));
         out.push_str(&format!("hold_ms = {}\n", self.settings.hold_ms));
         out.push_str(&format!("scroll_step = {}\n", self.settings.scroll_step));
+        out.push_str(&format!(
+            "shift_tap_grid = {}\n",
+            self.settings.shift_tap_grid
+        ));
 
         out.push_str("\n[grid]\n");
         out.push_str(&format!(

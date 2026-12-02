@@ -56,7 +56,11 @@ pub(crate) fn background() -> windows_sys::Win32::Graphics::Gdi::HBRUSH {
 }
 
 pub(crate) fn dark_caption(hwnd: HWND) {
-    let enabled = 1i32;
+    set_caption_dark_mode(hwnd, true);
+}
+
+fn set_caption_dark_mode(hwnd: HWND, dark: bool) {
+    let enabled = i32::from(dark);
     unsafe {
         windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(
             hwnd,
@@ -64,6 +68,41 @@ pub(crate) fn dark_caption(hwnd: HWND) {
             &enabled as *const _ as _,
             4,
         );
+    }
+}
+
+/// Syncs Windows DWM caption light/dark mode on all visible windows owned by the
+/// current process so GPUI Light mode never displays a black titlebar.
+pub fn set_current_process_dark_mode(dark: bool) {
+    use windows_sys::Win32::Foundation::LPARAM;
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
+    };
+
+    struct Payload {
+        pid: u32,
+        dark: bool,
+    }
+
+    unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> i32 {
+        let payload = unsafe { &*(lparam as *const Payload) };
+        let mut owner = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut owner);
+            if owner == payload.pid && IsWindowVisible(hwnd) != 0 {
+                set_caption_dark_mode(hwnd, payload.dark);
+            }
+        }
+        1
+    }
+
+    let payload = Payload {
+        pid: unsafe { GetCurrentProcessId() },
+        dark,
+    };
+    unsafe {
+        EnumWindows(Some(visit), &payload as *const Payload as LPARAM);
     }
 }
 

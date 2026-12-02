@@ -361,12 +361,6 @@ pub fn render_frame_with_theme(frame: &OverlayFrame, theme: &OverlayTheme) -> Op
         );
         let active = frame.highlight == Some(cell.rect);
         let dense_label = cell.label.chars().count() == 2;
-        let panel = if dense_label {
-            let blend = ((local.x * 255) / width.max(1)) as u8;
-            premultiply((160 - blend / 3, 140 + blend / 5, 80 + blend / 3), 85)
-        } else {
-            panel
-        };
         fill_rect(
             &mut pixels,
             width,
@@ -540,13 +534,13 @@ fn draw_help(
     for line in &help.lines {
         let text_width = ((line.chars().count() as i64 * (GLYPH_W + 1)) - 1).max(0) * scale;
         if text_width <= box_rect.width {
-            let x = box_rect.x + (box_rect.width - text_width) / 2;
+            let center_x = box_rect.x + box_rect.width / 2;
             draw_text(
                 pixels,
                 width,
                 height,
                 line,
-                (x, y + GLYPH_H * scale / 2),
+                (center_x, y + GLYPH_H * scale / 2),
                 label,
                 scale,
             );
@@ -938,5 +932,47 @@ mod tests {
                 cell.rect
             );
         }
+    }
+
+    #[test]
+    fn t18_help_text_is_horizontally_centered_inside_help_panel() {
+        // Help box sits well inside the image (x=200..500), separated from the
+        // cell vertically so only help glyph pixels appear in help_rect.y..
+        let help_rect = Rect::new(200, 100, 300, 80);
+        let f = frame_with_help(
+            vec![(Rect::new(0, 0, 200, 80), "u")],
+            Some((help_rect, vec!["esc cancel"])),
+        );
+        let target = render_frame(&f).expect("render with centered help");
+        let label_px = premultiply(LABEL_RGB, 255);
+        let mut min_x = i64::MAX;
+        let mut max_x = i64::MIN;
+        for y in help_rect.y..help_rect.y + help_rect.height {
+            for x in 0..target.width as i64 {
+                if target.pixel(x, y) == Some(label_px) {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                }
+            }
+        }
+        assert!(min_x < max_x, "help glyph pixels missing");
+        let panel_center = help_rect.x + help_rect.width / 2;
+        let text_center = (min_x + max_x) / 2;
+        assert!(
+            (text_center - panel_center).abs() <= 4,
+            "help text not centered: text_center={text_center}, panel_center={panel_center}"
+        );
+    }
+
+    #[test]
+    fn t19_dense_cells_honor_theme_panel_color_and_opacity() {
+        let f = frame(vec![(Rect::new(0, 0, 100, 40), "aq")], None, None);
+        let theme = OverlayTheme {
+            panel_rgb: (10, 20, 30),
+            panel_alpha: 120,
+            ..OverlayTheme::default()
+        };
+        let target = render_frame_with_theme(&f, &theme).unwrap();
+        assert_eq!(target.pixel(5, 5), Some(premultiply((10, 20, 30), 120)));
     }
 }

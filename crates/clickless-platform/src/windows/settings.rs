@@ -1433,6 +1433,11 @@ pub mod win {
                 nudge_step_px: get_text(hwnd, ID_NUDGE_STEP),
                 drag_after_select: get_check(hwnd, ID_DRAG),
                 auto_free_mode: get_check(hwnd, ID_AUTO_FREE),
+                shift_tap_grid: EDITOR.with(|cell| {
+                    cell.borrow()
+                        .as_ref()
+                        .is_some_and(|e| e.draft().settings.shift_tap_grid)
+                }),
                 panel: get_text(hwnd, ID_PANEL),
                 panel_opacity: get_text(hwnd, ID_PANEL_OPACITY),
                 border: get_text(hwnd, ID_BORDER),

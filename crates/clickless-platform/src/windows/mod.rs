@@ -21,7 +21,7 @@ pub mod settings_process;
 #[cfg(windows)]
 pub mod tray;
 #[cfg(windows)]
-pub(crate) mod window_style;
+pub mod window_style;
 #[cfg(all(windows, feature = "winui3"))]
 pub(crate) mod winui_bindings;
 #[cfg(windows)]
@@ -302,6 +302,7 @@ impl<O: OutputBackend> WindowsHook<O> {
             motion,
         );
         self.sm.set_hold_ms(config.settings.hold_ms);
+        self.sm.set_shift_tap_grid(config.settings.shift_tap_grid);
         let grid = config.grid.clone();
         if !self.monitors.is_empty() {
             self.sm
@@ -368,8 +369,17 @@ impl<O: OutputBackend> WindowsHook<O> {
     }
 
     pub fn tick(&mut self, dt_ms: u64) -> Result<(), String> {
+        let mut total_dx = 0i64;
+        let mut total_dy = 0i64;
         for (dx, dy) in self.sm.tick(dt_ms) {
-            self.out.move_rel(dx as i32, dy as i32)?;
+            total_dx = total_dx.saturating_add(dx);
+            total_dy = total_dy.saturating_add(dy);
+        }
+        if total_dx != 0 || total_dy != 0 {
+            self.out.move_rel(
+                total_dx.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                total_dy.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+            )?;
         }
         Ok(())
     }
@@ -496,6 +506,63 @@ impl<O: OutputBackend> WindowsHook<O> {
 /// Present the nested grid before replaying queued selection keys.
 fn is_required_subgrid_frame(frame: &OverlayFrame) -> bool {
     frame.level == 2 && !frame.cells.is_empty()
+}
+
+/// High-resolution waitable timer so Windows tick sleeps stay near 5 ms instead
+/// of falling back to the default 15.6 ms system timer granularity.
+#[cfg(windows)]
+struct HighResWait {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+impl HighResWait {
+    fn new() -> Self {
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::System::Threading::{
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, TIMER_ALL_ACCESS,
+        };
+        let handle = unsafe {
+            CreateWaitableTimerExW(
+                null(),
+                null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            )
+        };
+        Self {
+            handle: if handle.is_null() { null_mut() } else { handle },
+        }
+    }
+
+    fn sleep_ms(&self, ms: u64) {
+        if self.handle.is_null() {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            return;
+        }
+        use std::ptr::null;
+        use windows_sys::Win32::System::Threading::{SetWaitableTimer, WaitForSingleObject};
+        let due_100ns = -((ms as i64) * 10_000);
+        let ok = unsafe { SetWaitableTimer(self.handle, &due_100ns, 0, None, null(), 0) };
+        if ok != 0 {
+            unsafe {
+                WaitForSingleObject(self.handle, (ms as u32).saturating_add(16));
+            }
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HighResWait {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.handle);
+            }
+        }
+    }
 }
 
 /// Desktop runtime loop: keyboard hook, tick pacing, tray command handling and
@@ -719,6 +786,7 @@ pub fn run_event_loop<O: OutputBackend + Send + 'static>(
     let mut last_display_check = Instant::now();
     let mut displays = crate::display::displays();
     let mut msg: MSG = unsafe { std::mem::zeroed() };
+    let high_res_timer = HighResWait::new();
 
     while is_running() && !state.quit_requested {
         unsafe {
@@ -916,7 +984,7 @@ pub fn run_event_loop<O: OutputBackend + Send + 'static>(
         if let Err(e) = state.hook.flush_overlay() {
             state.fail(e);
         }
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        high_res_timer.sleep_ms(5);
     }
 
     state.release_and_hide();
@@ -1173,6 +1241,16 @@ mod tests {
         hook.process_key(0x4C, true, 300).unwrap(); // L moves right
         hook.tick(100).unwrap();
         assert_eq!(hook.out().moves, vec![(30, 0)]);
+    }
+
+    #[test]
+    fn t11b_tick_coalesces_diagonal_movement_into_one_output_event() {
+        let mut hook = WindowsHook::new(MockOut::new());
+        enter_mouse(&mut hook);
+        hook.process_key(0x4C, true, 300).unwrap(); // L moves right
+        hook.process_key(0x4A, true, 300).unwrap(); // J moves down
+        hook.tick(100).unwrap();
+        assert_eq!(hook.out().moves, vec![(30, 30)]);
     }
 
     #[test]

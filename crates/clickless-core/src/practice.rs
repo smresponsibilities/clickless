@@ -118,9 +118,16 @@ pub struct Practice {
     dense: bool,
     opening_pressed_at: Option<u64>,
     sampled_activation_held: bool,
+    early_release_hint: Option<String>,
     cancelled: bool,
     drill: DrillKind,
     metrics: PracticeMetrics,
+    free_cursor: (i64, i64),
+    free_target: (i64, i64),
+    free_clicks: u32,
+    free_hits: u32,
+    free_scrolls: i32,
+    free_hint: Option<String>,
 }
 
 impl Default for Practice {
@@ -161,12 +168,19 @@ impl Practice {
             chosen_leader: leader,
             opening_pressed_at: None,
             sampled_activation_held: false,
+            early_release_hint: None,
             cancelled: false,
             drill,
             metrics: PracticeMetrics {
                 target_completion_time_ms: drill.target_time_ms(),
                 ..Default::default()
             },
+            free_cursor: (140, 80),
+            free_target: (220, 44),
+            free_clicks: 0,
+            free_hits: 0,
+            free_scrolls: 0,
+            free_hint: None,
         }
     }
 
@@ -193,7 +207,133 @@ impl Practice {
         self.step = Step::HoldLeader;
         self.opening_pressed_at = None;
         self.sampled_activation_held = false;
+        self.early_release_hint = None;
         self.cancelled = false;
+    }
+
+    pub fn select_activation_key(&mut self, key: LogicalKey) -> bool {
+        if self.step == Step::SelectActivationKey && self.activation_keys.contains(&key) {
+            self.chosen_leader = key;
+            self.sm = machine(self.chosen_leader, self.grid.clone());
+            self.step = Step::HoldLeader;
+            self.early_release_hint = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn hold_progress_pct(&self, now_ms: u64) -> Option<u8> {
+        if self.step != Step::HoldLeader {
+            return None;
+        }
+        let start = self.opening_pressed_at?;
+        Some(((now_ms.saturating_sub(start) * 100) / 200).min(100) as u8)
+    }
+
+    pub fn hint(&self) -> Option<&str> {
+        self.early_release_hint
+            .as_deref()
+            .or(self.metrics.wrong_direction_hint.as_deref())
+    }
+
+    pub fn free_cursor(&self) -> (i64, i64) {
+        self.free_cursor
+    }
+
+    pub fn free_target(&self) -> (i64, i64) {
+        self.free_target
+    }
+
+    pub fn free_clicks(&self) -> u32 {
+        self.free_clicks
+    }
+
+    pub fn free_hits(&self) -> u32 {
+        self.free_hits
+    }
+
+    pub fn free_scrolls(&self) -> i32 {
+        self.free_scrolls
+    }
+
+    pub fn free_hint(&self) -> Option<&str> {
+        self.free_hint.as_deref()
+    }
+
+    pub fn reset_free_drill(&mut self) {
+        self.free_cursor = (140, 80);
+        self.free_target = (220, 44);
+        self.free_clicks = 0;
+        self.free_hits = 0;
+        self.free_scrolls = 0;
+        self.free_hint = None;
+    }
+
+    /// Drives the safe Free-mode sandbox drill (`H/J/K/L` move, `F/D` click, `W/S` scroll).
+    pub fn free_key(&mut self, key: LogicalKey) {
+        const W: i64 = 280;
+        const H: i64 = 160;
+        const STEP: i64 = 16;
+        let expected = if (self.free_target.0 - self.free_cursor.0).abs()
+            >= (self.free_target.1 - self.free_cursor.1).abs()
+        {
+            if self.free_target.0 >= self.free_cursor.0 {
+                LogicalKey::L
+            } else {
+                LogicalKey::H
+            }
+        } else if self.free_target.1 >= self.free_cursor.1 {
+            LogicalKey::J
+        } else {
+            LogicalKey::K
+        };
+        let (dx, dy) = match key {
+            LogicalKey::H | LogicalKey::ArrowLeft => (-STEP, 0),
+            LogicalKey::L | LogicalKey::ArrowRight => (STEP, 0),
+            LogicalKey::K | LogicalKey::ArrowUp => (0, -STEP),
+            LogicalKey::J | LogicalKey::ArrowDown => (0, STEP),
+            LogicalKey::F => {
+                self.free_clicks += 1;
+                let dist_sq = (self.free_cursor.0 - self.free_target.0).pow(2)
+                    + (self.free_cursor.1 - self.free_target.1).pow(2);
+                if dist_sq <= 22 * 22 {
+                    self.free_hits += 1;
+                    self.free_target = match self.free_hits % 4 {
+                        0 => (220, 44),
+                        1 => (60, 120),
+                        2 => (220, 124),
+                        _ => (64, 42),
+                    };
+                    self.free_hint = Some("Target hit. Move to the next target.".to_string());
+                } else {
+                    self.free_hint = Some(
+                        "Left click missed. Glide closer to the target circle with H/J/K/L."
+                            .to_string(),
+                    );
+                }
+                return;
+            }
+            LogicalKey::D => {
+                self.free_clicks += 1;
+                self.free_hint = Some("Right click practiced. Use F to click targets.".to_string());
+                return;
+            }
+            LogicalKey::W => {
+                self.free_scrolls += 1;
+                self.free_hint = Some("Scrolled up.".to_string());
+                return;
+            }
+            LogicalKey::S => {
+                self.free_scrolls -= 1;
+                self.free_hint = Some("Scrolled down.".to_string());
+                return;
+            }
+            _ => return,
+        };
+        self.free_cursor.0 = (self.free_cursor.0 + dx).clamp(12, W - 12);
+        self.free_cursor.1 = (self.free_cursor.1 + dy).clamp(12, H - 12);
+        self.free_hint = wrong_direction_hint(key, expected).map(str::to_string);
     }
 
     pub fn choose_activation_key(&mut self, keys: &[LogicalKey]) {
@@ -287,12 +427,21 @@ impl Practice {
                 } else {
                     String::new()
                 };
-                format!(
-                    "Step 3 of 3: choose a target.\n\n\
-                     Press one of these labels: {listed}{tail}.\n\
-                     The first press moves the pointer. Press the same label again to click it.\n\
-                     Esc cancels the grid; Backspace goes back one level."
-                )
+                if self.dense {
+                    format!(
+                        "Step 3 of 3: choose a target.\n\n\
+                         Press two letters of a cell: {listed}{tail}.\n\
+                         Then press Space to click the center, or a subcell letter to refine.\n\
+                         Esc cancels the grid; Backspace goes back one level."
+                    )
+                } else {
+                    format!(
+                        "Step 3 of 3: choose a target.\n\n\
+                         Press one of these labels: {listed}{tail}.\n\
+                         The first press moves the pointer. Press the same label again to click it.\n\
+                         Esc cancels the grid; Backspace goes back one level."
+                    )
+                }
             }
             Step::Done => "Done. You moved, chose a target and clicked it.\n\n\
                            Finish saves completion and closes. Practice again is in Settings."
@@ -379,12 +528,25 @@ impl Practice {
             match event.phase {
                 Phase::Press => {
                     self.opening_pressed_at.get_or_insert(now_ms);
+                    self.early_release_hint = None;
                     false
                 }
-                Phase::Release => self
-                    .opening_pressed_at
-                    .take()
-                    .is_some_and(|start| now_ms.saturating_sub(start) >= 200),
+                Phase::Release => {
+                    if let Some(start) = self.opening_pressed_at.take() {
+                        let held_ms = now_ms.saturating_sub(start);
+                        if held_ms >= 200 {
+                            self.early_release_hint = None;
+                            true
+                        } else {
+                            self.early_release_hint = Some(format!(
+                                "Released after {held_ms} ms. Hold for at least 200 ms before releasing."
+                            ));
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
             }
         } else {
             false
@@ -662,5 +824,24 @@ mod tests {
         practice.reset_drill();
         assert_eq!(practice.metrics().total_keystrokes, 0);
         assert_eq!(practice.metrics().accuracy_percentage(), 100);
+    }
+
+    #[test]
+    fn t10_early_release_hint_hold_progress_and_free_drill() {
+        let mut practice = Practice::new();
+        assert!(practice.select_activation_key(LogicalKey::Space));
+        assert_eq!(practice.step(), Step::HoldLeader);
+        practice.key(KeyEvent::new(LogicalKey::Space, Phase::Press), 100);
+        assert_eq!(practice.hold_progress_pct(200), Some(50));
+        practice.key(KeyEvent::new(LogicalKey::Space, Phase::Release), 180);
+        assert_eq!(practice.step(), Step::HoldLeader);
+        assert!(practice.hint().unwrap().contains("200 ms"));
+
+        // Free drill moves and tracks hits
+        let start = practice.free_cursor();
+        practice.free_key(LogicalKey::L);
+        assert!(practice.free_cursor().0 > start.0);
+        practice.free_key(LogicalKey::W);
+        assert_eq!(practice.free_scrolls(), 1);
     }
 }
