@@ -4,6 +4,7 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+  workflow_call:
 
 env:
   CARGO_BUILD_JOBS: 2
@@ -124,6 +125,60 @@ jobs:
         run: cargo package --workspace --locked
       - name: Slow canonical state and fuzz tests in release mode
         run: cargo test --release --workspace -- bfs_covers_canonical_states seeded_fuzz_reports_every_failure
+
+      - name: Build and package Windows portable archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --release --locked -p clickless --bins
+          if ($LASTEXITCODE -ne 0) { throw 'Release build failed' }
+          New-Item -ItemType Directory -Path release-stage, dist | Out-Null
+          foreach ($name in @('clickless', 'clicklessctl', 'clickless-settings')) {
+            Copy-Item "target/release/$name.exe" release-stage/
+          }
+          Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE release-stage/
+          & ./release-stage/clicklessctl.exe --version
+          if ($LASTEXITCODE -ne 0) { throw 'Version smoke failed' }
+          & ./release-stage/clicklessctl.exe --help
+          if ($LASTEXITCODE -ne 0) { throw 'Help smoke failed' }
+          Compress-Archive -Path release-stage/* -DestinationPath dist/Clickless-windows-x64.zip
+          Expand-Archive dist/Clickless-windows-x64.zip -DestinationPath release-verify
+          foreach ($name in @('clickless', 'clicklessctl', 'clickless-settings')) {
+            if (!(Test-Path "release-verify/$name.exe" -PathType Leaf)) { throw "Missing $name" }
+          }
+          & ./release-verify/clicklessctl.exe --version
+          if ($LASTEXITCODE -ne 0) { throw 'Extracted version smoke failed' }
+
+      - name: Build and package Linux archive
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p clickless --bins
+          mkdir -p release-stage dist release-verify
+          for name in clickless clicklessctl clickless-settings; do
+            install -m 755 "target/release/$name" "release-stage/$name"
+          done
+          cp README.md LICENSE-MIT LICENSE-APACHE release-stage/
+          cp -R assets/icons/linux release-stage/icons
+          cp crates/clickless-platform/clickless.desktop release-stage/
+          release-stage/clicklessctl --version
+          release-stage/clicklessctl --help
+          tar -czf dist/Clickless-linux-x64.tar.gz -C release-stage .
+          tar -xzf dist/Clickless-linux-x64.tar.gz -C release-verify
+          for name in clickless clicklessctl clickless-settings; do
+            test -x "release-verify/$name"
+          done
+          release-verify/clicklessctl --version
+
+      - name: Retain Windows or Linux package
+        if: runner.os != 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: clickless-release-${{ runner.os }}
+          path: dist/*
+          if-no-files-found: error
 
       - name: Retain native macOS bundle
         if: runner.os == 'macOS'
