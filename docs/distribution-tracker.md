@@ -46,13 +46,13 @@ Avoid Remade: no specific proprietary software reimplementation target demonstra
 | Metric | Verified value |
 |---|---|
 | GitHub stars / forks / subscribers | 0 / 0 / 0 |
-| Own repository PRs | 4 total; 2 merged, 2 open |
+| Owner-authored internal PRs (not external distribution) | 4 total; 2 merged, 2 open |
 | External directory PRs | 5 open, 0 merged |
 | External suggestion issues | 2 open |
 | Public GitHub releases | 0 (no release asset download data) |
 | crates.io latest indexed main package | 0.1.1, published 2026-10-03, not yanked |
 | Current workspace version | 0.1.3, not present in registry index at audit |
-| Crate total / version / daily downloads | Unavailable: crates.io API and alternative metadata endpoints inaccessible in current audit |
+| Crate downloads | 20 all-time, 20 recent, 1 published version (owner-provided crates.io screenshot, 2026-12-04 IST); daily API series not obtained |
 | GitHub views / clones / referrers | Unavailable: connector rejects traffic endpoints |
 
 Sources: [repository](https://github.com/smresponsibilities/clickless), [registry index](https://github.com/rust-lang/crates.io-index/blob/master/cl/ic/clickless), [releases](https://github.com/smresponsibilities/clickless/releases), [traffic dashboard (owner)](https://github.com/smresponsibilities/clickless/graphs/traffic). Record dated follow-up snapshots only when observed, keep unknown metrics null, and never treat source crate downloads as unique users or pending submissions as acceptance. Compare comparable intervals before claiming growth.
@@ -73,6 +73,28 @@ Release PR https://github.com/smresponsibilities/clickless/pull/7 is open. Curre
 ## Other discovery routes
 
 AlternativeTo, Open Hub, SourceForge, BuildForPeople, FindOpenSources, OpenSourceChoice, FossHub and Product Hunt are candidates, not submitted listings. Verify current acceptance rules and manual account requirements. Do not bypass authentication or create duplicate listings. Do not submit to FOSS Index before its age requirement, FindOpenSource.dev before its stars requirement, or OpenSrc before its issue eligibility requirement. Verify requirements afresh. Awesome Rust requires popularity evidence (50 stars, 2,000 crate downloads or equivalent); avoid unsupported egui, MCP, Codex and desktop-pet listings.
+
+## Mouseless competitor distribution footprint — 2026-12-04
+
+Scope: https://mouseless.click/ and https://github.com/cymian/mouseless (735 stars, 4 forks at audit). Do not confuse with mouseless.app keyboard-shortcut training or jbensmann/mouseless (separate Linux tool). Track actual links, not name collisions. All Clickless channels below are leads/holds, not accepted listings.
+
+| Channel | Competitor evidence | Clickless next action |
+|---|---|---|
+| The A11Y Project | https://www.a11yproject.com/resources/ ; actual entry in https://github.com/a11yproject/a11yproject.com/blob/main/src/_data/resources.json | Highest-priority new PR candidate. No Clickless URL in resource JSON or issue search; upstream 3,914 stars. Read https://www.a11yproject.com/contributing-guidelines/ and content style guide, confirm appropriate category and credibility, fork https://github.com/a11yproject/a11yproject.com/fork ; run required build. Resource contribution explicitly invited; owner fork missing. |
+| AlternativeTo | https://alternativeto.net/software/mouseless--mouse-control/ | Submit legitimate standalone Clickless listing and related alternative through site-approved user flow; manual account action, no votes or duplicate listings. |
+| Homebrew stable and preview | https://formulae.brew.sh/cask/mouseless ; https://formulae.brew.sh/cask/mouseless%40preview | Public macOS archive, checksum, real install evidence, signing and upstream acceptance gates; personal tap first. |
+| Wares | https://www.wares.gg/apps/mouseless | System utilities directory; find official intake before requesting listing; not verified. |
+| OpenNavo | https://opennavo.com/apps/mouseless/versions | Discover how app inclusion and releases are indexed; no verified intake. |
+| NewReleases | https://newreleases.io/project/github/cymian/mouseless/release/v1.1.0 | Public tagged GitHub releases first; determine indexing/monitoring process. |
+| State of Mac | https://stateofmac.com/app/mouseless/ | Homebrew-derived installs; downstream discovery after qualifying Homebrew listing. No direct submission assumed. |
+| ToolGPA | https://toolgpa.com/tools/mouseless | Verify editorial intake and eligibility; no automated reviews. |
+| No Mouse Mode | https://nomousemode.com/best-keyboard-mouse-apps-for-mac | Relevant editorial comparison; real macOS runtime and invited intake required. |
+| ReaderFunded | https://readerfunded.com/site/mouseless.click | Assess scope/reader-funded model before any request; no evidence Clickless qualifies. |
+| Hacker News | https://news.ycombinator.com/item?id=48383667 ; https://news.ycombinator.com/item?id=42396336 | Demand evidence only: observed 601 points/248 comments and 271 points/120 comments respectively. Owner may independently consider a genuine Show HN after usable release; agents must not post/comment/vote. |
+| Reddit | https://www.reddit.com/r/ErgoMechKeyboards/comments/1q58yl6/mouseless_mouse_control_with_keyboard/ ; https://www.reddit.com/r/accessibility/comments/1pfubc0/if_computer_mouse_usage_is_an_issue_for_you_i/ ; https://www.reddit.com/r/MouselessApp/ | Read-only research of feature gaps and public community rules. No competitor-thread promotion, unsolicited contact or automated posts. |
+| Official download / releases | https://mouseless.click/docs/getting_started.html ; https://github.com/cymian/mouseless/releases | Competitor offers Windows installer/portable ZIP, macOS DMG, Linux Flatpak route. Clickless PR #7 first; verify own artifacts/native operation before claiming parity. |
+
+Repeat competitor-link discovery across exact domain, canonical repository and known peers (warpd, mousemaster, keynav, Shortcat, Homerow, Scoot, Neru, Stochos). Prioritize independent directories with actual peer listing and explicit contribution rules. Deduplicate existing PRs/issues and downstream indexes. Do not solicit users in competitors' issue trackers or replace/remove competitor listings. Measure accepted listings and actual installs independently, not competitor traffic as Clickless adoption.
 
 ## Agent execution protocol
 
