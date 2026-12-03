@@ -7,7 +7,7 @@
 
 A lightweight, low-latency pointer navigation system written in Rust that eliminates reliance on physical mice or trackpads. Features recursive two-letter target grids, continuous Vi-style acceleration (`H/J/K/L`), and low-level OS event hooks.
 
-Live Project: [Clickless on Shivam Mahajan Portfolio](https://shivammahajan.com/projects/)
+**Case study:** [Clickless keyboard pointer case study](https://shivammahajan.com/projects/clickless/)
 
 ---
 
