@@ -7,7 +7,9 @@
 
 A lightweight, low-latency pointer navigation system written in Rust that eliminates reliance on physical mice or trackpads. Features recursive two-letter target grids, continuous Vi-style acceleration (`H/J/K/L`), and low-level OS event hooks.
 
-**Case study:** [Clickless keyboard pointer case study](https://shivammahajan.com/projects/clickless/)
+**[Try Clickless in your browser](https://shivammahajan.com/clickless/)** — practice the two-letter grid and Vim-style pointer controls on a simulated desktop, without installing anything.
+
+[Windows setup guide](https://shivammahajan.com/clickless/how-to-control-mouse-with-keyboard-on-windows/) · [Engineering case study](https://shivammahajan.com/projects/clickless/)
 
 ---
 
@@ -36,7 +38,7 @@ A lightweight, low-latency pointer navigation system written in Rust that elimin
 
 ## Overview
 
-Repeatedly moving hands between the keyboard and mouse causes repetitive strain injury (RSI), breaks developer flow state, and impedes computer accessibility for motor-impaired individuals. While Vim plugins solve text navigation within editors, operating system desktop environments, browsers, and third-party UIs remain predominantly mouse-centric.
+Moving between the keyboard and mouse can interrupt keyboard-first workflows. Some users also prefer alternatives to a physical mouse for accessibility or comfort. While Vim plugins solve text navigation within editors, operating system desktop environments, browsers, and third-party UIs remain predominantly mouse-centric.
 
 **Clickless** brings keyboard-first navigation to the entire operating system. Written in native Rust with zero garbage collection overhead, Clickless intercepts hardware input via low-level OS hooks, overlays recursive screen grids, and simulates fluid cursor dynamics with configurable acceleration curves.
 
@@ -49,7 +51,7 @@ Repeatedly moving hands between the keyboard and mouse causes repetitive strain 
 
 ## Features
 
-- **Dense Two-Letter Screen Grid**: Divide the active display into an outer target grid and a nested 3×10 sub-grid for pixel-precise targeting within 2 keystrokes.
+- **Dense Two-Letter Screen Grid**: Select a cell in a 10-column, 30-row screen grid. Press Space to click its center, or choose a finer cell and optionally nudge before release. The nested grid shrinks when there is not enough space for legible labels.
 - **Modal Free Navigation**: Continuous Vi-like directional control (`H/J/K/L`) with configurable velocity curves, momentum, and acceleration ramps.
 - **Low-Level Native Hooks**: Uses native OS APIs (`SetWindowsHookEx` on Windows, evdev/X11 on Linux, CGEventTap on macOS) for instantaneous keyboard capture without dropped events.
 - **Single Instance Tray Management**: Discreet background tray process with hot-reloadable TOML configuration and single-instance mutex protection.
@@ -80,7 +82,7 @@ Repeatedly moving hands between the keyboard and mouse causes repetitive strain 
 ### Low-Level System Hooks & Event Flow
 
 1. **Activation Trigger**: Pressing `CapsLock` (hold for 200ms) or tapping the configured leader key intercepts input and overlays the transparent visual grid.
-2. **Key Combo Resolution**: The first key sequence selects the broad screen sector; the second selects the exact clickable element.
+2. **Key Combo Resolution**: The first two characters select a screen region by column and row. A refinement key selects a smaller cell; the grid targets coordinates rather than identifying clickable UI elements.
 3. **Dispatch & Dismiss**: The system dispatches a synthetic mouse click at the resolved coordinates via low-level OS input injection and dismisses the overlay.
 4. **Nudge & Fine Adjustment**: Optional pixel-by-pixel nudging before release allows precision selection down to 1 physical screen pixel.
 
@@ -138,7 +140,7 @@ Build outputs located in `target/release/`:
 ### Grid Targeting Mode
 1. Hold `CapsLock` (or press `Space` in mouse mode) to render the full-screen grid.
 2. Type the two displayed letters of your target quadrant (e.g., `A` then `K`).
-3. The mouse cursor immediately teleports to the target and executes a click.
+3. In the default dense layout, the pointer moves to the selected region. Press `Space` to click its center, or hold a refinement key and nudge before releasing it to click.
 4. Press `Esc` or `Backspace` to back out or cancel at any moment.
 
 ### Free Cursor Movement Mode
