@@ -7,7 +7,7 @@ use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GW_HWNDPREV, GetLayeredWindowAttributes, GetWindow, GetWindowLongW, GetWindowRect,
+    GW_HWNDPREV, GWL_EXSTYLE, GetLayeredWindowAttributes, GetWindow, GetWindowLongW, GetWindowRect,
     IsIconic, IsWindow, IsWindowVisible, LWA_ALPHA, WS_EX_LAYERED, WS_EX_TRANSPARENT,
 };
 
@@ -39,9 +39,8 @@ fn frame(hwnd: HWND) -> Result<Option<Rect>, String> {
         }
         let mut alpha = 255;
         let mut flags = 0;
-        if unsafe {
-            GetLayeredWindowAttributes(hwnd, std::ptr::null_mut(), &mut alpha, &mut flags)
-        } != 0
+        if unsafe { GetLayeredWindowAttributes(hwnd, std::ptr::null_mut(), &mut alpha, &mut flags) }
+            != 0
             && flags & LWA_ALPHA != 0
             && alpha == 0
         {
@@ -62,9 +61,8 @@ fn frame(hwnd: HWND) -> Result<Option<Rect>, String> {
     }
     let width = i64::from(rect.right) - i64::from(rect.left);
     let height = i64::from(rect.bottom) - i64::from(rect.top);
-    Ok((width > 0 && height > 0).then(|| {
-        Rect::new(i64::from(rect.left), i64::from(rect.top), width, height)
-    }))
+    Ok((width > 0 && height > 0)
+        .then(|| Rect::new(i64::from(rect.left), i64::from(rect.top), width, height)))
 }
 
 /// EnumWindows documentation does not promise Z-order. Use explicit

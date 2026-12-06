@@ -15,9 +15,9 @@ use ::windows::Win32::UI::Accessibility::{
 use ::windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use clickless_core::grid::Rect;
 use clickless_core::hints::geometry::visible_bounds;
+use clickless_core::hints::snapshot::{Candidate, SemanticRole};
 use clickless_core::hints::{HintSession, MAX_TARGETS, Target};
 use std::collections::HashMap;
-use clickless_core::hints::snapshot::{Candidate, SemanticRole};
 mod occlusion;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, RECT};
@@ -180,7 +180,8 @@ fn candidate(
             (UIA_TreeItemControlTypeId, SemanticRole::TreeItem),
         ];
         let role = roles.iter().find(|(kind, _)| *kind == role)?.1;
-        if !element.CachedIsEnabled().ok()?.as_bool() || element.CachedIsOffscreen().ok()?.as_bool() {
+        if !element.CachedIsEnabled().ok()?.as_bool() || element.CachedIsOffscreen().ok()?.as_bool()
+        {
             return None;
         }
         let rect = element.CachedBoundingRectangle().ok()?;
@@ -295,8 +296,7 @@ pub fn inspect() -> Result<ProbeStats, String> {
         if unsafe { element.CachedIsPassword() }.map_or(true, |value| value.as_bool()) {
             continue;
         }
-        if let Some(candidate) =
-            candidate(&element, bounds, &monitors, &occluders, visited as u64)
+        if let Some(candidate) = candidate(&element, bounds, &monitors, &occluders, visited as u64)
         {
             if found >= MAX_TARGETS {
                 return Err("Hint capacity reached; discarded scan.".into());

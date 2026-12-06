@@ -27,7 +27,10 @@ impl PhysicalKeyId {
         if scan_code == 0 {
             Self::Virtual(vk)
         } else {
-            Self::Hardware { scan_code, extended }
+            Self::Hardware {
+                scan_code,
+                extended,
+            }
         }
     }
 }
@@ -105,7 +108,10 @@ mod tests {
         );
         assert_eq!(keys.up(hardware(42)), Owner::Passthrough);
         assert!(keys.down(hardware(30), Owner::Captured).fresh);
-        assert_eq!(keys.down(hardware(30), Owner::Passthrough).owner, Owner::Captured);
+        assert_eq!(
+            keys.down(hardware(30), Owner::Passthrough).owner,
+            Owner::Captured
+        );
         assert_eq!(keys.up(hardware(30)), Owner::Captured);
         assert_eq!(keys.up(hardware(99)), Owner::Passthrough);
         assert!(keys.is_empty());

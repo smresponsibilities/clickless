@@ -56,8 +56,7 @@ impl Candidate {
     /// Even non-protected roles may expose user content via Name.
     /// Search is not implemented; no names may enter this DTO.
     pub fn prohibits_future_name_index(self) -> bool {
-        self.is_password
-            || matches!(self.role, SemanticRole::Edit | SemanticRole::Document)
+        self.is_password || matches!(self.role, SemanticRole::Edit | SemanticRole::Document)
     }
 }
 
@@ -93,9 +92,9 @@ impl DiscoverySnapshot {
         }
         if monitors.is_empty()
             || monitors.len() > MAX_MONITORS
-            || monitors.iter().any(|m| {
-                m.scale_percent == 0 || intersection(m.bounds, m.bounds).is_none()
-            })
+            || monitors
+                .iter()
+                .any(|m| m.scale_percent == 0 || intersection(m.bounds, m.bounds).is_none())
         {
             return Err(SnapshotError::InvalidMonitor);
         }
@@ -111,7 +110,9 @@ impl DiscoverySnapshot {
                 return Err(SnapshotError::DuplicateTarget);
             }
             let bounds = candidate.target.bounds;
-            if !monitors.iter().any(|m| intersection(bounds, m.bounds) == Some(bounds))
+            if !monitors
+                .iter()
+                .any(|m| intersection(bounds, m.bounds) == Some(bounds))
                 || !bounds.contains(candidate.point.0, candidate.point.1)
             {
                 return Err(SnapshotError::InvalidCandidate);
@@ -200,14 +201,23 @@ mod tests {
 
     #[test]
     fn nested_interactive_conflict_prefers_child_but_siblings_are_ambiguous() {
-        let parent = Candidate { role: SemanticRole::Tab, ..candidate() };
+        let parent = Candidate {
+            role: SemanticRole::Tab,
+            ..candidate()
+        };
         let child = Candidate {
-            target: Target { id: 2, ..parent.target },
+            target: Target {
+                id: 2,
+                ..parent.target
+            },
             role: SemanticRole::Button,
             ..parent
         };
         let sibling = Candidate {
-            target: Target { id: 3, ..parent.target },
+            target: Target {
+                id: 3,
+                ..parent.target
+            },
             ..child
         };
         assert_eq!(
@@ -241,9 +251,18 @@ mod tests {
             ..candidate()
         };
         assert!(protected.prohibits_future_name_index());
-        assert_eq!(make(vec![protected]), Err(SnapshotError::ProtectedCandidate));
+        assert_eq!(
+            make(vec![protected]),
+            Err(SnapshotError::ProtectedCandidate)
+        );
         for role in [SemanticRole::Edit, SemanticRole::Document] {
-            assert!(Candidate { role, ..candidate() }.prohibits_future_name_index());
+            assert!(
+                Candidate {
+                    role,
+                    ..candidate()
+                }
+                .prohibits_future_name_index()
+            );
         }
     }
 }

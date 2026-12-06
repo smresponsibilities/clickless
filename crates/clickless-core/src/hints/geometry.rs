@@ -151,7 +151,9 @@ mod tests {
         let badge = place_badge_with_fallback(target, monitor, (22, 16), &[monitor]).unwrap();
         assert_eq!(badge.status, PlacementStatus::OverlappedFallback);
         assert_eq!(intersection(badge.bounds, monitor), Some(badge.bounds));
-        assert!(place_badge_with_fallback(Rect::new(99, 99, 1, 1), monitor, (22, 16), &[]).is_none());
+        assert!(
+            place_badge_with_fallback(Rect::new(99, 99, 1, 1), monitor, (22, 16), &[]).is_none()
+        );
     }
 
     #[test]
