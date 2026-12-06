@@ -1,0 +1,71 @@
+# Semantic hinting — external review disposition and five-slice execution ledger
+
+2026-12-06. External review supplied by owner (reviewer explicitly could not inspect repository or CI). Fault classes F-01–F-13 were checked against actual GitHub source at baseline `561afe6d315ccf6ddafa46093d103abe9cb3ca43`. This is a read-only/source audit and candidate implementation checkpoint, not physical-device certification. GitHub API verified PR #10, base `d2fd336b9baea21c531ba0f03f410b6587a8c9cd`, draft/open, main unchanged. Direct git transport and local Rust tools are unavailable; exact source refs and CI logs obtained using connected GitHub tools.
+
+## CI evidence
+
+- [47677616144](https://github.com/smresponsibilities/clickless/actions/runs/47677616144) at 561afe6d: Ubuntu, macOS ARM64 and Intel completed successfully; Windows failed Clippy (`146170947078`, collapsible_if at hint_probe.rs:153); universal package skipped.
+- [8451053a](https://github.com/smresponsibilities/clickless/commit/8451053a6cc7d519e80924d24d004c907fabe2ac): corrected exact Clippy warning; core mixed-length allocator, key ownership, checked clipping and placement, monotonic clock. Eight new test functions (including 10,000 seeded input traces and every capacity 1..729). Runs 47683511428 and 47683507454 failed format; actual Rustfmt differences from job 146189771544 applied in next commit.
+- [a033dcdc](https://github.com/smresponsibilities/clickless/commit/a033dcdcc334aa713ccd092329fcd41719cd1b15): exact formatter corrections, Windows read-only cached property scanning, COM timeouts, physical-coordinate context and process identity, point ambiguity rejection, bounded cleanup polling. Runs 47683790832 / 47683785416 observed in progress. No success claim for either new commit. No dependencies, lockfile, default bindings, existing grid behavior or release workflows changed.
+
+## F-01 through F-13 — evidence and disposition
+
+Line references below are pinned to baseline 561afe6d, not a floating branch. Current references are pinned to a033dcdc. "PASS" means only the specifically described limited source invariant, not production safety; MISSING means feature/gate not implemented; FAIL means identified gap relative to proposed requirements.
+
+| ID | Baseline verdict and actual evidence | Current disposition / residual |
+|---|---|---|
+| F-01 | PARTIAL/FAIL: windows/hint_probe.rs:32,46–49 MTA and cooperative deadline; clicklessctl.rs:44–72 supervisor polls but no UIA timeouts and unbounded wait after kill | a033dcdc hint_probe.rs:235–241 per-call 200/350ms; clicklessctl.rs:69–82 bounded cleanup polling. Still 8s diagnostic outer timeout, no production 450ms deadline, Job Object, persistent worker or hung fixture. No COM on current hook because diagnostic is separate. |
+| F-02 | MISSING for real dispatch: hints/lifecycle.rs:136–152 equality of caller-supplied snapshot records only; hint_probe.rs:106–118 point hit checks during discovery, no native action | Clock reversal guard at lifecycle.rs:53 and fresh-generation equality at :152. Full runtime ID/point/foreground revalidation before any action remains required. No tolerance-based blind click. |
+| F-03 | FAIL: hint_probe.rs:45–52,127 HWND-only guard | Current :87–116 process PID/thread/creation sampled and :319–326 compared; same-process handle reuse and away-and-back races still require window/event revision; no guarantee from sampled identity. |
+| F-04 | MISSING semantic integration: windows/mod.rs:160 process_key and :485 release_capture are existing runtime; hints.rs:131–133 caller contract | key_ownership.rs:27–46 preserves original owner and freshness. No physical scancode mapping, hook integration, modifier handling, injected-event tracking or hook-loss recovery yet. Seeded traces written, not proptest or native audit. |
+| F-05 | FAIL/MISSING mixed DPI proof: hint_probe.rs:95–111 UIA rect/point and monitor membership only; macos/geometry.rs:3 existing logical point conversion | Current probe :59–74 per-monitor-v2 thread context, :119–134 window bounds, :198–206 clipped point. Full overlay-to-output round trip and mixed-DPI hardware test absent. Do not normalize macOS logical points to physical pixels blindly. |
+| F-06 | PASS limited no-text probe: hint_probe.rs:161–164 skips password/error; candidate :76–119 no names/values | Current :248–263 property allowlist excludes name/value; :290 skips password/error. A typed getter may use provider defaults; unsupported status must be explicitly verified before enabling name search. Protected-field focus deliberately deferred; no actual credential fixture. No search or persistence. |
+| F-07 | MISSING: no action in hint_probe.rs; existing windows/mod.rs:390–415 dispatches grid/free operations only | Move-only first, then explicitly selected pointer click with fresh point verification; never call invoke or send input on worker merely because snapshot matched. No automatic retry after uncertain action. |
+| F-08 | FAIL: hint_probe.rs:95–118 only positive geometry, monitor membership and strict CompareElements | Current core geometry.rs:31–43 clipping; :47–79 bounded badge candidate placement; probe :302–305 rejects conflicting exact points. Conservative omissions, no near-overlap merge or tested nested-control dedupe. Labels not drawn yet. |
+| F-09 | PASS existing style invariant only: windows/overlay.rs:115 WS_EX_NOACTIVATE and :244 SWP_NOACTIVATE; no semantic overlay | Reuse current nonactivating renderer if fixture proves correct. No new overlay or popup/modal activation test. |
+| F-10 | MISSING: probe had no explicit elevation policy | Current process identity denies inaccessible process, but query-limited handle access is not elevation detection and no UIPI safety status. No dispatch. Verify token integrity and secure desktop before action. |
+| F-11 | FAIL: hint_probe.rs:76–95,161 repeated Current properties and per-node walking | Current :245–265 element-only cache, :280–313 BuildCache walker. Intentionally live references for bounded traversal and hit verification, no unbounded subtree FindAll or None mode yet; measure IPC and coverage. |
+| F-12 | PARTIAL/FAIL: lifecycle.rs:45–94 pending/epoch cancel, clicklessctl.rs:69–70 kill then unbounded wait | Clock guard, bounded cleanup check, old replies rejected. Parent crash containment and Job Object assignment (prefer creation-time), worker handshake/framed IPC, queue backpressure and native hook teardown tests still missing. |
+| F-13 | MISSING: no browser-specific accessibility behavior in read-only probe | No undocumented AX property writes or forced browser retry thresholds. Cold/warm native fixtures and published API support first. |
+
+File paths abbreviated only in table: windows/* = crates/clickless-platform/src/windows/*; macos/* = crates/clickless-platform/src/macos/*; hints/* = crates/clickless-core/src/hints/*; clicklessctl.rs = crates/clickless-cli/src/bin/clicklessctl.rs.
+
+## Decisions correcting the external review
+
+1. Windows UIA per-call timeout defaults (2s and 20s) are documented, but 200ms/350ms settings are not a guaranteed total deadline. A production supervisor must use a deadline, bounded queues, crash containment and tested termination. Do not describe kill-on-job-close as a guarantee before proving assignment and last-handle lifetime.
+2. Use element-scope caching first; subtree FindAllBuildCache may materialize an unbounded tree before our node cap is enforced. AutomationElementMode_None cannot be used directly for subsequent live hit tests. Benchmark a bounded cache strategy before switching.
+3. Preserve actual platform units (Windows physical virtual-screen pixels; macOS existing Quartz logical points; Linux only validated coordinate space). Never blindly rescale.
+4. Do not merge distinct controls merely because IoU or center distance is high. Exact conflicting points are omitted today. Native identity and actionable ancestor relationship are required for stronger dedupe.
+5. No 12px stale-click tolerance and no implicit retry. Start with verified move-only selection and then explicit click; cursor movement may itself cause hover layout changes, so revalidate again before clicking. TOCTOU cannot be eliminated merely with a DTO.
+6. Password focus and name search are separate later capability gates. Current probe excludes protected subtrees and never reads values/names. No persistent name hashing (hashes of predictable strings are not anonymity).
+7. Avoid new dependencies before baseline green. Current key ownership is a pure HashMap primitive, seeded tests not proptest; current mixed-length allocator keeps existing 9-letter alphabet/729 cap, simple hand alternation not empirically ranked finger biomechanics. Search, snapshot transport DTO, full dedupe and layout manager remain incomplete.
+8. Proposed 120ms p95, 15MB RSS, 8MB binary, 450ms timeout and 90% coverage are unmeasured. Use hardware-specific baselines and compare existing app with feature off/on. No performance or superiority marketing until measured.
+9. No automatic fallback action, no blanket Linux/Wayland support, no heavy vision model. Optional OS OCR only after actual semantic usability and privacy gates; availability, language packs, permissions and latency must be measured.
+
+## Five shipping slices (supersedes seven-slice ordering)
+
+| Slice | Work / dependencies | Gate / current state |
+|---|---|---|
+| 1. Core safety and discovery DTO | Finish immutable snapshot and candidate with separate native point/identity and units; conservative dedupe; mixed-length allocator; complete placement and overflow UI; privacy-safe transient name search with dependency/lock review; physical ownership mapping and state integration. | **IN PROGRESS**. Core primitives committed; format/clippy/tests on newest SHA, property and fixture tests, no native input wiring. |
+| 2. Windows usable semantic navigation | Persistent isolated UIA worker, bounded framed IPC, Job Object at process creation, crash/timeout harness, process/window identity/event revision, foreground-only cached discovery, UIPI, overlay placement, opt-in activation, move-only then explicit pointer action after revalidation. Add Win32 fixture, no arbitrary app clicks in CI. | **IN PROGRESS (read-only probe only)**. No native mode or action yet. Native mixed-DPI and actual device gates. |
+| 3. Windows power-user polish | Search, explicit persistent user aliases, repeated click with fresh scan, scroll-region selection, modifiers/action modes, ignored apps, label themes, onboarding. | BLOCKED by 1–2. No blind chain across text-entry/focus changes. |
+| 4. macOS | AX provider using documented APIs, permissions, bounded recovery, logical geometry, nonactivating overlay, release ownership. | BLOCKED. Verify Intel/ARM64 and actual apps. |
+| 5. Linux and optional OCR | AT-SPI provider on verified X11; separately validate compositor/portal capabilities; explicit unsupported Wayland paths; only opt-in OS OCR after separate privacy/utility evaluation. | BLOCKED. No unsupported claims. |
+
+## Next execution gate
+
+Read newest exact SHA and both CI runs. Apply only actual formatter/compiler/lint changes before adding scope. Run all existing permanent CI gates. Then complete pure DTO and native fixture/supervisor before hooking input. No merge; no unverified numeric results. Report actual unit counts and platform results rather than count written tests as executed. This turn did not complete slices 1 or 2, no physical Windows or native hardware is available.
+
+## Verified documentation sources
+
+- https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomation2-put_connectiontimeout
+- https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomation2-put_transactiontimeout
+- https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-cachingforclients
+- https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-screenscaling
+- https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/UI/Accessibility/struct.IUIAutomation2.html
+- https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/UI/Accessibility/struct.IUIAutomationTreeWalker.html
+- https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/UI/Accessibility/struct.IUIAutomationCacheRequest.html
+- https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/UI/Accessibility/struct.IUIAutomationElement.html
+- https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects
+
+No external review claim of exact code inspection: supplied document lacked repository access. Treat external recommendations as hypotheses until actual source and fixtures prove them.

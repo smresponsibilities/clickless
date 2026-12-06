@@ -127,3 +127,8 @@ Deliver:
 8. Primary-source URLs and dates next to claims, note inaccessible data, mark inferences and unresolved decisions. Be skeptical: do not merely rephrase this roadmap. Suggest better design if evidence warrants it.
 
 Return the complete review and revised roadmap as Markdown, suitable to paste back into ChatGPT. No actual external review has yet been performed by this author.
+
+
+## Owner-supplied independent review: superseding execution order
+
+The returned external review disclosed inaccessible repository sources and CI, so its findings were audited against real source. See [external-review-disposition.md](external-review-disposition.md) for F-01–F-13 pinned evidence, corrections to unsafe assumptions, exact CI runs and the revised five-slice roadmap. That document supersedes the seven-slice ordering above. New implementation checkpoint a033dcdcc334aa713ccd092329fcd41719cd1b15 is a candidate, not certified. Slices 1 and 2 remain incomplete. Keep PR #10 draft.
