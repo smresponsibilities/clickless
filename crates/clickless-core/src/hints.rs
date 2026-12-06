@@ -3,6 +3,11 @@
 use crate::grid::Rect;
 use std::collections::HashSet;
 
+// Bounded, UI-independent lifecycle for asynchronous discovery. A caller
+// owns the clock and invalidates scope on foreground, permission or display
+// changes. The native provider must still revalidate at dispatch time.
+pub mod lifecycle;
+
 const ALPHABET: &[u8] = b"asdfghjkl";
 pub const MAX_TARGETS: usize = 729;
 
@@ -225,10 +230,7 @@ mod tests {
 
     #[test]
     fn invalid_and_duplicate_provider_records_are_rejected() {
-        assert_eq!(
-            HintSession::new(1, vec![]).unwrap_err(),
-            BuildError::Empty
-        );
+        assert_eq!(HintSession::new(1, vec![]).unwrap_err(), BuildError::Empty);
         let mut invalid = targets(2);
         invalid[0].bounds.width = 0;
         assert_eq!(
