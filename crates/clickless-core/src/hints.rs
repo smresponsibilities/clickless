@@ -10,6 +10,7 @@ pub mod allocator;
 pub mod geometry;
 pub mod key_ownership;
 pub mod lifecycle;
+pub mod snapshot;
 
 const ALPHABET: &[u8] = b"asdfghjkl";
 pub const MAX_TARGETS: usize = 729;

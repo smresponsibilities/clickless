@@ -41,6 +41,40 @@ pub fn visible_bounds(
         .find(|rect| rect.contains(point.0, point.1))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlacementStatus {
+    Clear,
+    OverlappedFallback,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BadgePlacement {
+    pub bounds: Rect,
+    pub status: PlacementStatus,
+}
+
+/// Preserve selection on crowded toolbars. The renderer must expose an
+/// explicit readable overflow list for overlapping labels; an overlapped
+/// badge alone is not an accessibility or click-safety guarantee.
+pub fn place_badge_with_fallback(
+    target: Rect,
+    monitor: Rect,
+    size: (i64, i64),
+    occupied: &[Rect],
+) -> Option<BadgePlacement> {
+    if let Some(bounds) = place_badge(target, monitor, size, occupied) {
+        return Some(BadgePlacement {
+            bounds,
+            status: PlacementStatus::Clear,
+        });
+    }
+    let bounds = place_badge(target, monitor, size, &[])?;
+    Some(BadgePlacement {
+        bounds,
+        status: PlacementStatus::OverlappedFallback,
+    })
+}
+
 /// Choose a non-overlapping label in the visible monitor. If no safe
 /// placement exists, report None instead of hiding a collision. Caller
 /// must present an explicit overflow or alternative selection path.
@@ -68,6 +102,8 @@ pub fn place_badge(
         (right_anchor, bottom_anchor),
         (right, clipped.y),
         (clipped.x, bottom),
+        (clipped.x, clipped.y.saturating_sub(h)),
+        (right_anchor, bottom.saturating_add(h)),
     ];
     for (x, y) in anchors {
         let badge = Rect::new(x.clamp(monitor.x, max_x), y.clamp(monitor.y, max_y), w, h);
@@ -106,6 +142,16 @@ mod tests {
         assert_eq!(intersection(base, Rect::new(i64::MAX, 0, 5, 5)), None);
         assert_eq!(intersection(base, Rect::new(10, 0, 5, 5)), None);
         assert_eq!(intersection(base, Rect::new(0, 0, 0, 1)), None);
+    }
+
+    #[test]
+    fn dense_badges_preserve_selectability_and_report_overlap() {
+        let monitor = Rect::new(0, 0, 32, 32);
+        let target = Rect::new(8, 8, 16, 16);
+        let badge = place_badge_with_fallback(target, monitor, (22, 16), &[monitor]).unwrap();
+        assert_eq!(badge.status, PlacementStatus::OverlappedFallback);
+        assert_eq!(intersection(badge.bounds, monitor), Some(badge.bounds));
+        assert!(place_badge_with_fallback(Rect::new(99, 99, 1, 1), monitor, (22, 16), &[]).is_none());
     }
 
     #[test]

@@ -1,0 +1,210 @@
+//! Immutable, text-free discovery boundary. No live OS objects, names,
+//! values, automation IDs, screenshots, or serialized process handles.
+//! Provider identities are session-local evidence, never click permission.
+use super::geometry::intersection;
+use super::{MAX_TARGETS, Target};
+use crate::grid::Rect;
+use std::collections::HashSet;
+
+pub const MAX_MONITORS: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoordinateSpace {
+    WindowsPhysicalPixels,
+    QuartzLogicalPoints,
+    X11RootPixels,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowIdentity {
+    pub token: u64,
+    pub process_id: u32,
+    pub process_creation: u64,
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Monitor {
+    pub bounds: Rect,
+    pub scale_percent: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SemanticRole {
+    Button,
+    Link,
+    Toggle,
+    ComboBox,
+    MenuItem,
+    Tab,
+    ListItem,
+    TreeItem,
+    Edit,
+    Document,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Candidate {
+    pub target: Target,
+    pub point: (i64, i64),
+    pub role: SemanticRole,
+    pub is_password: bool,
+}
+
+impl Candidate {
+    /// Even non-protected roles may expose user content via Name.
+    /// Search is not implemented; no names may enter this DTO.
+    pub fn prohibits_future_name_index(self) -> bool {
+        self.is_password
+            || matches!(self.role, SemanticRole::Edit | SemanticRole::Document)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotError {
+    InvalidIdentity,
+    InvalidMonitor,
+    TooManyTargets,
+    DuplicateTarget,
+    InvalidCandidate,
+    ProtectedCandidate,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct DiscoverySnapshot {
+    generation: u64,
+    window: WindowIdentity,
+    space: CoordinateSpace,
+    monitors: Vec<Monitor>,
+    candidates: Vec<Candidate>,
+}
+
+impl DiscoverySnapshot {
+    pub fn new(
+        generation: u64,
+        window: WindowIdentity,
+        space: CoordinateSpace,
+        monitors: Vec<Monitor>,
+        candidates: Vec<Candidate>,
+    ) -> Result<Self, SnapshotError> {
+        if generation == 0 || window.token == 0 || window.process_id == 0 {
+            return Err(SnapshotError::InvalidIdentity);
+        }
+        if monitors.is_empty()
+            || monitors.len() > MAX_MONITORS
+            || monitors.iter().any(|m| {
+                m.scale_percent == 0 || intersection(m.bounds, m.bounds).is_none()
+            })
+        {
+            return Err(SnapshotError::InvalidMonitor);
+        }
+        if candidates.len() > MAX_TARGETS {
+            return Err(SnapshotError::TooManyTargets);
+        }
+        let mut ids = HashSet::new();
+        for candidate in &candidates {
+            if candidate.is_password {
+                return Err(SnapshotError::ProtectedCandidate);
+            }
+            if !ids.insert(candidate.target.id) {
+                return Err(SnapshotError::DuplicateTarget);
+            }
+            let bounds = candidate.target.bounds;
+            if !monitors.iter().any(|m| intersection(bounds, m.bounds) == Some(bounds))
+                || !bounds.contains(candidate.point.0, candidate.point.1)
+            {
+                return Err(SnapshotError::InvalidCandidate);
+            }
+        }
+        Ok(Self {
+            generation,
+            window,
+            space,
+            monitors,
+            candidates,
+        })
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn window(&self) -> WindowIdentity {
+        self.window
+    }
+
+    pub fn coordinate_space(&self) -> CoordinateSpace {
+        self.space
+    }
+
+    pub fn monitors(&self) -> &[Monitor] {
+        &self.monitors
+    }
+
+    pub fn candidates(&self) -> &[Candidate] {
+        &self.candidates
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make(candidates: Vec<Candidate>) -> Result<DiscoverySnapshot, SnapshotError> {
+        DiscoverySnapshot::new(
+            1,
+            WindowIdentity {
+                token: 1,
+                process_id: 7,
+                process_creation: 42,
+                revision: 1,
+            },
+            CoordinateSpace::WindowsPhysicalPixels,
+            vec![Monitor {
+                bounds: Rect::new(-100, 0, 100, 100),
+                scale_percent: 150,
+            }],
+            candidates,
+        )
+    }
+
+    fn candidate() -> Candidate {
+        Candidate {
+            target: Target {
+                id: 1,
+                bounds: Rect::new(-20, 10, 10, 10),
+            },
+            point: (-15, 15),
+            role: SemanticRole::Button,
+            is_password: false,
+        }
+    }
+
+    #[test]
+    fn validates_geometry_and_unique_ids() {
+        let item = candidate();
+        let valid = make(vec![item]).unwrap();
+        assert_eq!(valid.candidates(), &[item]);
+        assert_eq!(valid.monitors()[0].scale_percent, 150);
+        assert_eq!(make(vec![item, item]), Err(SnapshotError::DuplicateTarget));
+        let outside = Candidate {
+            point: (0, 0),
+            ..item
+        };
+        assert_eq!(make(vec![outside]), Err(SnapshotError::InvalidCandidate));
+    }
+
+    #[test]
+    fn protected_fields_are_excluded_and_content_roles_are_flagged() {
+        let protected = Candidate {
+            is_password: true,
+            ..candidate()
+        };
+        assert!(protected.prohibits_future_name_index());
+        assert_eq!(make(vec![protected]), Err(SnapshotError::ProtectedCandidate));
+        for role in [SemanticRole::Edit, SemanticRole::Document] {
+            assert!(Candidate { role, ..candidate() }.prohibits_future_name_index());
+        }
+    }
+}
