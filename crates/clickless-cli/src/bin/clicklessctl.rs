@@ -66,9 +66,21 @@ fn supervise_probe() -> Result<(), String> {
                 std::thread::sleep(Duration::from_millis(25));
             }
             _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("Hint diagnostic timed out or worker status was unavailable.".into());
+                if child.kill().is_err() {
+                    return Err("Hint worker termination failed; cleanup is unconfirmed.".into());
+                }
+                let cleanup = Instant::now();
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) => {
+                            return Err("Hint diagnostic timed out; worker exited.".into());
+                        }
+                        Ok(None) if cleanup.elapsed() < Duration::from_secs(1) => {
+                            std::thread::sleep(Duration::from_millis(25));
+                        }
+                        _ => return Err("Hint worker exit could not be confirmed.".into()),
+                    }
+                }
             }
         }
     }

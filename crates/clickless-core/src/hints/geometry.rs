@@ -70,12 +70,7 @@ pub fn place_badge(
         (clipped.x, bottom),
     ];
     for (x, y) in anchors {
-        let badge = Rect::new(
-            x.clamp(monitor.x, max_x),
-            y.clamp(monitor.y, max_y),
-            w,
-            h,
-        );
+        let badge = Rect::new(x.clamp(monitor.x, max_x), y.clamp(monitor.y, max_y), w, h);
         if occupied
             .iter()
             .all(|other| intersection(badge, *other).is_none())
@@ -99,7 +94,10 @@ mod tests {
             visible_bounds(target, window, &[monitor], (-1870, 10)),
             Some(Rect::new(-1900, 0, 50, 30))
         );
-        assert_eq!(visible_bounds(target, window, &[monitor], (-1930, 10)), None);
+        assert_eq!(
+            visible_bounds(target, window, &[monitor], (-1930, 10)),
+            None
+        );
     }
 
     #[test]

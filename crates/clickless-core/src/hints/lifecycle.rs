@@ -251,10 +251,7 @@ mod tests {
         );
         let request = c.begin(SCOPE, 5, 100).unwrap();
         c.accept(request, SCOPE, 6, vec![TARGET]).unwrap();
-        assert!(matches!(
-            c.press('a', SCOPE, 7),
-            Outcome::Selected { .. }
-        ));
+        assert!(matches!(c.press('a', SCOPE, 7), Outcome::Selected { .. }));
         let moved = Target {
             bounds: Rect::new(-99, 10, 20, 20),
             ..TARGET
@@ -275,10 +272,7 @@ mod tests {
         let old = select(&mut c);
         let new = c.begin(SCOPE, 3, 100).unwrap();
         c.accept(new, SCOPE, 4, vec![TARGET]).unwrap();
-        assert!(matches!(
-            c.press('a', SCOPE, 5),
-            Outcome::Selected { .. }
-        ));
+        assert!(matches!(c.press('a', SCOPE, 5), Outcome::Selected { .. }));
         assert_eq!(
             c.take_revalidated_candidate(old.generation(), SCOPE, 3, Some(TARGET)),
             None

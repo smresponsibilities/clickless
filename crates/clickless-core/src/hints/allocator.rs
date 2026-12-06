@@ -23,11 +23,7 @@ pub fn labels(count: usize) -> Result<Vec<String>, BuildError> {
     if count > MAX_TARGETS {
         return Err(BuildError::TooMany);
     }
-    let mut leaves: Vec<Vec<u8>> = ALPHABET
-        .iter()
-        .take(count)
-        .map(|key| vec![*key])
-        .collect();
+    let mut leaves: Vec<Vec<u8>> = ALPHABET.iter().take(count).map(|key| vec![*key]).collect();
     while leaves.len() < count {
         // Prefer expanding a shallow, less comfortable leaf. Reverse
         // index gives deterministic ties while preserving earlier keys.
@@ -63,9 +59,7 @@ mod tests {
             let mut codes = labels(count).unwrap();
             assert_eq!(codes.len(), count);
             assert!(codes.iter().all(|c| {
-                !c.is_empty()
-                    && c.len() <= 3
-                    && c.bytes().all(|key| ALPHABET.contains(&key))
+                !c.is_empty() && c.len() <= 3 && c.bytes().all(|key| ALPHABET.contains(&key))
             }));
             codes.sort_unstable();
             assert!(codes.windows(2).all(|p| !p[1].starts_with(&p[0])));
