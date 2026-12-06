@@ -1356,7 +1356,7 @@ mod asset_tests {
         ] {
             let path = icon.path();
             assert!(
-                registered.iter().any(|name| *name == path),
+                registered.contains(&path),
                 "missing navigation asset: {path}"
             );
         }

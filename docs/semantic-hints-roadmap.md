@@ -1,0 +1,129 @@
+# Clickless semantic navigation — independent technical review and shipping roadmap
+
+Date: 2026-12-06. Draft [PR #10](https://github.com/smresponsibilities/clickless/pull/10); implementation checkpoint `e19f8c2f17c2f3cc4c2ec81c6861f05bc401378a`. Do not merge or advertise Homerow parity yet. This is a proposed engineering roadmap and independent-review request, not a review performed by a second LLM.
+
+## 1. Product goal and non-goals
+
+Make Clickless a free, open-source, keyboard-driven alternative to paid semantic navigation tools, by combining its existing spatial grid and free-pointer modes with a third, opt-in semantic target mode. Keep original native bindings and existing users' configurations intact. Start Windows, then macOS, then Linux. Do not promise Wayland-wide capture/output; enumerate compositor capabilities. No copying proprietary Homerow code, branding, assets or behavior that depends on private APIs. Do not add telemetry, cloud vision, persistent element names or licensing nags. No default activation until conflict and accessibility audits.
+
+## 2. Competitor research (observed public documentation, not interactive testing)
+
+| Reference | Documented capability / consequence |
+|---|---|
+| [Homerow product](https://homerow.app/) | macOS 13+, button/link labels, $25 one-time, trial reminder every 50 activations. |
+| [Homerow changelog](https://homerow.app/changelog) | 3.0.0 Nov 16 2026: downloadable local vision model, stable editable labels, label styling, instant Spaces switching, shortcut recorder/Hyperkey, opt-in stats. Earlier releases: click chains; scroll half-screen/top/bottom; ignore apps; Mission Control; keyboard-layout fixes; Chromium tree loading; no chained clicks into text fields. |
+| [Mousemaster](https://github.com/petoncle/mousemaster) | Open-source Windows/macOS competitor, configurable modes, chords and remapping. |
+| [Mousemaster configuration](https://github.com/petoncle/mousemaster/blob/main/docs/configuration-reference.md) | UI hints from OS accessibility APIs alongside coordinate hint meshes; configurable overlays and pointer behavior. |
+| [Mousemaster releases](https://github.com/petoncle/mousemaster/releases) | Empty hint meshes can leave mode, semantic hints and fixes. |
+| [Mousemaster neo-mousekeys](https://github.com/petoncle/mousemaster/blob/main/docs/neo-mousekeys-wasd.md) | Select a semantic target then move/act in pointer mode. |
+| [Mousemaster neru preset](https://github.com/petoncle/mousemaster/blob/main/docs/neru.md) | Recursive grids and semantic hints coexist. |
+| [warpd manual](https://github.com/rvaiya/warpd/blob/master/warpd.1.md) | Modal virtual pointer: normal, spatial hint and grid movement complement each other. |
+
+The differentiator is not merely semantic labels; Mousemaster already has these. Validate fewer key presses, faster target acquisition, fewer errors and simpler onboarding with controlled tests before making superiority claims. Competitor feature coverage is not independently device-tested.
+
+## 3. Current code map and review risks
+
+| File | Role / audit question |
+|---|---|
+| crates/clickless-core/src/hints.rs | Deterministic fixed-width labels, 9-letter alphabet, 729 limit, exact selection, prefix and cancellation. Is allocation ergonomic? Are persistent labels necessary in first release? |
+| crates/clickless-core/src/hints/lifecycle.rs | Session generation, foreground/revision, expiry and candidate consumption. Is scope invalidation complete? Are callers monotonic? Can controller reset/recreation reuse generations? |
+| crates/clickless-platform/src/windows/hint_probe.rs | Experimental read-only UIA probe. Check COM ownership, null-interface error distinction, bounded traversal, password exclusion, role coverage, duplicate semantics, occlusion, physical coordinates, DPI and hit tests. |
+| crates/clickless-cli/src/bin/clicklessctl.rs | Optional probe process supervisor; no input injection. Verify kill/reap behavior, inherited console and direct worker flag; no unbounded wait claim without tests. |
+| crates/clickless-platform/Cargo.toml, crates/clickless-cli/Cargo.toml | Opt-in feature using existing windows dependency. Verify lockfile, cargo package, no-default/all-features and binary size. |
+| crates/clickless-platform/src/windows/mod.rs | Current keyboard callback, overlay queue, deferred grid events, chord guard and capture release. Integrate only after event/release ownership audit. |
+| crates/clickless-platform/src/windows/display.rs | Mixed-DPI geometry; establish UIA physical pixel contract and actual overlay/output contract. |
+| crates/clickless-platform/src/macos/geometry.rs | Core Quartz top-left logical points versus AppKit bottom-left. |
+| crates/clickless-core/src/grid.rs and backend/overlay.rs | Existing OverlayFrame, grid hit geometry and shared rasterizer. Separate label placement from target bounds; do not make label rectangle the click destination. |
+| crates/clickless-core/src/lib.rs, config/* | Existing Layer/Action/StateMachine, config validation, settings model and protocol. |
+| crates/clickless-platform/src/linux/{keyboard,input,overlay,poll}.rs and macos/{input,overlay,permissions,iohid_remap}.rs | Audit actual lifecycle, permission and key ownership contracts before adding integration. |
+| crates/clickless-cli/src/lib.rs, ui/* | Startup, settings and practice. New capability must be visible as unsupported/unavailable when not implemented. |
+| .github/workflows/ci.yml | Four OS builds, fmt, clippy, workspace tests, packaging; do not weaken gates. |
+
+Known limitations: probe reports aggregate counts only; current role allowlist excludes edit controls, no search, no global hook, no overlay, no native click, no runtime provider integration, no persistent labels, no macOS/Linux implementation. Strict hit identity may miss valid nested controls. Snapshot IDs are traversal-scoped and not native identity. No proven hard timeout outside CLI supervisor; a child wait/kill error must be treated as failure. Provider scope, point revalidation and successful delivery remain unimplemented. No compiler available in authoring environment. Old CI failure evidence and new run IDs in semantic-element-hints.md.
+
+## 4. Shipping slices (group coherent work, not one PR per subtask)
+
+### S0 — restore verified baseline (P0)
+- Recheck exact PR HEAD and base. Inspect all four platform CI job logs; use actual formatter. Fix only observed warnings and compile errors; preserve source/lock/package gates.
+- Review Cargo feature propagation including `cargo check -p clickless-platform --no-default-features`, `cargo test -p clickless-core`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`, `cargo fmt --all --check`, `cargo package --workspace --locked`.
+- Add mock/fixture tests for lifecycle on clock reversal, request reuse, cancel after select, old response after new request, invalidation while pending, empty/duplicate/malformed snapshots, generation exhaustion and deadline boundary. Do not rely on fresh candidate equality alone.
+- Gate: completed green CI on exact SHA, plus compiler output proving the Windows probe compiled with feature enabled. If package lock changes, explain why.
+
+### S1 — Windows discovery and deterministic fixture (P0)
+- Introduce typed provider request/result and explicit capabilities; keep native handles on the same worker COM apartment. Separate read-only discovery from action dispatch. Decide persistent helper process vs dedicated worker with bounded restart after actual measurements; a synchronous COM call can hang indefinitely.
+- Implement cached per-node property reads and bounded traversal; no unbounded FindAll on arbitrary descendants. Handle disabled, hidden, offscreen, password, virtualized, stale and duplicate items. Scope to foreground/root and verified process/window token. Include browser/Electron UIA provider quirks. Avoid reading input values, window titles and password contents. If name search later, transient accessible names only and strict privacy boundary.
+- Normalize bounds/point to a documented desktop coordinate contract, monitor clipping and negative origins; compare with existing mixed-DPI overlay/output, actual cursor location and UIA hit test. Distinguish element bounds, visible region, clickable point and label rectangle.
+- Build harmless native fixture with nested buttons, links, checkboxes, disabled/hidden/password controls, overlapping child, scroll container, moving item, modal, multiple windows. Simulate provider timeout/errors; no click on arbitrary applications in CI.
+- Gate: exact expected fixture roles/IDs, correct filtered candidates, deadline/worker teardown, no sensitive content logs, foreground and layout changes invalidate. Windows physical smoke with 100/125/150/200% scale, multi-monitor and negative origin, standard user vs elevated/protected.
+
+### S2 — label overlay, activation and first shipping interaction (P0)
+- Add distinct semantic session state without disrupting Grid/Mouse/Initial, opt-in feature/config and conflict-checked shortcut. Avoid new global hotkey defaults; reserve Escape/cancel/backspace and avoid intercepted text entry.
+- Hook fast path must not make UIA calls or paint; queue bounded work and balance consumed down/up even on cancellation, repeats, unknown keys, focus change, settings pause, sleep, shutdown, hook restart and permission loss. Test injected events and modifier chords; no silent stuck modifiers.
+- Lay out visible labels collision-aware and inside monitor, using separate visual anchor/target point; adapt glyph sizes/contrast. Filter by prefix without relabeling. Empty/unavailable/expired -> explicit grid option or cancel, never synthetic fallback click.
+- Choose one first action contract: move-only with explicit subsequent existing free-mode click, OR explicitly confirmed semantic invoke. Reviewer must justify. Never retry ambiguous mutation by clicking coordinates. Revalidate selected native identity/current actionable status/point/foreground immediately before action, hide overlay without focus theft, refuse stale result. Distinguish attempted/confirmed/uncertain.
+- Gate: fixture journeys (activate, scan, select, confirm, cancel, mismatch, timeout, invalid key, repeat, backspace, no result, switch modes) and native keyboard pass-through in ordinary typing. No changed default grid behavior. Compare screenshots and accessibility. Only ship Windows as experimental once verified.
+
+### S3 — useful parity (P1)
+- Search accessible names (opt-in transient memory, Unicode normalization, exact/substring/fuzzy ranking benchmark, no logging/serialization, exclude protected fields), separate search mode from address typing.
+- Stable session labels first; later editable per-app persistent aliases based on privacy-safe explicit user configuration. No silent cross-session ID reuse. Collision policy, localization, keyboard layout and reset.
+- Click vs move/focus, right-click and double-click explicit, repeated clicking with re-scan per action and stop for text entry/focus changes. Scrollable region hints + line/page/half-page/start/end with provider/actual scroll semantics. Chaining is never blind repeat.
+- Appearance: light/dark/high-contrast, font size, hint alphabet, placement, reduced motion, custom shortcuts and ignored apps. Add capability-aware onboarding, practice, troubleshooting and opt-in local performance summary that does not collect arbitrary keys or native content.
+- Gate: fixture and hardware matrix plus tasks using browsers, native settings, VS Code/Electron, file manager and difficult custom canvas with explicit grid fallback. Measure actual correctness and input overhead.
+
+### S4 — macOS provider (P1, separate platform gate)
+- AXIsProcessTrusted/permissions; AXUIElement application/focused window, bounded traversal, supported AX actions and attributes, AXUIElementSetMessagingTimeout, AXUIElementCopyElementAtPosition and native identity. Use documented APIs, no private APIs to clone instant Spaces switching.
+- Coordinate mapping must use actual Quartz/AppKit logical points; verify Retina, mixed displays and negative origins; release capture if permission changes, app focus changes, tap disabled, or device sleep.
+- Permission onboarding and troubleshooting for accessibility/input monitoring as required by actual architecture. No screen recording needed for semantic-only path.
+- Gate: native macOS Apple Silicon and Intel if supported; Safari, Finder, System Settings, Chromium and Electron. Explicit unsupported and permission-denied states, no hidden focus steals.
+
+### S5 — Linux (P1, no unsupported claims)
+- AT-SPI via maintained Rust D-Bus bindings or documented native library, decide dependency/license/packaging after spike. Scope active app/window with verified compositor/session data. Require visible/showing/enabled and supported action/component interfaces; cap IPC and handle disconnect/object reuse.
+- Keep accessibility discovery separate from existing evdev/X11 capture/output. Do not bypass Wayland isolation; assess portal InputCapture, RemoteDesktop, compositor protocols and consent individually. X11 first; Wayland only where actual tested support.
+- Gate: GNOME/KDE, X11 and separately supported Wayland environments, GTK/Qt/browser/Electron. Document limitations and permission setup.
+
+### S6 — differentiation and advanced research (P2)
+- Seamless explicit semantic -> grid refinement around actual selected rect -> free movement, and reverse transition. No wrong-click-on-transition.
+- Nearest eligible element preview (explicit confirmation, ties and stale invalidation); compare with regular hints. Keyboard-driven drag and accessible scroll container selection; test balanced release on every failure.
+- On-device vision/OCR only after semantic release: optional separately downloaded model with checksum, license/model card, offline processing, explicit screen-capture permission, private/ignored-app exclusions and clear candidate provenance. No data sent externally; no silent capture; no automatic action from prediction. Measure false positive rate and actual hardware cost. Existing spatial grid already works for inaccessible custom content; justify cost versus benefit.
+- Workspace/desktop switching only with documented OS APIs and demonstrated demand. Avoid system-wide shortcut remapping until conflict/permission audit. Do not invent AI or model capabilities.
+- Gate: independent privacy/security review, evidence of benefit over grid, representative benchmark, model/license and supply-chain audit.
+
+## 5. Test and performance protocol
+
+Targets are proposed acceptance criteria, not measured outcomes. Capture hook must have zero synchronous provider calls; test p50/p95/p99 latency and max on fixed fixture with cold/warm scans, 10/100/300/729 candidates, normal input and repeated activation. Report hardware/OS/app/version/build mode/fixture and sampling method. Proposed initial goal: p95 usable fixture hints <=250 ms warm on a reference machine; if unmet, present truthful loading/cancel state and report coverage/latency tradeoff, do not fabricate numbers. Hard deadline and bounded concurrency must be tested with deliberate hung provider and child shutdown. Compare original grid and feature-disabled baseline for input latency, idle CPU, RSS and binary size; choose budget after measurement. Test error rate, key count, time to target, cancellation/recovery, false-positive rate, accessibility and fatigue; compare with actual competitor when available. No global key history or desktop screenshots in logs. Tests should use local harmless fixtures, never arbitrary applications with destructive actions.
+
+## 6. Primary API sources for independent verification
+
+- [Microsoft UIA threading](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-threading)
+- [UIA caching](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-cachingforclients)
+- [UIA obtaining elements](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-obtainingelements)
+- [ElementFromPoint](https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomation-elementfrompoint)
+- [CompareElements](https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomation-compareelements)
+- [Invoke pattern](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-implementinginvoke): element may vanish and invocation semantics can be asynchronous; no ambiguous retry.
+- [windows 0.62.2 IUIAutomationElement bindings](https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/UI/Accessibility/struct.IUIAutomationElement.html)
+- [IUIAutomation](https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/UI/Accessibility/struct.IUIAutomation.html)
+- [Tree walker](https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/UI/Accessibility/struct.IUIAutomationTreeWalker.html)
+- [CoInitializeEx](https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/System/Com/fn.CoInitializeEx.html), [CoCreateInstance](https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/System/Com/fn.CoCreateInstance.html)
+- [Apple AXUIElement](https://developer.apple.com/documentation/applicationservices/axuielement_h), [messaging timeout](https://developer.apple.com/documentation/applicationservices/1459345-axuielementsetmessagingtimeout), [hit test](https://developer.apple.com/documentation/applicationservices/1462077-axuielementcopyelementatposition)
+- [AT-SPI Accessible](https://gnome.pages.gitlab.gnome.org/at-spi2-core/libatspi/class.Accessible.html), [Component](https://gnome.pages.gitlab.gnome.org/at-spi2-core/libatspi/iface.Component.html), [Action](https://gnome.pages.gitlab.gnome.org/at-spi2-core/devel-docs/doc-org.a11y.atspi.Action.html)
+- [XDG InputCapture portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.InputCapture.html), [RemoteDesktop portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.RemoteDesktop.html)
+
+These pages were retrieved as documentation/search results; not all were read cover-to-cover. Verify exact locked versions rather than assuming current docs match Cargo.lock.
+
+## 7. Copyable external web-enabled LLM prompt
+
+Perform a hostile, independent engineering/product/security review of Clickless's semantic-navigation proposal. READ-ONLY. Do not write code to the repo, approve the PR, post comments, merge, deploy or recommend disabling tests. Repository https://github.com/smresponsibilities/clickless, PR https://github.com/smresponsibilities/clickless/pull/10, branch feat/semantic-element-hints. Verify current branch HEAD and compare to main; implementation checkpoint e19f8c2f17c2f3cc4c2ec81c6861f05bc401378a. Read full diff, actual code at pinned SHA, docs/semantic-element-hints.md and this roadmap; follow actual workflow run/job logs, not PR status alone. If access to repo/logs is unavailable, explicitly list missing evidence and request exact files; do not invent it.
+
+Research extensively using dated official Homerow changelog (3.0.0 Nov 16 2026), Mousemaster, Shortcat, warpd and comparable free tools, primary Windows UIA, Apple AX and AT-SPI/Wayland docs, Rust binding versions and license constraints. Separate current observed feature availability from claims and prototypes; no copying proprietary source. Compare value vs complexity for a free Rust cross-platform app. Challenge every claim of parity, performance, compatibility, privacy and architectural necessity.
+
+Deliver:
+1. Exact head/base/CI evidence table, commands and failed logs; classify preexisting vs PR-introduced failures.
+2. File-and-line anchored review, P0/P1/P2 issues, concrete counterexamples and minimal repairs. Look particularly for cross-window focus races (including away-and-back), reuse of HWND/snapshot IDs, timeout and child kill/reap, COM null-interface behavior, stale or spoofed provider results, duplicate/nested hit targets, DPI/coordinate mismatch, password descendants, inaccessible controls, label collision/keyboard layout, repeat and stuck key suppression, action ambiguity and no retry, permission loss and fail-closed recovery.
+3. Compare viable architectures: single worker, supervised helper process, provider abstraction, snapshot and commit validation, move-only vs semantic invocation, overlay reuse vs dedicated labels; include dependency/IPC/packaging costs, privacy, failure modes. Choose smallest safe implementation; explain rejected options.
+4. Feature parity matrix: competitor, feature, platform, source/date, Clickless existing/partial/absent/unsupported, effort, value, prerequisites, measurable acceptance test. Include search, stable labels, click chain, scroll regions, mode switching, multiple monitors, ignored apps, label styles, keyboard layouts, global shortcut conflicts, practice, vision fallback, workspace switching. Verify competitor status; do not claim every feature essential.
+5. Revised dependency-ordered roadmap grouped into 4–7 shipping slices, with concrete files, public interfaces/state transitions, P0 gates, test fixtures, commands, Windows/macOS/Linux capability matrix and manual device gates. Separate shipping MVP from later work; no unnecessary micro-ticket bureaucracy.
+6. Adversarial tests and benchmark protocol with realistic budgets labeled proposals, not measurements; include low-resource and large-tree/hung-provider cases. No desktop-content telemetry.
+7. Release/marketing readiness decision, actual blockers and what is needed to certify each platform. Draft a concise implementation handoff prompt for next worker with verified checkpoint and exact immediate tasks.
+8. Primary-source URLs and dates next to claims, note inaccessible data, mark inferences and unresolved decisions. Be skeptical: do not merely rephrase this roadmap. Suggest better design if evidence warrants it.
+
+Return the complete review and revised roadmap as Markdown, suitable to paste back into ChatGPT. No actual external review has yet been performed by this author.

@@ -28,6 +28,7 @@ path = "src/bin/clickless-settings.rs"
 # available in builds without this feature.
 default = ["winui3", "gpui-settings"]
 winui3 = ["clickless-platform/winui3"]
+semantic-hints = ["clickless-platform/semantic-hints"]
 gpui-settings = ["clickless-platform/gpui-settings", "dep:gpui-kit"]
 
 [dependencies]

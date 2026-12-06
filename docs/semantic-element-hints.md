@@ -1,0 +1,52 @@
+# Experimental element hints (semantic targeting)
+
+This is a clean-room Clickless feature inspired by observable Homerow and mousemaster behavior, not a port or dependency on either product. Existing grid and free pointer modes remain unchanged.
+
+## Slice 1 (this draft)
+Pure Rust snapshot labeling and prefix selection with bounded capacity, deterministic spatial order, negative desktop coordinates, checked bounds, unique opaque IDs, backspace, no-match recovery, cancellation and generation validation. No native click, scan, hook, new dependencies, settings change, or enabled-by-default feature. Tests are supplied but not executed in the authoring environment (no Rust compiler). Generation is a caller contract, not proof that a live target is still valid.
+
+## Slice 2: first native provider, Windows
+Use UI Automation on a dedicated worker (COM lifetime/thread ownership), active foreground window only, bounded traversal, batch cached bounds/control type/enabled/offscreen properties. Do not log names or values, read password contents, or enumerate background windows. Filter visible actionable controls and clip to verified monitor bounds; distinguish actionable containers from nested duplicate controls. Handle elevated/protected windows, inaccessible custom canvas, provider timeouts and empty results by returning to the existing grid without input. Use explicit cancellation and discard late results by generation; never block a keyboard hook. A worker timeout is not guaranteed to interrupt a blocked COM call: bound concurrency and abandon stale results, with a helper process considered if needed.
+
+## Slice 3: integration
+Opt-in configurable activation, no default shortcut changes until conflict audit. Integrate separate mode with balanced key suppression and release, Esc cancels, backspace clears prefix, invalid keys don't click, no repeat dispatch. Reuse existing overlay frames where compatible; add collision-aware placement without changing actual target bounds. On selection hide overlay and revalidate foreground window, element identity, current visibility, enabled state, coordinates and hit-test before a single explicit action. If invalid, cancel; do not click stale geometry. No automatic coordinate click after failed or uncertain semantic invocation. No implicit fallback action; user deliberately selects grid. For first release choose one activation strategy and test it; action-pattern invocation and physical pointer placement are distinct contracts. Never silently synthesize an action after an uncertain invocation.
+
+## Slice 4: macOS then Linux
+macOS AXUIElement, explicit Accessibility permission, per-provider timeouts, existing coordinate conversion tests and AXPress only when supported. Linux AT-SPI with actual app/compositor capabilities, no blanket Wayland support claim. No OCR, screen capture, cloud calls or ML in MVP.
+
+## Acceptance
+Core test, fmt, clippy; fixture-provider race tests (late result, stale focus, permission revocation, duplicates, timeout, empty, repeated key, partial prefix, cancellation); native physical Windows mixed-DPI/multi-monitor app matrix including browser, native settings, Electron, elevated window and canvas; keyboard continues normally after every abort; no capture changes in existing modes. Then repeat provider-specific gates for macOS/Linux. Explicit benchmark and screenshots before marketing support claims.
+
+## Sources
+- https://homerow.app/
+- https://homerow.app/changelog
+- https://github.com/petoncle/mousemaster/blob/main/docs/configuration-reference.md
+- https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-cachingforclients
+- https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-threading
+- https://developer.apple.com/documentation/applicationservices/axuielement_h
+- https://gnome.pages.gitlab.gnome.org/at-spi2-core/libatspi/method.Component.get_extents.html
+
+
+## Review checkpoint — 2026-12-06
+
+Implementation commit: `e19f8c2f17c2f3cc4c2ec81c6861f05bc401378a`. Earlier head a14ceeea79db842e6cfe8b78a0a9e5586d55bd02 failed format check on all four runners in both runs 47580231707 and 47580228430. Ubuntu job 145862763402 provided exact one-line formatting diff. Base run 47580124481 failed Clippy on all four runners; Ubuntu job 145862418422 identified manual_contains in clickless-cli/src/ui/mod.rs:1359. Both changes applied on this feature branch only. New runs 47677218761 and 47677212497 were observed in progress. No local Rust toolchain or physical device available. Not certified.
+
+### What is actually implemented
+- Existing fixed-width prefix-free home-row labels and pure HintSession (five tests).
+- New hints/lifecycle.rs Controller owns a pending scan, active snapshot, selected candidate; cancellation invalidates all; monotonic generation, caller-provided window/revision and deadline, late replies do not cancel newer sessions, take_revalidated_candidate consumes matching-generation candidate even on mismatch. Six tests written. Caller must supply monotonic time, stable controller ownership, revision invalidation and independently observed identity/geometry. This is not input dispatch authorization.
+- Optional semantic-hints feature in platform and CLI; default feature list unchanged. Windows-only opt-in hint_probe.rs uses COM MTA, foreground root/control view walker, conservative control-type list, enabled/offscreen/password checks, positive bounding rect, provider clickable point on enumerated monitor, strict UIA CompareElements hit test. No text or values requested. It reports only aggregate visited/candidate counts. Nodes <=2048, depth <=40, candidates <=729; cooperative 5s budget; CLI supervisor outer 8s process timeout, 3s user focus-switch opportunity. Does not install hooks, invoke, move, click, change config, read names or collect screenshots. The inner worker flag is an implementation detail and should not be used directly (no outer timeout).
+- Exact UIA candidate counts, mixed DPI, COM traversal errors, clock/scope contracts, and process termination semantics still need native tests. Bounds/point are distinct; a count is not evidence a center click would succeed. No provider-handle persistence or action revalidation implemented. The current probe intentionally misses many controls (including text entry, nested hits, and custom canvases); no full compatibility claim.
+
+Build after CI is green:
+```powershell
+cargo build -p clickless --bin clicklessctl --features semantic-hints
+.\target\debug\clicklessctl.exe --inspect-hints
+```
+Switch to a harmless fixture window during the three seconds. This only prints counts. Do not use existing --smoke-output as a substitute: that command sends real input. Do not run an experimental binary against sensitive applications or elevated windows. No new shipping feature enabled.
+
+### External review resources and plan
+See [Homerow parity roadmap and independent review packet](semantic-hints-roadmap.md). Keep the PR draft until the provider and runtime gates pass; this commit alone is not a Homerow alternative.
+
+### Formatter follow-up
+
+Implementation runs 47677218761 and 47677212497 completed with Format check failures on all four runners. Job 146169703825 supplied the exact Rustfmt changes applied in the next commit (CLI argument guard, lifecycle constructor/test and Windows probe). No build/test pass is claimed. The roadmap was added in 889cb116. Check the newest exact HEAD, not an earlier run. Native verification remains outstanding.

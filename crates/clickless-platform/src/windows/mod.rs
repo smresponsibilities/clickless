@@ -29,6 +29,9 @@ pub mod winui_host;
 #[cfg(all(windows, feature = "winui3"))]
 pub(crate) mod winui_windows;
 
+#[cfg(feature = "semantic-hints")]
+pub mod hint_probe;
+
 use clickless_core::backend::{Button, Dir, NullOverlay, OutputBackend, OverlayBackend};
 use clickless_core::config::Config;
 use clickless_core::grid::OverlayFrame;
