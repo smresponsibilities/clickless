@@ -147,6 +147,23 @@ impl DiscoverySnapshot {
     }
 }
 
+/// All entries must have the same point. Only choose the innermost member
+/// of a single ancestor chain; unrelated siblings are ambiguous even if
+/// a common ancestor is also present. This is not a native hit-test proof.
+pub fn resolve_point_conflict(group: &[(Candidate, Vec<u64>)]) -> Option<Candidate> {
+    let (deepest, ancestors) = group.iter().max_by_key(|(_, path)| path.len())?;
+    if group.iter().all(|(item, path)| {
+        item.point == deepest.point
+            && (item.target.id == deepest.target.id && path == ancestors
+                || ancestors.starts_with(path)
+                    && ancestors.get(path.len()) == Some(&item.target.id))
+    }) {
+        Some(*deepest)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,6 +196,28 @@ mod tests {
             role: SemanticRole::Button,
             is_password: false,
         }
+    }
+
+    #[test]
+    fn nested_interactive_conflict_prefers_child_but_siblings_are_ambiguous() {
+        let parent = Candidate { role: SemanticRole::Tab, ..candidate() };
+        let child = Candidate {
+            target: Target { id: 2, ..parent.target },
+            role: SemanticRole::Button,
+            ..parent
+        };
+        let sibling = Candidate {
+            target: Target { id: 3, ..parent.target },
+            ..child
+        };
+        assert_eq!(
+            resolve_point_conflict(&[(parent, vec![]), (child, vec![1])]),
+            Some(child)
+        );
+        assert_eq!(
+            resolve_point_conflict(&[(child, vec![1]), (parent, vec![]), (sibling, vec![1])]),
+            None
+        );
     }
 
     #[test]

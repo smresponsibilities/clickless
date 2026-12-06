@@ -5,7 +5,7 @@ use ::windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
 use ::windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomation2, IUIAutomationElement, TreeScope_Element,
+    CUIAutomation, IUIAutomation2, IUIAutomationElement, TreeScope_Element,
     UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
     UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_HyperlinkControlTypeId,
     UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
@@ -17,6 +17,8 @@ use clickless_core::grid::Rect;
 use clickless_core::hints::geometry::visible_bounds;
 use clickless_core::hints::{HintSession, MAX_TARGETS, Target};
 use std::collections::HashMap;
+use clickless_core::hints::snapshot::{Candidate, SemanticRole};
+mod occlusion;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, RECT};
 use windows_sys::Win32::System::Threading::{
@@ -156,31 +158,29 @@ fn optional_element(
 }
 
 fn candidate(
-    automation: &IUIAutomation,
     element: &IUIAutomationElement,
     window: Rect,
     monitors: &[Rect],
+    occluders: &[Rect],
     id: u64,
-) -> Option<(Target, (i64, i64))> {
+) -> Option<Candidate> {
     // All untrusted provider failures here mean omission, not permission
     // to dispatch an action. Only conservative control types are sampled.
     unsafe {
         let role = element.CachedControlType().ok()?;
-        if ![
-            UIA_ButtonControlTypeId,
-            UIA_CheckBoxControlTypeId,
-            UIA_ComboBoxControlTypeId,
-            UIA_HyperlinkControlTypeId,
-            UIA_ListItemControlTypeId,
-            UIA_MenuItemControlTypeId,
-            UIA_RadioButtonControlTypeId,
-            UIA_TabItemControlTypeId,
-            UIA_TreeItemControlTypeId,
-        ]
-        .contains(&role)
-            || !element.CachedIsEnabled().ok()?.as_bool()
-            || element.CachedIsOffscreen().ok()?.as_bool()
-        {
+        let roles = [
+            (UIA_ButtonControlTypeId, SemanticRole::Button),
+            (UIA_CheckBoxControlTypeId, SemanticRole::Toggle),
+            (UIA_ComboBoxControlTypeId, SemanticRole::ComboBox),
+            (UIA_HyperlinkControlTypeId, SemanticRole::Link),
+            (UIA_ListItemControlTypeId, SemanticRole::ListItem),
+            (UIA_MenuItemControlTypeId, SemanticRole::MenuItem),
+            (UIA_RadioButtonControlTypeId, SemanticRole::Toggle),
+            (UIA_TabItemControlTypeId, SemanticRole::Tab),
+            (UIA_TreeItemControlTypeId, SemanticRole::TreeItem),
+        ];
+        let role = roles.iter().find(|(kind, _)| *kind == role)?.1;
+        if !element.CachedIsEnabled().ok()?.as_bool() || element.CachedIsOffscreen().ok()?.as_bool() {
             return None;
         }
         let rect = element.CachedBoundingRectangle().ok()?;
@@ -199,11 +199,16 @@ fn candidate(
         }
         let (x, y) = (i64::from(point.x), i64::from(point.y));
         let bounds = visible_bounds(bounds, window, monitors, (x, y))?;
-        let hit = automation.ElementFromPoint(point).ok()?;
-        if !automation.CompareElements(element, &hit).ok()?.as_bool() {
+        // Provisional discovery only. Do not issue per-target hit-test RPCs.
+        if occluders.iter().any(|rect| rect.contains(x, y)) {
             return None;
         }
-        Some((Target { id, bounds }, (x, y)))
+        Some(Candidate {
+            target: Target { id, bounds },
+            point: (x, y),
+            role,
+            is_password: false,
+        })
     }
 }
 
@@ -220,6 +225,7 @@ pub fn inspect() -> Result<ProbeStats, String> {
     }
     let identity = WindowIdentity::capture(window)?;
     let bounds = window_bounds(window)?;
+    let occluders = occlusion::above(window.0)?;
     let displays = super::display::displays();
     let monitors: Vec<_> = displays.iter().map(|display| display.rect).collect();
     if monitors.is_empty() {
@@ -267,11 +273,11 @@ pub fn inspect() -> Result<ProbeStats, String> {
         unsafe { automation.ControlViewWalker() }.map_err(|_| "Cannot resolve UIA control view")?;
     // Stack entries visit one node and optionally its sibling. Never
     // traverse the foreground root's siblings (other windows).
-    let mut stack = vec![(root, 0, false)];
+    let mut stack = vec![(root, 0, false, Vec::<u64>::new())];
     let mut visited = 0;
     let mut points = HashMap::new();
     let mut found = 0;
-    while let Some((element, depth, sibling)) = stack.pop() {
+    while let Some((element, depth, sibling, ancestors)) = stack.pop() {
         guard(window, started)?;
         if visited >= MAX_NODES || depth > MAX_DEPTH {
             return Err("UIA traversal limit reached; discarded scan.".into());
@@ -282,43 +288,50 @@ pub fn inspect() -> Result<ProbeStats, String> {
                 walker.GetNextSiblingElementBuildCache(&element, &cache)
             })?
         {
-            stack.push((next, depth, true));
+            stack.push((next, depth, true, ancestors.clone()));
         }
         // Never inspect text or descend into a password subtree; unknown
         // password status is treated conservatively too.
         if unsafe { element.CachedIsPassword() }.map_or(true, |value| value.as_bool()) {
             continue;
         }
-        if let Some((target, point)) =
-            candidate(&automation, &element, bounds, &monitors, visited as u64)
+        if let Some(candidate) =
+            candidate(&element, bounds, &monitors, &occluders, visited as u64)
         {
             if found >= MAX_TARGETS {
                 return Err("Hint capacity reached; discarded scan.".into());
             }
             found += 1;
-            // Different traversal records sharing the same clickable point
-            // are ambiguous. Omit all, rather than guessing which is right.
             points
-                .entry(point)
-                .and_modify(|entry| *entry = None)
-                .or_insert(Some(target));
+                .entry(candidate.point)
+                .or_insert_with(Vec::new)
+                .push((candidate, ancestors.clone()));
         }
         guard(window, started)?;
         if let Some(child) =
             optional_element(unsafe { walker.GetFirstChildElementBuildCache(&element, &cache) })?
         {
-            stack.push((child, depth + 1, true));
+            let mut path = ancestors;
+            path.push(visited as u64);
+            stack.push((child, depth + 1, true, path));
         }
     }
     guard(window, started)?;
     if super::display::displays() != displays
         || WindowIdentity::capture(window)? != identity
         || window_bounds(window)? != bounds
+        || occlusion::above(window.0)? != occluders
     {
         return Err("Window identity or display geometry changed; discarded scan.".into());
     }
     guard(window, started)?;
-    let targets: Vec<_> = points.into_values().flatten().collect();
+    let targets: Vec<_> = points
+        .into_values()
+        .filter_map(|group| {
+            clickless_core::hints::snapshot::resolve_point_conflict(&group)
+                .map(|candidate| candidate.target)
+        })
+        .collect();
     let candidates = if targets.is_empty() {
         0
     } else {
