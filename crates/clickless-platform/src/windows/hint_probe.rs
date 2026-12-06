@@ -98,9 +98,8 @@ impl WindowIdentity {
         let mut exit = FILETIME::default();
         let mut kernel = FILETIME::default();
         let mut user = FILETIME::default();
-        let ok = unsafe {
-            GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user)
-        };
+        let ok =
+            unsafe { GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user) };
         unsafe { CloseHandle(process) };
         let mut current_pid = 0;
         let current_thread = unsafe { GetWindowThreadProcessId(window.0, &mut current_pid) };
@@ -305,9 +304,9 @@ pub fn inspect() -> Result<ProbeStats, String> {
                 .or_insert(Some(target));
         }
         guard(window, started)?;
-        if let Some(child) = optional_element(unsafe {
-            walker.GetFirstChildElementBuildCache(&element, &cache)
-        })? {
+        if let Some(child) =
+            optional_element(unsafe { walker.GetFirstChildElementBuildCache(&element, &cache) })?
+        {
             stack.push((child, depth + 1, true));
         }
     }
