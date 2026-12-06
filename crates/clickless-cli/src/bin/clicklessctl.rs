@@ -13,7 +13,10 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    if args.iter().any(|arg| arg == "--inspect-hints" || arg == "--inspect-hints-worker") {
+    if args
+        .iter()
+        .any(|arg| arg == "--inspect-hints" || arg == "--inspect-hints-worker")
+    {
         if args.len() != 1 {
             return Err("Hint inspection must be used as a standalone argument.".into());
         }
@@ -30,7 +33,9 @@ fn run() -> Result<(), String> {
             return supervise_probe();
         }
         #[cfg(not(all(windows, feature = "semantic-hints")))]
-        return Err("Hint inspection requires Windows and the semantic-hints build feature.".into());
+        return Err(
+            "Hint inspection requires Windows and the semantic-hints build feature.".into(),
+        );
     }
     clickless_cli::run()
 }

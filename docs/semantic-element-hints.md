@@ -46,3 +46,7 @@ Switch to a harmless fixture window during the three seconds. This only prints c
 
 ### External review resources and plan
 See [Homerow parity roadmap and independent review packet](semantic-hints-roadmap.md). Keep the PR draft until the provider and runtime gates pass; this commit alone is not a Homerow alternative.
+
+### Formatter follow-up
+
+Implementation runs 47677218761 and 47677212497 completed with Format check failures on all four runners. Job 146169703825 supplied the exact Rustfmt changes applied in the next commit (CLI argument guard, lifecycle constructor/test and Windows probe). No build/test pass is claimed. The roadmap was added in 889cb116. Check the newest exact HEAD, not an earlier run. Native verification remains outstanding.

@@ -151,17 +151,14 @@ pub fn inspect() -> Result<ProbeStats, String> {
         }
         visited += 1;
         if sibling {
-            if let Some(next) =
-                optional_element(unsafe { walker.GetNextSiblingElement(&element) })?
+            if let Some(next) = optional_element(unsafe { walker.GetNextSiblingElement(&element) })?
             {
                 stack.push((next, depth, true));
             }
         }
         // Never inspect text or descend into a password subtree; unknown
         // password status is treated conservatively too.
-        if unsafe { element.CurrentIsPassword() }
-            .map_or(true, |value| value.as_bool())
-        {
+        if unsafe { element.CurrentIsPassword() }.map_or(true, |value| value.as_bool()) {
             continue;
         }
         if let Some(target) = candidate(&automation, &element, &monitors, visited as u64) {

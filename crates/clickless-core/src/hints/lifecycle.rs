@@ -86,8 +86,8 @@ impl Controller {
         }
         self.pending = None;
         Self::check(request, scope, now_ms)?;
-        let session = HintSession::new(request.generation, targets)
-            .map_err(Failure::InvalidSnapshot)?;
+        let session =
+            HintSession::new(request.generation, targets).map_err(Failure::InvalidSnapshot)?;
         self.active = Some((request, session));
         Ok(())
     }
@@ -185,10 +185,7 @@ mod tests {
         let mut c = Controller::default();
         let old = c.begin(SCOPE, 0, 100).unwrap();
         let new = c.begin(SCOPE, 1, 100).unwrap();
-        assert_eq!(
-            c.accept(old, SCOPE, 2, vec![TARGET]),
-            Err(Failure::Stale)
-        );
+        assert_eq!(c.accept(old, SCOPE, 2, vec![TARGET]), Err(Failure::Stale));
         c.accept(new, SCOPE, 3, vec![TARGET]).unwrap();
         assert_eq!(c.visible().count(), 1);
     }
