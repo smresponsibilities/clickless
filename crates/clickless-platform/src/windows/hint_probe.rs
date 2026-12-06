@@ -150,11 +150,10 @@ pub fn inspect() -> Result<ProbeStats, String> {
             return Err("UIA traversal limit reached; discarded scan.".into());
         }
         visited += 1;
-        if sibling {
-            if let Some(next) = optional_element(unsafe { walker.GetNextSiblingElement(&element) })?
-            {
-                stack.push((next, depth, true));
-            }
+        if sibling
+            && let Some(next) = optional_element(unsafe { walker.GetNextSiblingElement(&element) })?
+        {
+            stack.push((next, depth, true));
         }
         // Never inspect text or descend into a password subtree; unknown
         // password status is treated conservatively too.

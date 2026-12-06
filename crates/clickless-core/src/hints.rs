@@ -6,6 +6,9 @@ use std::collections::HashSet;
 // Bounded, UI-independent lifecycle for asynchronous discovery. A caller
 // owns the clock and invalidates scope on foreground, permission or display
 // changes. The native provider must still revalidate at dispatch time.
+pub mod allocator;
+pub mod geometry;
+pub mod key_ownership;
 pub mod lifecycle;
 
 const ALPHABET: &[u8] = b"asdfghjkl";
@@ -102,6 +105,17 @@ impl HintSession {
             prefix: String::new(),
             active: true,
         })
+    }
+
+    /// Experimental mixed-length labels, in deterministic spatial order.
+    /// Retains the same validated target set and immutable session labels.
+    pub fn new_ergonomic(generation: u64, targets: Vec<Target>) -> Result<Self, BuildError> {
+        let mut session = Self::new(generation, targets)?;
+        let labels = allocator::labels(session.hints.len())?;
+        for (hint, label) in session.hints.iter_mut().zip(labels) {
+            hint.label = label;
+        }
+        Ok(session)
     }
 
     pub fn prefix(&self) -> &str {
