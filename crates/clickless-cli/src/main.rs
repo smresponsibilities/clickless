@@ -6,9 +6,7 @@ use std::process;
 
 fn main() {
     #[cfg(all(windows, feature = "semantic-hints"))]
-    let result = clickless_platform::windows::hint_probe::verify_startup_dpi()
-        .and_then(|()| clickless_cli::run_gui());
-    #[cfg(not(all(windows, feature = "semantic-hints")))]
+    let _ = clickless_platform::windows::hint_probe::verify_startup_dpi();
     let result = clickless_cli::run_gui();
     if let Err(err) = result {
         #[cfg(windows)]

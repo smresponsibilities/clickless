@@ -1,14 +1,15 @@
 //! Explicit read-only UI Automation diagnostic. No hooks, names, values,
 //! screenshots, invocation, pointer output, or persistent identifiers.
-use ::windows::Win32::Foundation::HWND;
+use ::windows::Win32::Foundation::{HWND, POINT};
 use ::windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+    SAFEARRAY,
 };
 use ::windows::Win32::System::Ole::{
-    SafeArrayGetDim, SafeArrayGetElemsize, SafeArrayGetLBound, SafeArrayGetUBound,
-    SafeArrayGetVartype,
+    SafeArrayDestroy, SafeArrayGetDim, SafeArrayGetElement, SafeArrayGetElemsize,
+    SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayGetVartype,
 };
-use ::windows::Win32::System::Variant::{VARIANT, VT_ARRAY, VT_BOOL, VT_R8, VariantToDoubleArray};
+use ::windows::Win32::System::Variant::{VARIANT, VT_ARRAY, VT_BOOL, VT_I4, VT_R8, VariantToDoubleArray};
 use ::windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation2, IUIAutomationElement, TreeScope_Element,
     UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
@@ -16,14 +17,19 @@ use ::windows::Win32::UI::Accessibility::{
     UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_HyperlinkControlTypeId,
     UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
     UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId,
-    UIA_TabItemControlTypeId, UIA_TreeItemControlTypeId,
+    UIA_GroupControlTypeId, UIA_ImageControlTypeId, UIA_RuntimeIdPropertyId,
+    UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TreeItemControlTypeId,
 };
 use ::windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use clickless_core::grid::Rect;
 use clickless_core::hints::geometry::{provisional_center, visible_bounds};
-use clickless_core::hints::snapshot::{Candidate, PointOrigin, SemanticRole};
-use clickless_core::hints::{HintSession, MAX_TARGETS, Target};
+use clickless_core::hints::snapshot::{
+    Candidate, CoordinateSpace, DiscoverySnapshot, Monitor, PointOrigin, SelectionToken,
+    SemanticRole, WindowIdentity as SnapshotWindow,
+};
+use clickless_core::hints::{MAX_TARGETS, Target};
 use std::collections::HashMap;
+mod foreground;
 mod occlusion;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, RECT};
@@ -35,7 +41,9 @@ use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetThreadDpiAwarenessContext,
     SetProcessDpiAwarenessContext, SetThreadDpiAwarenessContext,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, GetWindowThreadProcessId};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GA_ROOT, GetAncestor, GetWindowRect, GetWindowThreadProcessId, WindowFromPoint,
+};
 
 const MAX_NODES: usize = 2048;
 const MAX_DEPTH: usize = 40;
@@ -108,10 +116,15 @@ struct WindowIdentity {
     pid: u32,
     thread: u32,
     creation: u64,
+    root: usize,
 }
 
 impl WindowIdentity {
     fn capture(window: HWND) -> Result<Self, String> {
+        let root = unsafe { GetAncestor(window.0, GA_ROOT) };
+        if root.is_null() {
+            return Err("Cannot resolve foreground root.".into());
+        }
         let mut pid = 0;
         let thread = unsafe { GetWindowThreadProcessId(window.0, &mut pid) };
         if thread == 0 || pid == 0 {
@@ -136,6 +149,7 @@ impl WindowIdentity {
         Ok(Self {
             pid,
             thread,
+            root: root as usize,
             creation: (u64::from(creation.dwHighDateTime) << 32)
                 | u64::from(creation.dwLowDateTime),
         })
@@ -159,11 +173,16 @@ fn window_bounds(window: HWND) -> Result<Rect, String> {
     Ok(bounds)
 }
 
-fn guard(window: HWND, started: Instant) -> Result<(), String> {
+fn guard(
+    window: HWND,
+    started: Instant,
+    watch: &foreground::Watch,
+    revision: u64,
+) -> Result<(), String> {
     if started.elapsed() >= BUDGET {
         return Err("UIA scan exceeded its cooperative time budget.".into());
     }
-    if unsafe { GetForegroundWindow() } != window {
+    if unsafe { GetForegroundWindow() } != window || watch.revision()? != revision {
         return Err("Foreground window changed; discarded scan.".into());
     }
     Ok(())
@@ -217,12 +236,77 @@ fn decode_point(value: &VARIANT) -> Option<(i64, i64)> {
     Some((coords[0].round() as i64, coords[1].round() as i64))
 }
 
+// A bounded cache read avoids one GetRuntimeId RPC per discovered element.
+fn runtime_id(array: *const SAFEARRAY) -> Option<Vec<i32>> {
+    if array.is_null()
+        || unsafe { SafeArrayGetDim(array) } != 1
+        || unsafe { SafeArrayGetVartype(array) }.ok()? != VT_I4
+        || unsafe { SafeArrayGetElemsize(array) } != 4
+    {
+        return None;
+    }
+    let lo = unsafe { SafeArrayGetLBound(array, 1) }.ok()?;
+    let hi = unsafe { SafeArrayGetUBound(array, 1) }.ok()?;
+    let count = i64::from(hi) - i64::from(lo) + 1;
+    if !(1..=64).contains(&count) {
+        return None;
+    }
+    let mut values = Vec::with_capacity(count as usize);
+    for index in lo..=hi {
+        let mut value = 0_i32;
+        unsafe { SafeArrayGetElement(array, &index, (&mut value as *mut i32).cast()) }.ok()?;
+        values.push(value);
+    }
+    Some(values)
+}
+
+fn cached_runtime_id(element: &IUIAutomationElement) -> Option<Vec<i32>> {
+    let value =
+        unsafe { element.GetCachedPropertyValueEx(UIA_RuntimeIdPropertyId, true) }.ok()?;
+    if value.vt().0 != (VT_ARRAY.0 | VT_I4.0) {
+        return None;
+    }
+    runtime_id(unsafe { value.Anonymous.Anonymous.Anonymous.parray })
+}
+
+struct OwnedRuntimeId(*mut SAFEARRAY);
+
+impl Drop for OwnedRuntimeId {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            let _ = unsafe { SafeArrayDestroy(self.0) };
+        }
+    }
+}
+
+fn live_runtime_id(element: &IUIAutomationElement) -> Option<Vec<i32>> {
+    let array = OwnedRuntimeId(unsafe { element.GetRuntimeId() }.ok()?);
+    runtime_id(array.0)
+}
+
 fn password_status(element: &IUIAutomationElement) -> Option<bool> {
     let value = unsafe { element.GetCachedPropertyValueEx(UIA_IsPasswordPropertyId, true) }.ok()?;
     if value.vt() != VT_BOOL {
         return None;
     }
     bool::try_from(&value).ok()
+}
+
+fn semantic_role(role: ::windows::Win32::UI::Accessibility::UIA_CONTROLTYPE_ID) -> Option<SemanticRole> {
+    let roles = [
+            (UIA_ButtonControlTypeId, SemanticRole::Button),
+            (UIA_CheckBoxControlTypeId, SemanticRole::Toggle),
+            (UIA_ComboBoxControlTypeId, SemanticRole::ComboBox),
+            (UIA_EditControlTypeId, SemanticRole::Edit),
+            (UIA_DocumentControlTypeId, SemanticRole::Document),
+            (UIA_HyperlinkControlTypeId, SemanticRole::Link),
+            (UIA_ListItemControlTypeId, SemanticRole::ListItem),
+            (UIA_MenuItemControlTypeId, SemanticRole::MenuItem),
+            (UIA_RadioButtonControlTypeId, SemanticRole::Toggle),
+            (UIA_TabItemControlTypeId, SemanticRole::Tab),
+            (UIA_TreeItemControlTypeId, SemanticRole::TreeItem),
+        ];
+    roles.iter().find(|(kind, _)| *kind == role).map(|(_, role)| *role)
 }
 
 fn candidate(
@@ -237,20 +321,7 @@ fn candidate(
     // to dispatch an action. Only conservative control types are sampled.
     unsafe {
         let role = element.CachedControlType().ok()?;
-        let roles = [
-            (UIA_ButtonControlTypeId, SemanticRole::Button),
-            (UIA_CheckBoxControlTypeId, SemanticRole::Toggle),
-            (UIA_ComboBoxControlTypeId, SemanticRole::ComboBox),
-            (UIA_EditControlTypeId, SemanticRole::Edit),
-            (UIA_DocumentControlTypeId, SemanticRole::Document),
-            (UIA_HyperlinkControlTypeId, SemanticRole::Link),
-            (UIA_ListItemControlTypeId, SemanticRole::ListItem),
-            (UIA_MenuItemControlTypeId, SemanticRole::MenuItem),
-            (UIA_RadioButtonControlTypeId, SemanticRole::Toggle),
-            (UIA_TabItemControlTypeId, SemanticRole::Tab),
-            (UIA_TreeItemControlTypeId, SemanticRole::TreeItem),
-        ];
-        let role = roles.iter().find(|(kind, _)| *kind == role)?.1;
+        let role = semantic_role(role)?;
         if !element.CachedIsEnabled().ok()?.as_bool() || element.CachedIsOffscreen().ok()?.as_bool()
         {
             return None;
@@ -292,14 +363,76 @@ fn candidate(
     }
 }
 
-/// Run on a dedicated diagnostic process/thread with no application UI.
-/// A cooperative deadline cannot interrupt an individual COM call: the
-/// CLI supervisor additionally imposes an outer process timeout.
-pub fn inspect() -> Result<ProbeStats, String> {
-    let started = Instant::now();
-    let _dpi = DpiContext::enter()?;
-    let _apartment = Apartment::initialize()?;
-    let window = unsafe { GetForegroundWindow() };
+struct RetainedCandidate {
+    candidate: Candidate,
+    element: IUIAutomationElement,
+    runtime_id: Vec<i32>,
+}
+
+struct RetainedGeneration {
+    epoch: u64,
+    generation: u64,
+    window: HWND,
+    identity: WindowIdentity,
+    snapshot_window: SnapshotWindow,
+    window_bounds: Rect,
+    displays: Vec<super::display::Display>,
+    candidates: HashMap<u64, RetainedCandidate>,
+}
+
+/// Thread-affine, read-only provider session. COM references are dropped
+/// before the apartment. No method can inject input.
+pub struct ProbeSession {
+    retained: Option<RetainedGeneration>,
+    automation: IUIAutomation2,
+    watch: foreground::Watch,
+    _apartment: Apartment,
+    _dpi: DpiContext,
+    _thread_affine: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl ProbeSession {
+    pub fn new() -> Result<Self, String> {
+        let dpi = DpiContext::enter()?;
+        let apartment = Apartment::initialize()?;
+        let watch = foreground::Watch::start()?;
+        let automation: IUIAutomation2 =
+            unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
+                .map_err(|_| "Cannot initialize UI Automation 2")?;
+        unsafe {
+            automation
+                .SetConnectionTimeout(200)
+                .map_err(|_| "Cannot configure UIA connection timeout")?;
+            automation
+                .SetTransactionTimeout(350)
+                .map_err(|_| "Cannot configure UIA transaction timeout")?;
+            automation
+                .SetAutoSetFocus(false)
+                .map_err(|_| "Cannot disable automatic UIA focus")?;
+        }
+        Ok(Self {
+            retained: None,
+            automation,
+            watch,
+            _apartment: apartment,
+            _dpi: dpi,
+            _thread_affine: std::marker::PhantomData,
+        })
+    }
+
+    pub fn cancel(&mut self) {
+        self.retained = None;
+    }
+
+    pub fn discover(
+        &mut self,
+        epoch: u64,
+        generation: u64,
+    ) -> Result<(DiscoverySnapshot, usize), String> {
+        self.cancel();
+        let started = Instant::now();
+        let revision = self.watch.revision()?;
+        let window = unsafe { GetForegroundWindow() };
     if window.0.is_null() {
         return Err("No foreground window available.".into());
     }
@@ -311,21 +444,7 @@ pub fn inspect() -> Result<ProbeStats, String> {
     if monitors.is_empty() {
         return Err("No monitor geometry available.".into());
     }
-    let automation: IUIAutomation2 =
-        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
-            .map_err(|_| "Cannot initialize UI Automation 2")?;
-    // These are per-call limits, not a hard overall deadline.
-    unsafe {
-        automation
-            .SetConnectionTimeout(200)
-            .map_err(|_| "Cannot configure UIA connection timeout")?;
-        automation
-            .SetTransactionTimeout(350)
-            .map_err(|_| "Cannot configure UIA transaction timeout")?;
-        automation
-            .SetAutoSetFocus(false)
-            .map_err(|_| "Cannot disable automatic UIA focus")?;
-    }
+    let automation = &self.automation;
     let cache = unsafe { automation.CreateCacheRequest() }
         .map_err(|_| "Cannot create UIA cache request")?;
     // Element-only caching retains the bounded walker. No unrestricted
@@ -342,6 +461,7 @@ pub fn inspect() -> Result<ProbeStats, String> {
             UIA_IsPasswordPropertyId,
             UIA_BoundingRectanglePropertyId,
             UIA_ClickablePointPropertyId,
+            UIA_RuntimeIdPropertyId,
         ] {
             cache
                 .AddProperty(property)
@@ -357,9 +477,10 @@ pub fn inspect() -> Result<ProbeStats, String> {
     let mut stack = vec![(root, 0, false, Vec::<u64>::new())];
     let mut visited = 0;
     let mut points = HashMap::new();
+    let mut retained = HashMap::new();
     let mut found = 0;
     while let Some((element, depth, sibling, ancestors)) = stack.pop() {
-        guard(window, started)?;
+        guard(window, started, &self.watch, revision)?;
         if visited >= MAX_NODES || depth > MAX_DEPTH {
             return Err("UIA traversal limit reached; discarded scan.".into());
         }
@@ -396,12 +517,22 @@ pub fn inspect() -> Result<ProbeStats, String> {
                 return Err("Hint capacity reached; discarded scan.".into());
             }
             found += 1;
-            points
-                .entry(candidate.point)
-                .or_insert_with(Vec::new)
-                .push((candidate, ancestors.clone()));
+            if let Some(runtime_id) = cached_runtime_id(&element) {
+                retained.insert(
+                    candidate.target.id,
+                    RetainedCandidate {
+                        candidate,
+                        element: element.clone(),
+                        runtime_id,
+                    },
+                );
+                points
+                    .entry(candidate.point)
+                    .or_insert_with(Vec::new)
+                    .push((candidate, ancestors.clone()));
+            }
         }
-        guard(window, started)?;
+        guard(window, started, &self.watch, revision)?;
         if status == Some(true) || (status.is_none() && text_bearing) {
             continue;
         }
@@ -413,7 +544,7 @@ pub fn inspect() -> Result<ProbeStats, String> {
             stack.push((child, depth + 1, true, path));
         }
     }
-    guard(window, started)?;
+    guard(window, started, &self.watch, revision)?;
     if super::display::displays() != displays
         || WindowIdentity::capture(window)? != identity
         || window_bounds(window)? != bounds
@@ -421,24 +552,151 @@ pub fn inspect() -> Result<ProbeStats, String> {
     {
         return Err("Window identity or display geometry changed; discarded scan.".into());
     }
-    guard(window, started)?;
-    let targets: Vec<_> = points
+    guard(window, started, &self.watch, revision)?;
+    let mut candidates: Vec<_> = points
         .into_values()
-        .filter_map(|group| {
-            clickless_core::hints::snapshot::resolve_point_conflict(&group)
-                .map(|candidate| candidate.target)
-        })
+        .filter_map(|group| clickless_core::hints::snapshot::resolve_point_conflict(&group))
         .collect();
-    let candidates = if targets.is_empty() {
-        0
-    } else {
-        HintSession::new_ergonomic(1, targets)
-            .map_err(|_| "Invalid hint snapshot")?
-            .visible()
-            .count()
+    candidates.sort_unstable_by_key(|c| c.target.id);
+    retained.retain(|id, _| candidates.iter().any(|c| c.target.id == *id));
+    let snapshot_window = SnapshotWindow {
+        token: window.0 as usize as u64,
+        process_id: identity.pid,
+        process_creation: identity.creation,
+        revision,
     };
+    let snapshot = DiscoverySnapshot::new(
+        epoch,
+        generation,
+        snapshot_window,
+        CoordinateSpace::WindowsPhysicalPixels,
+        displays
+            .iter()
+            .map(|d| Monitor {
+                bounds: d.rect,
+                scale_percent: d.scale_percent,
+            })
+            .collect(),
+        candidates,
+    )
+    .map_err(|_| "Invalid native discovery snapshot")?;
+    self.retained = Some(RetainedGeneration {
+        epoch,
+        generation,
+        window,
+        identity,
+        snapshot_window,
+        window_bounds: bounds,
+        displays,
+        candidates: retained,
+    });
+    Ok((snapshot, visited))
+    }
+
+    /// Consumes the generation on any verification attempt. Returns
+    /// evidence only, not dispatch authority. The supervisor must also
+    /// enforce a cumulative request deadline and daemon-side scope.
+    pub fn verify(&mut self, token: SelectionToken) -> Result<SelectionToken, String> {
+        let generation = self.retained.take().ok_or("No active discovery generation")?;
+        if token.worker_epoch != generation.epoch
+            || token.generation != generation.generation
+            || token.window != generation.snapshot_window
+        {
+            return Err("Stale native selection".into());
+        }
+        let retained = generation
+            .candidates
+            .get(&token.candidate.target.id)
+            .ok_or("Unknown native candidate")?;
+        if retained.candidate != token.candidate {
+            return Err("Candidate evidence changed".into());
+        }
+        let started = Instant::now();
+        let window = generation.window;
+        let revision = token.window.revision;
+        guard(window, started, &self.watch, revision)?;
+        if WindowIdentity::capture(window)? != generation.identity
+            || window_bounds(window)? != generation.window_bounds
+            || super::display::displays() != generation.displays
+        {
+            return Err("Native window or display identity changed".into());
+        }
+        let element = &retained.element;
+        let (x, y) = token.candidate.point;
+        let point = POINT {
+            x: i32::try_from(x).map_err(|_| "Invalid native point")?,
+            y: i32::try_from(y).map_err(|_| "Invalid native point")?,
+        };
+        let monitors: Vec<_> = generation.displays.iter().map(|d| d.rect).collect();
+        let live = unsafe {
+            if !element.CurrentIsEnabled().map_err(|_| "Native state unavailable")?.as_bool()
+                || element.CurrentIsOffscreen().map_err(|_| "Native state unavailable")?.as_bool()
+                || semantic_role(element.CurrentControlType().map_err(|_| "Native role unavailable")?)
+                    != Some(token.candidate.role)
+            {
+                return Err("Native element changed".into());
+            }
+            element.CurrentBoundingRectangle().map_err(|_| "Native bounds unavailable")?
+        };
+        let live = Rect::new(
+            i64::from(live.left),
+            i64::from(live.top),
+            i64::from(live.right) - i64::from(live.left),
+            i64::from(live.bottom) - i64::from(live.top),
+        );
+        if visible_bounds(live, generation.window_bounds, &monitors, (x, y))
+            != Some(token.candidate.target.bounds)
+            || live_runtime_id(element).as_ref() != Some(&retained.runtime_id)
+            || occlusion::above(window.0)?.iter().any(|r| r.contains(x, y))
+        {
+            return Err("Native element geometry, identity or visibility changed".into());
+        }
+        // Native HWND hit test also works for virtual DOM descendants whose
+        // UIA CurrentNativeWindowHandle is zero.
+        let hit_window = unsafe {
+            WindowFromPoint(windows_sys::Win32::Foundation::POINT { x: point.x, y: point.y })
+        };
+        if hit_window.is_null()
+            || unsafe { GetAncestor(hit_window, GA_ROOT) } as usize != generation.identity.root
+        {
+            return Err("Native point belongs to another top-level window".into());
+        }
+        let mut hit = unsafe { self.automation.ElementFromPoint(point) }
+            .map_err(|_| "Native point hit test failed")?;
+        let walker = unsafe { self.automation.RawViewWalker() }
+            .map_err(|_| "Raw UIA view unavailable")?;
+        for hop in 0..=8 {
+            guard(window, started, &self.watch, revision)?;
+            if unsafe { self.automation.CompareElements(element, &hit) }
+                .map_err(|_| "Native identity comparison failed")?
+                .as_bool()
+            {
+                guard(window, started, &self.watch, revision)?;
+                return Ok(token);
+            }
+            let role = unsafe { hit.CurrentControlType() }
+                .map_err(|_| "Native hit role unavailable")?;
+            if hop == 8 || ![
+                UIA_TextControlTypeId,
+                UIA_ImageControlTypeId,
+                UIA_GroupControlTypeId,
+            ].contains(&role) {
+                break;
+            }
+            hit = optional_element(unsafe { walker.GetParentElement(&hit) })?
+                .ok_or("Native hit has no parent")?;
+        }
+        Err("Native point does not resolve to selected control".into())
+    }
+}
+
+/// Existing diagnostic stays read-only and aggregate-only.
+pub fn inspect() -> Result<ProbeStats, String> {
+    verify_startup_dpi()?;
+    let mut session = ProbeSession::new()?;
+    let (snapshot, visited) = session.discover(1, 1)?;
     Ok(ProbeStats {
         visited,
-        candidates,
+        candidates: snapshot.candidates().len(),
     })
 }
