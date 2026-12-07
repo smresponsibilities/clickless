@@ -47,7 +47,7 @@ jobs:
             exit 1
           fi
       - name: Check clickless-platform without default features
-        run: cargo check -p clickless-platform --no-default-features
+        run: cargo check --locked -p clickless-platform --no-default-features
       - name: Format check
         run: cargo fmt --all --check
       - name: Check signing orchestration fixtures
@@ -59,9 +59,9 @@ jobs:
       - name: Check Homebrew release updates
         run: python scripts/test-homebrew-updaters.py
       - name: Build
-        run: cargo build
+        run: cargo build --locked
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - name: Check desktop installer
         if: runner.os == 'Linux'
         shell: bash
@@ -117,14 +117,14 @@ jobs:
           ruby -c "$GITHUB_WORKSPACE/packaging/homebrew-tap/Casks/clickless.rb"
           ruby -c "$GITHUB_WORKSPACE/packaging/homebrew-tap/Formula/clickless.rb"
       - name: Test
-        run: cargo test --workspace --all-targets --all-features
+        run: cargo test --locked --workspace --all-targets --all-features
       - name: Linux X11 overlay smoke test
         if: runner.os == 'Linux'
         run: xvfb-run -a cargo test -p clickless-platform t03_x11_smoke_maps_and_unmaps_grid --locked -- --ignored
       - name: Verify crate archives
         run: cargo package --workspace --locked
       - name: Slow canonical state and fuzz tests in release mode
-        run: cargo test --release --workspace -- bfs_covers_canonical_states seeded_fuzz_reports_every_failure
+        run: cargo test --locked --release --workspace -- bfs_covers_canonical_states seeded_fuzz_reports_every_failure
 
       - name: Build and package Windows portable archive
         if: runner.os == 'Windows'
@@ -233,4 +233,51 @@ jobs:
           path: |
             target/release/Clickless-macos.zip
             target/release/Clickless-macos.zip.sha256
+          if-no-files-found: error
+
+  security-audit:
+    name: Blocking RustSec audit
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked --version 0.23.0
+      - name: Audit committed lockfile
+        run: cargo audit --file Cargo.lock
+
+  resolve-security-update:
+    name: Resolve targeted security update (review only)
+    if: github.event_name == 'pull_request' && github.head_ref == 'feat/release-assets'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Resolve patched crate and yanked dependency using Cargo
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo update -p serde_json --precise 1.0.157
+          cargo update -p pin-project-lite
+          cargo fmt --all --check
+          git diff --check
+          git diff --stat
+          echo 'BEGIN_REVIEW_PATCH'
+          git diff --no-color
+          echo 'END_REVIEW_PATCH'
+          git diff --binary > security-update.patch
+      - uses: actions/upload-artifact@v4
+        with:
+          name: targeted-security-update-patch
+          path: security-update.patch
           if-no-files-found: error
