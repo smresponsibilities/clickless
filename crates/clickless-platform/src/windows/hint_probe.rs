@@ -30,6 +30,7 @@ use clickless_core::hints::snapshot::{
 use clickless_core::hints::{MAX_TARGETS, Target};
 use std::collections::HashMap;
 mod foreground;
+mod integrity;
 mod occlusion;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, RECT};
@@ -436,6 +437,7 @@ impl ProbeSession {
     if window.0.is_null() {
         return Err("No foreground window available.".into());
     }
+    integrity::check_window(window.0).map_err(|error| error.to_string())?;
     let identity = WindowIdentity::capture(window)?;
     let bounds = window_bounds(window)?;
     let occluders = occlusion::above(window.0)?;
@@ -613,6 +615,7 @@ impl ProbeSession {
         }
         let started = Instant::now();
         let window = generation.window;
+        integrity::check_window(window.0).map_err(|error| error.to_string())?;
         let revision = token.window.revision;
         guard(window, started, &self.watch, revision)?;
         if WindowIdentity::capture(window)? != generation.identity

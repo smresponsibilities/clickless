@@ -3,6 +3,7 @@
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, sync_channel};
+use std::thread::JoinHandle;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
@@ -32,6 +33,7 @@ unsafe extern "system" fn changed(
 pub(super) struct Watch {
     thread_id: u32,
     done: Receiver<()>,
+    join: Option<JoinHandle<()>>,
 }
 
 impl Watch {
@@ -39,7 +41,7 @@ impl Watch {
         if ACTIVE.swap(true, Ordering::SeqCst) {
             return Err("Foreground watcher already active".into());
         }
-        let (ready_tx, ready_rx) = sync_channel(1);
+        let (ready_tx, ready_rx) = sync_channel(0);
         let (done_tx, done) = sync_channel(1);
         let spawn = std::thread::Builder::new()
             .name("clickless-foreground-events".into())
@@ -72,17 +74,24 @@ impl Watch {
                 ACTIVE.store(false, Ordering::SeqCst);
                 let _ = done_tx.send(());
             });
-        if spawn.is_err() {
-            ACTIVE.store(false, Ordering::SeqCst);
-            return Err("Cannot start foreground message pump".into());
-        }
+        let join = match spawn {
+            Ok(join) => join,
+            Err(_) => {
+                ACTIVE.store(false, Ordering::SeqCst);
+                return Err("Cannot start foreground message pump".into());
+            }
+        };
         let thread_id = ready_rx
             .recv_timeout(Duration::from_millis(500))
             .map_err(|_| "Foreground watcher startup timed out")?;
         if thread_id == 0 {
             return Err("Cannot install foreground event hook".into());
         }
-        Ok(Self { thread_id, done })
+        Ok(Self {
+            thread_id,
+            done,
+            join: Some(join),
+        })
     }
 
     pub(super) fn revision(&self) -> Result<u64, String> {
@@ -98,7 +107,14 @@ impl Drop for Watch {
     fn drop(&mut self) {
         // Bounded teardown: the isolated worker process is the final
         // containment boundary if the message thread cannot exit.
-        unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0) };
-        let _ = self.done.recv_timeout(Duration::from_millis(200));
+        if self.join.as_ref().is_some_and(|join| !join.is_finished()) {
+            unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0) };
+        }
+        // Join only after the thread acknowledges unhooking.
+        if self.done.recv_timeout(Duration::from_millis(200)).is_ok()
+            && let Some(join) = self.join.take()
+        {
+            let _ = join.join();
+        }
     }
 }
