@@ -13,3 +13,136 @@ fn packaged_gui_worker_authenticates_and_replies_twice() {
         started.elapsed().as_millis()
     );
 }
+
+
+// The fixture independently creates and identifies its actual top-level
+// window. The test does not send mouse input or share UIA candidate IDs
+// with the fixture. A runner unable to activate the fixture fails loudly.
+static DESKTOP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct Fixture {
+    process: std::process::Child,
+    directory: std::path::PathBuf,
+}
+
+impl Fixture {
+    fn start(mode: &str) -> Self {
+        let directory = std::env::temp_dir().join(format!(
+            "clickless-fixture-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("semantic-desktop.ps1");
+        let process = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(script)
+            .arg("-Mode")
+            .arg(mode)
+            .arg("-Directory")
+            .arg(&directory)
+            .spawn()
+            .expect("start Windows fixture host");
+        Self { process, directory }
+    }
+
+    fn window(&mut self) -> u64 {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(40);
+        loop {
+            if let Ok(value) = std::fs::read_to_string(self.directory.join("ready")) {
+                return value.trim().parse().expect("fixture HWND");
+            }
+            assert!(
+                self.process.try_wait().unwrap().is_none(),
+                "fixture exited before foreground activation; see fixture stderr"
+            );
+            assert!(
+                std::time::Instant::now() < until,
+                "fixture could not obtain an interactive foreground window"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::write(self.directory.join("stop"), []);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < until {
+            if self.process.try_wait().ok().flatten().is_some() {
+                let _ = std::fs::remove_dir_all(&self.directory);
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+fn discover_fixture(mode: &str) {
+    use clickless_core::hints::snapshot::{SelectionToken, SemanticRole};
+    use clickless_core::hints::wire::payload::encode_snapshot;
+    use clickless_platform::windows::hint_probe::transport::Worker;
+    use std::time::{Duration, Instant};
+
+    let _desktop = DESKTOP.lock().unwrap_or_else(|poison| poison.into_inner());
+    let mut fixture = Fixture::start(mode);
+    let hwnd = fixture.window();
+    let executable = std::path::Path::new(env!("CARGO_BIN_EXE_clickless"));
+    let started = Instant::now();
+    let mut worker = Worker::spawn(executable, 1, started + Duration::from_secs(5)).unwrap();
+    let spawn_ms = started.elapsed().as_millis();
+    let discovery_started = Instant::now();
+    let snapshot = worker
+        .discover(1, discovery_started + Duration::from_secs(6))
+        .expect("native fixture discovery");
+    assert_eq!(snapshot.window().token, hwnd, "worker scanned a different window");
+    let discovery_ms = discovery_started.elapsed().as_millis();
+    assert!(
+        snapshot.candidates().iter().any(|c| c.role == SemanticRole::Button),
+        "fixture button absent"
+    );
+    let password = snapshot.candidates().iter().find(|c| {
+        c.role == SemanticRole::Edit && c.is_password
+    }).copied().expect("protected fixture edit must remain targetable");
+    let wire = encode_snapshot(&snapshot);
+    let secret = b"FakeSecret#99";
+    assert!(!wire.windows(secret.len()).any(|w| w == secret));
+    assert!(!format!("{snapshot:?}").contains("FakeSecret#99"));
+    let token = SelectionToken {
+        worker_epoch: snapshot.worker_epoch(),
+        generation: snapshot.generation(),
+        window: snapshot.window(),
+        candidate: password,
+    };
+    let verify_started = Instant::now();
+    assert_eq!(
+        worker.verify(token, verify_started + Duration::from_secs(5)).unwrap(),
+        token
+    );
+    let verify_ms = verify_started.elapsed().as_millis();
+    worker.shutdown(Instant::now() + Duration::from_secs(5)).unwrap();
+    eprintln!(
+        "windows-latest CI runner: mode={mode} spawn_ms={spawn_ms} discovery_ms={discovery_ms} verify_ms={verify_ms} candidates={}",
+        snapshot.candidates().len()
+    );
+}
+
+#[test]
+fn native_desktop_controls_and_password_geometry_through_packaged_worker() {
+    discover_fixture("native");
+}
+
+#[test]
+fn edge_non_headless_accessibility_and_password_geometry_through_packaged_worker() {
+    discover_fixture("edge");
+}
