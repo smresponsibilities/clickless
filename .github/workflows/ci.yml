@@ -196,6 +196,32 @@ jobs:
           name: clickless-windows-dependency-report
           path: windows-dependencies.json
           if-no-files-found: error
+      - name: Install portable Windows archive and capture desktop UI
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $install = Join-Path $env:RUNNER_TEMP 'Clickless installed app'
+          $evidence = Join-Path $env:RUNNER_TEMP 'clickless-desktop-evidence'
+          New-Item -ItemType Directory -Force -Path $evidence | Out-Null
+          $archive = 'dist/Clickless-windows-x64.zip'
+          $report = Get-Content -Raw windows-dependencies.json | ConvertFrom-Json
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash -ne $report.sha256) { throw 'Portable archive changed after PE audit' }
+          if (Test-Path -LiteralPath $install) { throw 'Install path must be fresh' }
+          Expand-Archive -LiteralPath $archive -DestinationPath $install
+          foreach ($name in @('clickless','clicklessctl','clickless-settings')) {
+            $binary = Join-Path $install "$name.exe"
+            if (!(Test-Path -LiteralPath $binary -PathType Leaf)) { throw "Missing installed $name" }
+            if ((Get-FileHash -LiteralPath $binary).Hash -ne (Get-FileHash -LiteralPath "release-stage/$name.exe").Hash) { throw "Installed binary mismatch: $name" }
+          }
+          & ./scripts/capture_windows_desktop.ps1 -App clickless -InstallDir $install -OutputDir $evidence
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && runner.os == 'Windows' }}
+        with:
+          name: clickless-windows-desktop
+          path: ${{ runner.temp }}/clickless-desktop-evidence
+          if-no-files-found: error
+
       - name: Record Linux release ELF ABI inventory
         if: runner.os == 'Linux'
         shell: bash
