@@ -5,6 +5,10 @@
 use std::process;
 
 fn main() {
+    #[cfg(all(windows, feature = "semantic-hints"))]
+    if let Some(result) = clickless_platform::windows::hint_probe::transport::worker_entry() {
+        process::exit(if result.is_ok() { 0 } else { 1 });
+    }
     if let Err(err) = run() {
         eprintln!("{err}");
         process::exit(1);
@@ -13,6 +17,11 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    #[cfg(all(windows, feature = "semantic-hints"))]
+    if args.as_slice() == ["--smoke-a11y-worker"] {
+        let executable = std::env::current_exe().map_err(|_| "Cannot resolve worker executable")?;
+        return clickless_platform::windows::hint_probe::transport::smoke_worker(&executable);
+    }
     if args
         .iter()
         .any(|arg| arg == "--inspect-hints" || arg == "--inspect-hints-worker")

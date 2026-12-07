@@ -19,6 +19,13 @@ semantic-hints = [
     "windows/Win32_System_Variant",
     "windows/Win32_UI_Accessibility",
     "windows/Win32_UI_WindowsAndMessaging",
+    "windows-sys/Win32_Security_Authorization",
+    "windows-sys/Win32_Security_Cryptography",
+    "windows-sys/Win32_Storage_FileSystem",
+    "windows-sys/Win32_System_IO",
+    "windows-sys/Win32_System_JobObjects",
+    "windows-sys/Win32_System_Pipes",
+    "windows-sys/Win32_System_RemoteDesktop",
 ]
 winui3 = [
     "dep:winio-winui3",

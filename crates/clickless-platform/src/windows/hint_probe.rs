@@ -32,6 +32,7 @@ use std::collections::HashMap;
 mod foreground;
 mod integrity;
 mod occlusion;
+pub mod transport;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, RECT};
 use windows_sys::Win32::System::Threading::{
