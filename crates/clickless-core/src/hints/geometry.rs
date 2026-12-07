@@ -77,11 +77,7 @@ pub fn place_badge_with_fallback(
 
 /// A provisional center of the largest visible monitor segment.
 /// No inferred point is authorization for a native action.
-pub fn provisional_center(
-    bounds: Rect,
-    window: Rect,
-    monitors: &[Rect],
-) -> Option<(i64, i64)> {
+pub fn provisional_center(bounds: Rect, window: Rect, monitors: &[Rect]) -> Option<(i64, i64)> {
     let clipped = intersection(bounds, window)?;
     let segment = monitors
         .iter()

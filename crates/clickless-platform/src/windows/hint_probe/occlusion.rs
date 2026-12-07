@@ -8,8 +8,8 @@ use windows_sys::Win32::Graphics::Dwm::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GW_HWNDPREV, GWL_EXSTYLE, GetAncestor, GetLayeredWindowAttributes, GetWindow,
-    GetWindowLongW, GetWindowRect,
-    IsIconic, IsWindow, IsWindowVisible, LWA_ALPHA, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+    GetWindowLongW, GetWindowRect, IsIconic, IsWindow, IsWindowVisible, LWA_ALPHA, WS_EX_LAYERED,
+    WS_EX_TRANSPARENT,
 };
 
 const MAX_WINDOWS: usize = 512;

@@ -4,18 +4,16 @@ use ::windows::Win32::Foundation::HWND;
 use ::windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
+use ::windows::Win32::System::Ole::SafeArrayGetDim;
+use ::windows::Win32::System::Variant::{VARIANT, VT_ARRAY, VT_BOOL, VT_R8, VariantToDoubleArray};
 use ::windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation2, IUIAutomationElement, TreeScope_Element,
     UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
     UIA_ClickablePointPropertyId, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId,
-    UIA_EditControlTypeId, UIA_HyperlinkControlTypeId,
-    UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
-    UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId,
-    UIA_TabItemControlTypeId, UIA_TreeItemControlTypeId,
-};
-use ::windows::Win32::System::Ole::SafeArrayGetDim;
-use ::windows::Win32::System::Variant::{
-    VARIANT, VT_ARRAY, VT_BOOL, VT_R8, VariantToDoubleArray,
+    UIA_EditControlTypeId, UIA_HyperlinkControlTypeId, UIA_IsEnabledPropertyId,
+    UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_ListItemControlTypeId,
+    UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId, UIA_TabItemControlTypeId,
+    UIA_TreeItemControlTypeId,
 };
 use ::windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use clickless_core::grid::Rect;
@@ -195,9 +193,9 @@ fn decode_point(value: &VARIANT) -> Option<(i64, i64)> {
     let mut count = 0;
     unsafe { VariantToDoubleArray(value, &mut coords, &mut count) }.ok()?;
     if count != 2
-        || coords.iter().any(|v| {
-            !v.is_finite() || *v < f64::from(i32::MIN) || *v > f64::from(i32::MAX)
-        })
+        || coords
+            .iter()
+            .any(|v| !v.is_finite() || *v < f64::from(i32::MIN) || *v > f64::from(i32::MAX))
     {
         return None;
     }
@@ -205,8 +203,7 @@ fn decode_point(value: &VARIANT) -> Option<(i64, i64)> {
 }
 
 fn password_status(element: &IUIAutomationElement) -> Option<bool> {
-    let value =
-        unsafe { element.GetCachedPropertyValueEx(UIA_IsPasswordPropertyId, true) }.ok()?;
+    let value = unsafe { element.GetCachedPropertyValueEx(UIA_IsPasswordPropertyId, true) }.ok()?;
     if value.vt() != VT_BOOL {
         return None;
     }

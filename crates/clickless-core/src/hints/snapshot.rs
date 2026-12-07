@@ -250,11 +250,9 @@ mod tests {
         assert!(protected.prohibits_future_name_index());
         let snapshot = make(vec![protected]).unwrap();
         assert_eq!(snapshot.candidates(), &[protected]);
-        let mut session = super::super::HintSession::new_ergonomic(
-            snapshot.generation(),
-            vec![protected.target],
-        )
-        .unwrap();
+        let mut session =
+            super::super::HintSession::new_ergonomic(snapshot.generation(), vec![protected.target])
+                .unwrap();
         assert!(matches!(
             session.press('a', snapshot.generation()),
             super::super::Outcome::Selected { target, .. } if target == protected.target
