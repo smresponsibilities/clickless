@@ -61,7 +61,12 @@ impl Header {
     }
 
     pub fn encode(self) -> Result<[u8; HEADER_LEN], FrameError> {
-        Self::new(self.kind, self.epoch, self.request, self.payload_len as usize)?;
+        Self::new(
+            self.kind,
+            self.epoch,
+            self.request,
+            self.payload_len as usize,
+        )?;
         let mut bytes = [0; HEADER_LEN];
         bytes[..4].copy_from_slice(&MAGIC.to_le_bytes());
         bytes[4..6].copy_from_slice(&VERSION.to_le_bytes());
@@ -147,7 +152,10 @@ mod tests {
 
     #[test]
     fn malformed_headers_rejected_before_payload_allocation() {
-        let good = Header::new(Kind::Discover, 1, 2, 0).unwrap().encode().unwrap();
+        let good = Header::new(Kind::Discover, 1, 2, 0)
+            .unwrap()
+            .encode()
+            .unwrap();
         for (index, value, error) in [
             (0, 0, FrameError::BadMagic),
             (4, 2, FrameError::BadVersion),
@@ -178,9 +186,15 @@ mod tests {
             Err(FrameError::UnexpectedReply)
         );
         assert_eq!(
-            request.validate_reply(Header { request: 3, ..reply }),
+            request.validate_reply(Header {
+                request: 3,
+                ..reply
+            }),
             Err(FrameError::UnexpectedReply)
         );
-        assert_eq!(request.validate_reply(request), Err(FrameError::UnexpectedReply));
+        assert_eq!(
+            request.validate_reply(request),
+            Err(FrameError::UnexpectedReply)
+        );
     }
 }

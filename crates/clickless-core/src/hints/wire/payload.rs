@@ -36,7 +36,12 @@ impl Reader<'_> {
     }
 
     fn rect(&mut self) -> Result<Rect, FrameError> {
-        Ok(Rect::new(self.i64()?, self.i64()?, self.i64()?, self.i64()?))
+        Ok(Rect::new(
+            self.i64()?,
+            self.i64()?,
+            self.i64()?,
+            self.i64()?,
+        ))
     }
 
     fn window(&mut self) -> Result<WindowIdentity, FrameError> {
@@ -49,7 +54,10 @@ impl Reader<'_> {
     }
 
     fn candidate(&mut self) -> Result<Candidate, FrameError> {
-        let target = Target { id: self.u64()?, bounds: self.rect()? };
+        let target = Target {
+            id: self.u64()?,
+            bounds: self.rect()?,
+        };
         let point = (self.i64()?, self.i64()?);
         let [origin, role, password, reserved] = self.take()?;
         let point_origin = match origin {
@@ -74,7 +82,13 @@ impl Reader<'_> {
         if password > 1 || reserved != 0 {
             return Err(FrameError::BadFlags);
         }
-        Ok(Candidate { target, point, point_origin, role, is_password: password != 0 })
+        Ok(Candidate {
+            target,
+            point,
+            point_origin,
+            role,
+            is_password: password != 0,
+        })
     }
 }
 
@@ -163,14 +177,24 @@ pub fn decode_snapshot(payload: &[u8]) -> Result<DiscoverySnapshot, FrameError> 
     }
     let mut display_records = Vec::with_capacity(monitors);
     for _ in 0..monitors {
-        display_records.push(Monitor { bounds: r.rect()?, scale_percent: r.u32()? });
+        display_records.push(Monitor {
+            bounds: r.rect()?,
+            scale_percent: r.u32()?,
+        });
     }
     let mut target_records = Vec::with_capacity(candidates);
     for _ in 0..candidates {
         target_records.push(r.candidate()?);
     }
-    DiscoverySnapshot::new(epoch, generation, window, space, display_records, target_records)
-        .map_err(|_| FrameError::BadIdentity)
+    DiscoverySnapshot::new(
+        epoch,
+        generation,
+        window,
+        space,
+        display_records,
+        target_records,
+    )
+    .map_err(|_| FrameError::BadIdentity)
 }
 
 pub fn encode_token(token: SelectionToken) -> Vec<u8> {
@@ -204,21 +228,35 @@ mod tests {
     use super::*;
 
     fn snapshot(count: usize) -> DiscoverySnapshot {
-        let candidates = (0..count).map(|id| Candidate {
-            target: Target { id: id as u64, bounds: Rect::new(0, 0, 32, 32) },
-            point: (10, 10),
-            point_origin: PointOrigin::InferredCenter,
-            role: SemanticRole::Edit,
-            is_password: true,
-        }).collect();
+        let candidates = (0..count)
+            .map(|id| Candidate {
+                target: Target {
+                    id: id as u64,
+                    bounds: Rect::new(0, 0, 32, 32),
+                },
+                point: (10, 10),
+                point_origin: PointOrigin::InferredCenter,
+                role: SemanticRole::Edit,
+                is_password: true,
+            })
+            .collect();
         DiscoverySnapshot::new(
-            1, 2, WindowIdentity {
-                token: 3, process_id: 4, process_creation: 5, revision: 6,
+            1,
+            2,
+            WindowIdentity {
+                token: 3,
+                process_id: 4,
+                process_creation: 5,
+                revision: 6,
             },
             CoordinateSpace::WindowsPhysicalPixels,
-            vec![Monitor { bounds: Rect::new(0, 0, 100, 100), scale_percent: 100 }],
+            vec![Monitor {
+                bounds: Rect::new(0, 0, 100, 100),
+                scale_percent: 100,
+            }],
             candidates,
-        ).unwrap()
+        )
+        .unwrap()
     }
 
     #[test]
