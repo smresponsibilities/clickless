@@ -25,7 +25,7 @@ unsafe extern "system" fn changed(
     _thread: u32,
     _time: u32,
 ) {
-    let _ = REVISION.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |r| {
+    let _ = REVISION.try_update(Ordering::SeqCst, Ordering::SeqCst, |r| {
         Some(r.saturating_add(1))
     });
 }

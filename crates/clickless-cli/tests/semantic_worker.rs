@@ -14,7 +14,6 @@ fn packaged_gui_worker_authenticates_and_replies_twice() {
     );
 }
 
-
 // The fixture independently creates and identifies its actual top-level
 // window. The test does not send mouse input or share UIA candidate IDs
 // with the fixture. A runner unable to activate the fixture fails loudly.
@@ -41,7 +40,13 @@ impl Fixture {
             .join("fixtures")
             .join("semantic-desktop.ps1");
         let process = std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
             .arg(script)
             .arg("-Mode")
             .arg(mode)
@@ -105,15 +110,25 @@ fn discover_fixture(mode: &str) {
     let snapshot = worker
         .discover(1, discovery_started + Duration::from_secs(6))
         .expect("native fixture discovery");
-    assert_eq!(snapshot.window().token, hwnd, "worker scanned a different window");
+    assert_eq!(
+        snapshot.window().token,
+        hwnd,
+        "worker scanned a different window"
+    );
     let discovery_ms = discovery_started.elapsed().as_millis();
     assert!(
-        snapshot.candidates().iter().any(|c| c.role == SemanticRole::Button),
+        snapshot
+            .candidates()
+            .iter()
+            .any(|c| c.role == SemanticRole::Button),
         "fixture button absent"
     );
-    let password = snapshot.candidates().iter().find(|c| {
-        c.role == SemanticRole::Edit && c.is_password
-    }).copied().expect("protected fixture edit must remain targetable");
+    let password = snapshot
+        .candidates()
+        .iter()
+        .find(|c| c.role == SemanticRole::Edit && c.is_password)
+        .copied()
+        .expect("protected fixture edit must remain targetable");
     let wire = encode_snapshot(&snapshot);
     let secret = b"FakeSecret#99";
     assert!(!wire.windows(secret.len()).any(|w| w == secret));
@@ -126,11 +141,15 @@ fn discover_fixture(mode: &str) {
     };
     let verify_started = Instant::now();
     assert_eq!(
-        worker.verify(token, verify_started + Duration::from_secs(5)).unwrap(),
+        worker
+            .verify(token, verify_started + Duration::from_secs(5))
+            .unwrap(),
         token
     );
     let verify_ms = verify_started.elapsed().as_millis();
-    worker.shutdown(Instant::now() + Duration::from_secs(5)).unwrap();
+    worker
+        .shutdown(Instant::now() + Duration::from_secs(5))
+        .unwrap();
     eprintln!(
         "windows-latest CI runner: mode={mode} spawn_ms={spawn_ms} discovery_ms={discovery_ms} verify_ms={verify_ms} candidates={}",
         snapshot.candidates().len()

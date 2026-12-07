@@ -81,3 +81,7 @@ Native transport follow-up: fixed-width snapshot and selection payload codec, bo
 
 
 Added packaged-worker desktop fixture tests: native WinForms-backed controls and isolated non-headless Edge with forced renderer accessibility, unique title token and independent EnumWindows foreground identification, password geometry and secret-free fixed wire DTO, selected-target native verification and sanitized one-sample spawn/discover/verify timings. These require a genuine interactive foreground window; failure is explicit (no silent skip). They are native read-only coverage tests, not blind user-action equivalence. Actual CI results pending; no p50/p95 or scorecard credits claimed. Full custom provider, hung-provider proof, job crash and overlay tests remain outstanding.
+
+### Consolidated Windows validation candidate
+
+CI run 47797242069 on f3a0c961 failed Windows Clippy (job 146554069169): two deprecated atomic fetch_update calls. Replaced with try_update preserving ordering, saturation and retirement cap. Baseline a5064e2c run 47792093733 passed all six jobs. Includes the prepared native/Edge read-only fixtures from 898017a9 with formatting cleanup. New head not yet certified; Gate 4 remains incomplete, Gate 5 locked, feature opt-in, blind scorecard unchanged. Single samples are not percentile evidence.

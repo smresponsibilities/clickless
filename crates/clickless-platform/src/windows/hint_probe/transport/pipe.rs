@@ -154,7 +154,7 @@ unsafe impl Send for Retired {}
 
 fn reserve() -> Result<(), String> {
     SLOTS
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
             (n < MAX_SLOTS).then_some(n + 1)
         })
         .map(|_| ())
