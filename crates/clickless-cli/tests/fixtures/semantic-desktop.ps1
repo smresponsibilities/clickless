@@ -163,9 +163,29 @@ try {
             $rect = $node.Current.BoundingRectangle
             $point = New-Object System.Windows.Point
             if (-not $node.TryGetClickablePoint([ref]$point)) {
-                $point = New-Object System.Windows.Point(($rect.Left+$rect.Right)/2, ($rect.Top+$rect.Bottom)/2)
+                $point = [System.Windows.Point]::new((($rect.Left + $rect.Right) / 2), (($rect.Top + $rect.Bottom) / 2))
             }
-            $records += "$key $([long][Math]::Round($point.X)) $([long][Math]::Round($point.Y))"
+            $x = [long][Math]::Round($point.X, [MidpointRounding]::AwayFromZero)
+            $y = [long][Math]::Round($point.Y, [MidpointRounding]::AwayFromZero)
+            $records += "$key $x $y"
+            if ($key -eq 'link') {
+                # The independent raw walker must start at a passive child,
+                # not at the link itself, before the worker's verify counts.
+                $hit = $ae::FromPoint([System.Windows.Point]::new($x, $y))
+                $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
+                $hops = 0
+                while ($hit -and -not $hit.Equals($node) -and $hops -lt 8) {
+                    if ($hit.Current.ControlType -notin @($types::Text, $types::Image, $types::Group)) {
+                        throw 'Fixture link hit encountered a non-passive element'
+                    }
+                    $hit = $walker.GetParent($hit)
+                    $hops++
+                }
+                if (-not $hit -or -not $hit.Equals($node) -or $hops -eq 0) {
+                    throw 'Fixture link did not expose a passive raw-view descendant'
+                }
+                $records += "link_leaf $hops 0"
+            }
         }
         $oracle = Join-Path $Directory 'oracle'
         [IO.File]::WriteAllLines($oracle + '.tmp', [string[]]$records)

@@ -196,15 +196,15 @@ fn guard(
     Ok(())
 }
 
-// The bindings report a null interface as E_POINTER. This diagnostic
-// treats it as end-of-branch; other provider errors discard the scan.
-// Validate this behavior on native fixtures before production use.
+// UIA returns S_OK plus NULL at a leaf or final sibling. windows-core
+// 0.62 maps that null interface to Error::empty(), not E_POINTER.
+// Actual failing HRESULTs (including E_POINTER) must discard the scan.
 fn optional_element(
     result: ::windows::core::Result<IUIAutomationElement>,
 ) -> Result<Option<IUIAutomationElement>, String> {
     match result {
         Ok(element) => Ok(Some(element)),
-        Err(error) if error.code().0 == 0x80004003_u32 as i32 => Ok(None),
+        Err(error) if error.code() == ::windows::core::Error::empty().code() => Ok(None),
         Err(_) => Err("UIA tree traversal failed.".into()),
     }
 }
@@ -424,12 +424,20 @@ impl ProbeSession {
         let automation: IUIAutomation2 =
             unsafe { CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) }
                 .map_err(|_| "Cannot initialize UI Automation 2")?;
+        // Fixture RPC budgets deliberately exceed the 500 ms supervisor
+        // fault-test deadline, to exercise actual process containment.
+        // Production uses the original shorter provider timeouts.
+        let (connection_ms, transaction_ms) = if fixture.is_some() {
+            (1_000, 1_000)
+        } else {
+            (200, 350)
+        };
         unsafe {
             automation
-                .SetConnectionTimeout(200)
+                .SetConnectionTimeout(connection_ms)
                 .map_err(|_| "Cannot configure UIA connection timeout")?;
             automation
-                .SetTransactionTimeout(350)
+                .SetTransactionTimeout(transaction_ms)
                 .map_err(|_| "Cannot configure UIA transaction timeout")?;
             automation
                 .SetAutoSetFocus(false)
@@ -498,7 +506,8 @@ impl ProbeSession {
         let (window, revision) = if let Some((window, _)) = self.fixture {
             (window, 1)
         } else {
-            (unsafe { GetForegroundWindow() }, self.watch.revision()?)
+            let revision = self.watch.revision()?;
+            (unsafe { GetForegroundWindow() }, revision)
         };
         if window.0.is_null() {
             return Err("No foreground window available.".into());
@@ -792,4 +801,18 @@ pub fn inspect() -> Result<ProbeStats, String> {
         visited,
         candidates: snapshot.candidates().len(),
     })
+}
+
+#[cfg(test)]
+mod walker_boundary_tests {
+    use super::*;
+
+    #[test]
+    fn null_interface_ends_branch_but_real_hresult_fails_closed() {
+        use ::windows::core::{Error, HRESULT};
+
+        assert!(optional_element(Err(Error::empty())).unwrap().is_none());
+        assert!(optional_element(Err(Error::from_hresult(HRESULT(-2147467261)))).is_err());
+        assert!(optional_element(Err(Error::from_hresult(HRESULT(-2147467259)))).is_err());
+    }
 }

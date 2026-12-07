@@ -267,7 +267,8 @@ pub fn hung_provider_recovery(executable: &Path) -> Result<(), String> {
     }
     match result {
         Err(error) if error == "Pipe operation timed out" || error == "Pipe read deadline" => {}
-        _ => return Err("Hung provider did not trigger supervisor timeout".into()),
+        Err(error) => return Err(format!("Hung provider returned before IPC timeout: {error}")),
+        Ok(_) => return Err("Hung provider unexpectedly returned a snapshot".into()),
     }
     witness.wait(started + Duration::from_secs(1))?;
     let healthy = Fixture::start(10)?;

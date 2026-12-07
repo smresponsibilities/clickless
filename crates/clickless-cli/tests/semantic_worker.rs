@@ -251,7 +251,9 @@ fn edge_virtual_controls_verify_and_unrelated_tie_is_rejected() {
             (key, (x, y))
         })
         .collect();
-    assert_eq!(points.len(), 5);
+    assert_eq!(points.len(), 6);
+    assert!((1..=8).contains(&points["link_leaf"].0));
+    assert_eq!(points["link_leaf"].1, 0);
     assert_eq!(
         points["a"], points["b"],
         "provider did not expose sibling tie"

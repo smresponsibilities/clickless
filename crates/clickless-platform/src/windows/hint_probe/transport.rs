@@ -322,9 +322,20 @@ pub fn smoke_worker_containment(executable: &std::path::Path) -> Result<(), Stri
         Ok((spawn_us, ping_us))
     }
 
+    let initial = job::handle_count()?;
+    let owned_initial = job::owned_handle_count();
+    one_cycle(executable)?;
+    let first_warmup = job::handle_count()?;
+    if job::owned_handle_count() != owned_initial {
+        return Err("Owned handle imbalance after first warmup".into());
+    }
     one_cycle(executable)?;
     let before = job::handle_count()?;
     let owned_before = job::owned_handle_count();
+    eprintln!("parent_handle_warmup={initial}->{first_warmup}->{before}");
+    if owned_initial != 0 || owned_before != 0 {
+        return Err("Owned handle imbalance before measurement".into());
+    }
     let mut counts = Vec::with_capacity(20);
     let mut spawn = Vec::with_capacity(20);
     let mut ping = Vec::with_capacity(20);
@@ -333,6 +344,9 @@ pub fn smoke_worker_containment(executable: &std::path::Path) -> Result<(), Stri
         spawn.push(spawn_us);
         ping.push(ping_us);
         counts.push(job::handle_count()?);
+        if job::owned_handle_count() != 0 {
+            return Err("Owned handle imbalance during measured cycle".into());
+        }
     }
     let after = job::handle_count()?;
     let owned_after = job::owned_handle_count();
@@ -342,11 +356,15 @@ pub fn smoke_worker_containment(executable: &std::path::Path) -> Result<(), Stri
         "windows-latest CI runner: n=20 cold_spawn_auth_us p50={} p95={} warm_ping_us p50={} p95={} handles_before={before} handles_after={after}",
         spawn[9], spawn[18], ping[9], ping[18]
     );
-    eprintln!("parent_handles_per_cycle={counts:?} owned_before={owned_before} owned_after={owned_after}");
+    eprintln!(
+        "parent_handles_per_cycle={counts:?} owned_before={owned_before} owned_after={owned_after}"
+    );
     if owned_after != owned_before {
-        return Err(format!("Owned handle count changed: {owned_before} -> {owned_after}"));
+        return Err(format!(
+            "Owned handle count changed: {owned_before} -> {owned_after}"
+        ));
     }
-    if after > before {
+    if after > before || counts.iter().any(|count| *count > before) {
         return Err(format!("Parent handle count grew: {before} -> {after}"));
     }
     Ok(())
