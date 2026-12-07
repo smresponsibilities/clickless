@@ -11,9 +11,10 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_SUSPENDED, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
-    GetCurrentProcess, GetProcessTimes, InitializeProcThreadAttributeList, OpenProcess,
-    PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
-    ResumeThread, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    GetCurrentProcess, GetProcessHandleCount, GetProcessTimes, InitializeProcThreadAttributeList,
+    OpenProcess, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, ResumeThread, STARTUPINFOEXW, TerminateProcess,
+    UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 pub(super) struct Handle(pub(super) HANDLE);
@@ -35,6 +36,14 @@ pub(super) fn creation(process: HANDLE) -> Result<u64, String> {
         return Err("Process creation identity unavailable".into());
     }
     Ok((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+}
+
+pub(super) fn handle_count() -> Result<u32, String> {
+    let mut count = 0;
+    if unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) } == 0 {
+        return Err("Cannot query parent handle count".into());
+    }
+    Ok(count)
 }
 
 pub(super) fn current_creation() -> Result<u64, String> {
@@ -187,6 +196,19 @@ impl Child {
         })
     }
 
+    pub(super) fn close_job_and_wait(mut self, until: Instant) -> Result<(), String> {
+        if unsafe { CloseHandle(self.job.0) } == 0 {
+            return Err("Cannot close worker job".into());
+        }
+        self.job.0 = null_mut();
+        let result = self.wait(until);
+        if result.is_err() {
+            // Cleanup only after the independent kill-on-close assertion fails.
+            unsafe { TerminateProcess(self.process.0, 1) };
+        }
+        result
+    }
+
     pub(super) fn pid(&self) -> u32 {
         self.pid
     }
@@ -201,7 +223,9 @@ impl Child {
 
 impl Drop for Child {
     fn drop(&mut self) {
-        unsafe { TerminateJobObject(self.job.0, 1) };
+        if !self.job.0.is_null() {
+            unsafe { TerminateJobObject(self.job.0, 1) };
+        }
         // Closing the last job handle is a second containment boundary.
     }
 }

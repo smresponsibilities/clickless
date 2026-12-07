@@ -156,7 +156,13 @@ impl Worker {
         })
     }
 
-    fn transact(&mut self, kind: Kind, payload: &[u8], until: Instant) -> Result<Vec<u8>, String> {
+    fn transact<T>(
+        &mut self,
+        kind: Kind,
+        payload: &[u8],
+        until: Instant,
+        validate: impl FnOnce(&[u8]) -> Result<T, String>,
+    ) -> Result<T, String> {
         let result = (|| {
             self.request = self
                 .request
@@ -173,7 +179,9 @@ impl Worker {
             if reply.kind != Kind::Reply {
                 return Err("Worker rejected request".into());
             }
-            Ok(bytes)
+            // A valid frame is not sufficient: payload and provenance must
+            // be accepted before this connection can be used again.
+            validate(&bytes)
         })();
         if result.is_err() {
             self.child = None;
@@ -183,10 +191,7 @@ impl Worker {
     }
 
     pub fn ping(&mut self, until: Instant) -> Result<(), String> {
-        if !self.transact(Kind::Ping, &[], until)?.is_empty() {
-            return Err("Invalid ping reply".into());
-        }
-        Ok(())
+        self.transact(Kind::Ping, &[], until, empty_reply)
     }
 
     pub fn discover(
@@ -194,12 +199,14 @@ impl Worker {
         generation: u64,
         until: Instant,
     ) -> Result<DiscoverySnapshot, String> {
-        let bytes = self.transact(Kind::Discover, &generation.to_le_bytes(), until)?;
-        let snapshot = decode_snapshot(&bytes).map_err(|_| "Invalid snapshot payload")?;
-        if snapshot.worker_epoch() != self.epoch || snapshot.generation() != generation {
-            return Err("Stale discovery reply".into());
-        }
-        Ok(snapshot)
+        let epoch = self.epoch;
+        self.transact(Kind::Discover, &generation.to_le_bytes(), until, |bytes| {
+            let snapshot = decode_snapshot(bytes).map_err(|_| "Invalid snapshot payload")?;
+            if snapshot.worker_epoch() != epoch || snapshot.generation() != generation {
+                return Err("Stale discovery reply".into());
+            }
+            Ok(snapshot)
+        })
     }
 
     pub fn verify(
@@ -207,27 +214,30 @@ impl Worker {
         token: SelectionToken,
         until: Instant,
     ) -> Result<SelectionToken, String> {
-        let bytes = self.transact(Kind::Verify, &encode_token(token), until)?;
-        let observed = decode_token(&bytes).map_err(|_| "Invalid verification payload")?;
-        if observed != token {
-            return Err("Stale verification reply".into());
-        }
-        Ok(observed)
+        self.transact(Kind::Verify, &encode_token(token), until, |bytes| {
+            let observed = decode_token(bytes).map_err(|_| "Invalid verification payload")?;
+            if observed != token {
+                return Err("Stale verification reply".into());
+            }
+            Ok(observed)
+        })
     }
 
     pub fn cancel(&mut self, until: Instant) -> Result<(), String> {
-        if !self.transact(Kind::Cancel, &[], until)?.is_empty() {
-            return Err("Invalid cancellation reply".into());
-        }
-        Ok(())
+        self.transact(Kind::Cancel, &[], until, empty_reply)
     }
 
     pub fn shutdown(mut self, until: Instant) -> Result<(), String> {
-        if !self.transact(Kind::Shutdown, &[], until)?.is_empty() {
-            return Err("Invalid shutdown reply".into());
-        }
+        self.transact(Kind::Shutdown, &[], until, empty_reply)?;
         self.child.as_ref().ok_or("Worker unavailable")?.wait(until)
     }
+}
+
+fn empty_reply(bytes: &[u8]) -> Result<(), String> {
+    if !bytes.is_empty() {
+        return Err("Unexpected nonempty worker reply".into());
+    }
+    Ok(())
 }
 
 /// Read-only packaged-binary smoke path; never starts a GUI or hooks.
@@ -240,11 +250,109 @@ pub fn smoke_worker(executable: &std::path::Path) -> Result<(), String> {
     worker.shutdown(until)
 }
 
+/// Native diagnostic: keep the pipe alive while closing the last job handle.
+/// The worker must exit without a shutdown message or explicit job termination.
+/// Repeat after warm-up and measure the parent's open handle count.
+#[doc(hidden)]
+pub fn smoke_worker_containment(executable: &std::path::Path) -> Result<(), String> {
+    fn one_cycle(executable: &std::path::Path) -> Result<(u128, u128), String> {
+        let started = Instant::now();
+        let mut worker = Worker::spawn(executable, 1, deadline())?;
+        let spawn_us = started.elapsed().as_micros();
+        worker.ping(deadline())?;
+        let ping_started = Instant::now();
+        worker.ping(deadline())?;
+        let ping_us = ping_started.elapsed().as_micros();
+        let child = worker.child.take().ok_or("Worker unavailable")?;
+        let connection = worker.connection.take().ok_or("Pipe unavailable")?;
+        let result = child.close_job_and_wait(Instant::now() + Duration::from_secs(1));
+        drop(connection);
+        result?;
+        Ok((spawn_us, ping_us))
+    }
+
+    one_cycle(executable)?;
+    let before = job::handle_count()?;
+    let mut spawn = Vec::with_capacity(20);
+    let mut ping = Vec::with_capacity(20);
+    for _ in 0..20 {
+        let (spawn_us, ping_us) = one_cycle(executable)?;
+        spawn.push(spawn_us);
+        ping.push(ping_us);
+    }
+    let after = job::handle_count()?;
+    if after > before {
+        return Err(format!("Parent handle count grew: {before} -> {after}"));
+    }
+    spawn.sort_unstable();
+    ping.sort_unstable();
+    eprintln!(
+        "windows-latest CI runner: n=20 cold_spawn_auth_us p50={} p95={} warm_ping_us p50={} p95={} handles_before={before} handles_after={after}",
+        spawn[9], spawn[18], ping[9], ping[18]
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn assert_reply_retires(
+        kind: Kind,
+        payload: Vec<u8>,
+        expected: &str,
+        request: impl FnOnce(&mut Worker) -> Result<(), String>,
+    ) {
+        let _serial = SERIAL.lock().unwrap();
+        let (name, mut server) = pipe::Pipe::server().unwrap();
+        let pid = std::process::id();
+        let creation = job::current_creation().unwrap();
+        let (release, hold) = std::sync::mpsc::channel();
+        let peer = std::thread::spawn(move || {
+            let mut client = pipe::Pipe::client(&name, pid, creation).unwrap();
+            let (request, _) = read_frame(&mut client, deadline()).unwrap();
+            assert_eq!(request.kind, kind);
+            let reply = Header::new(Kind::Reply, request.epoch, request.request, payload.len())
+                .unwrap();
+            write_frame(&mut client, reply, &payload, deadline()).unwrap();
+            hold.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        server.connect(deadline()).unwrap();
+        server.authenticate_client(pid).unwrap();
+        let mut worker = Worker {
+            child: None,
+            connection: Some(server),
+            epoch: 1,
+            request: 0,
+        };
+        assert_eq!(request(&mut worker).unwrap_err(), expected);
+        assert!(worker.connection.is_none());
+        assert_eq!(worker.ping(deadline()).unwrap_err(), "Worker unavailable");
+        release.send(()).unwrap();
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn framed_malformed_discovery_reply_retires_connection() {
+        assert_reply_retires(
+            Kind::Discover,
+            vec![0],
+            "Invalid snapshot payload",
+            |worker| worker.discover(1, deadline()).map(|_| ()),
+        );
+    }
+
+    #[test]
+    fn nonempty_ping_reply_retires_connection() {
+        assert_reply_retires(
+            Kind::Ping,
+            vec![0],
+            "Unexpected nonempty worker reply",
+            |worker| worker.ping(deadline()),
+        );
+    }
 
     #[test]
     fn native_pipe_pending_read_is_cancelled_without_dropping_buffer() {
