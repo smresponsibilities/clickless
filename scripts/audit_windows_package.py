@@ -19,7 +19,7 @@ EXES = {"clickless.exe", "clicklessctl.exe", "clickless-settings.exe"}
 SYSTEM = set("""
 advapi32 bcrypt bcryptprimitives cabinet cfgmgr32 clbcatq combase comctl32
 comdlg32 crypt32 cryptbase cryptsp cryptui d2d1 d3d11 d3d12 d3d9 dcomp dbghelp
-dnsapi dsound dwmapi dwrite dxgi dxva2 gdi32 gdi32full gdiplus hid imm32 iphlpapi
+dnsapi dsound dwmapi dwrite dxgi dxva2 gdi32 gdi32full gdiplus hid icuuc icuin icu imm32 iphlpapi
 kernel32 kernelbase ksuser mf mfplat mfreadwrite mfuuid mmdevapi mpr msimg32
 msvcrt mswsock ncrypt netapi32 normaliz ntdll ole32 oleacc oleaut32 opengl32
 powrprof profapi propsys psapi rasapi32 rpcrt4 secur32 setupapi shell32
@@ -90,12 +90,22 @@ def audit(archive, checksum, prerequisite):
         if any(VC.fullmatch(k) or k[:-4] in SYSTEM for k in bundled):
             raise ValueError("Unexpected bundled system/VC DLL; review redistribution and loader policy")
         reports = {}
+        unknown = []
         for k, item in sorted(native.items()):
             tables = inspect_pe(z.read(item))
-            resolved = {dll: classify(dll, bundled) for dll in sorted(set(sum(tables.values(), [])))}
+            resolved = {}
+            for dll in sorted(set(sum(tables.values(), []))):
+                try:
+                    resolved[dll] = classify(dll, bundled)
+                except ValueError:
+                    unknown.append(f"{k}: {dll}")
+                    resolved[dll] = "UNCLASSIFIED"
             if not resolved and k.endswith(".exe"):
                 raise ValueError(f"No imports found in {k}")
             reports[k] = {"tables": tables, "dependencies": resolved}
+        if unknown:
+            print(json.dumps(reports, indent=2), file=sys.stderr)
+            raise ValueError("Unclassified imports:\n" + "\n".join(unknown))
         dependencies = {v for report in reports.values() for v in report["dependencies"].values()}
         if "Microsoft.VCRedist.2015+.x64" in dependencies and not prerequisite:
             raise ValueError("VC runtime imported without a declared prerequisite")
