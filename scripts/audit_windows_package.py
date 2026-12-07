@@ -23,7 +23,7 @@ dnsapi dsound dwmapi dwrite dxgi dxva2 gdi32 gdi32full gdiplus hid icuuc icuin i
 kernel32 kernelbase ksuser mf mfplat mfreadwrite mfuuid mmdevapi mpr msimg32
 msvcrt mswsock ncrypt netapi32 normaliz ntdll ole32 oleacc oleaut32 opengl32
 powrprof profapi propsys psapi rasapi32 rpcrt4 secur32 setupapi shell32
-shcore shlwapi sspicli ucrtbase urlmon user32 userenv usp10 uxtheme version
+shcore shlwapi sspicli uiautomationcore ucrtbase urlmon user32 userenv usp10 uxtheme version
 winhttp wininet winmm winspool wintrust ws2_32 wtsapi32 avrt
 """.split())
 VC = re.compile(r"(?:vcruntime140(?:_1|_threads)?|msvcp140(?:_1|_2|_atomic_wait|_codecvt_ids)?|concrt140|vcomp140)\.dll\Z")

@@ -9,7 +9,7 @@ import audit_windows_package as audit
 
 class PackageTests(unittest.TestCase):
     def test_os_imports_and_unknown(self):
-        for dll in ("icuuc.dll", "icuin.dll", "icu.dll", "gdiplus.dll", "kernel32.dll"):
+        for dll in ("icuuc.dll", "icuin.dll", "icu.dll", "gdiplus.dll", "uiautomationcore.dll", "kernel32.dll"):
             self.assertEqual(audit.classify(dll, set()), "Windows OS")
         for dll in ("icuuc99.dll", "vcruntime140d.dll", "unknown.dll"):
             with self.assertRaises(ValueError):

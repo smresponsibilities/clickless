@@ -54,10 +54,27 @@ public static class DesktopEvidence {
         },IntPtr.Zero);
         return result.ToArray();
     }
+    [DllImport("user32.dll", SetLastError=true)] private static extern IntPtr GetDC(IntPtr h);
+    [DllImport("user32.dll")] private static extern int ReleaseDC(IntPtr h, IntPtr dc);
+    [DllImport("gdi32.dll", SetLastError=true)] private static extern bool BitBlt(IntPtr dest,int x,int y,int w,int h,IntPtr source,int sx,int sy,uint operation);
     public static Bitmap Capture(Rectangle screen) {
-        var b=new Bitmap(screen.Width,screen.Height,System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-        using(var g=Graphics.FromImage(b)) g.CopyFromScreen(screen.Location,Point.Empty,screen.Size,CopyPixelOperation.SourceCopy|CopyPixelOperation.CaptureBlt);
-        return b;
+        // Use the native raster operation: CopyFromScreen rejects combined enum values.
+        // CAPTUREBLT includes DIYPets' layered windows. 24bpp avoids undefined GDI alpha.
+        var b=new Bitmap(screen.Width,screen.Height,System.Drawing.Imaging.PixelFormat.Format24bppRgb);
+        try {
+            IntPtr source=GetDC(IntPtr.Zero);
+            if(source==IntPtr.Zero) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            try {
+                using(var g=Graphics.FromImage(b)) {
+                    IntPtr dest=g.GetHdc();
+                    try {
+                        if(!BitBlt(dest,0,0,screen.Width,screen.Height,source,screen.X,screen.Y,0x40CC0020u))
+                            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+                    } finally { g.ReleaseHdc(dest); }
+                }
+            } finally { ReleaseDC(IntPtr.Zero,source); }
+            return b;
+        } catch { b.Dispose(); throw; }
     }
     public static int Changed(Bitmap before, Bitmap after, Rectangle region) {
         int changed=0;
@@ -112,7 +129,7 @@ function Save-WindowEvidence([string]$Label,[string]$TitlePattern,[System.Drawin
                 $changed = [DesktopEvidence]::Changed($Baseline,$shot,$region)
                 if ($changed -lt 12) { continue }
                 $shot.Save((Join-Path $OutputDir "$Label-desktop.png"),[System.Drawing.Imaging.ImageFormat]::Png)
-                $crop = $shot.Clone($region,[System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+                $crop = $shot.Clone($region,[System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
                 try { $crop.Save((Join-Path $OutputDir "$Label-window.png"),[System.Drawing.Imaging.ImageFormat]::Png) } finally { $crop.Dispose() }
                 $records.Add([pscustomobject]@{ label=$Label; pid=$w.Pid; title=$w.Title; class=$w.ClassName; bounds=@($w.X,$w.Y,$w.Width,$w.Height); changedSamplePixels=$changed; session=$session; screenshot="$Label-desktop.png" })
                 Write-Host "Captured $Label ($($w.Title), PID $($w.Pid), $changed changed samples)"
@@ -166,10 +183,16 @@ try {
         }
     } finally { $baseline.Dispose() }
 } catch {
-    $failure = [DesktopEvidence]::Capture($screen)
-    try { $failure.Save((Join-Path $OutputDir 'failure-desktop.png'),[System.Drawing.Imaging.ImageFormat]::Png) } finally { $failure.Dispose() }
-    [DesktopEvidence]::Visible() | Where-Object { $_.Pid -in @(Get-InstalledProcesses | ForEach-Object Id) } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $OutputDir 'failure-windows.json')
-    throw
+    $originalError = $_
+    $originalError | Out-String | Set-Content -LiteralPath (Join-Path $OutputDir 'failure.txt') -Encoding UTF8
+    try {
+        $failure = [DesktopEvidence]::Capture($screen)
+        try { $failure.Save((Join-Path $OutputDir 'failure-desktop.png'),[System.Drawing.Imaging.ImageFormat]::Png) } finally { $failure.Dispose() }
+    } catch { Write-Warning "Failure screenshot unavailable: $_" }
+    try {
+        [DesktopEvidence]::Visible() | Where-Object { $_.Pid -in @(Get-InstalledProcesses | ForEach-Object Id) } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $OutputDir 'failure-windows.json')
+    } catch { Write-Warning "Window diagnostics unavailable: $_" }
+    throw $originalError
 } finally {
     [pscustomobject]@{ app=$App; commit=$env:GITHUB_SHA; run=$env:GITHUB_RUN_ID; session=$session; display=@($screen.X,$screen.Y,$screen.Width,$screen.Height); captures=@($records.ToArray()) } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $OutputDir 'desktop-evidence.json') -Encoding UTF8
     foreach ($name in $names) { Close-Installed $name }
