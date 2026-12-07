@@ -1,5 +1,5 @@
 param(
-    [Parameter(Mandatory=$true)][ValidateSet('native','edge')][string]$Mode,
+    [Parameter(Mandatory=$true)][ValidateSet('native','edge','edge-virtual')][string]$Mode,
     [Parameter(Mandatory=$true)][string]$Directory
 )
 $ErrorActionPreference = 'Stop'
@@ -98,8 +98,11 @@ $profile = Join-Path $Directory 'profile'
 <!doctype html>
 <html><head><title>$token</title><meta charset="utf-8">
 <style>body{font:20px Arial;margin:24px} button,input,a{display:inline-block;margin:16px;padding:12px} aside{height:160px;width:220px;overflow:auto;border:1px solid} main{height:180px;overflow:auto}</style>
-</head><body><button>Fixture action</button><a href="#target"><span><img alt="" width="16" height="16" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7">Nested fixture link</span></a>
+</head><body><button>Fixture action</button><a href="#target"><span><img alt="x" width="16" height="16" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7">Nested fixture link</span></a>
 <label>Protected fixture <input type="password" value="FakeSecret#99"></label>
+<div role="tab" aria-label="Tab Label" tabindex="0" style="position:relative;width:160px;height:52px"><button style="position:absolute;inset:0;margin:0">Close</button></div>
+<div style="position:relative;width:160px;height:52px"><button style="position:absolute;inset:0;margin:0">Sibling A</button><button style="position:absolute;inset:0;margin:0">Sibling B</button></div>
+<div style="overflow-y:auto;height:120px"><div style="height:320px">Scrollable fixture pane</div></div>
 <aside><p>Sidebar</p><div style="height:480px">Scroll fixture</div></aside>
 <main id="target"><button onclick="this.style.marginLeft='50px'">Move fixture</button><div style="height:600px">Main scroll fixture</div></main>
 </body></html>
@@ -118,6 +121,55 @@ try {
     }
     if (-not (Test-Path -LiteralPath $ready)) {
         throw 'Edge fixture window missing'
+    }
+    if ($Mode -eq 'edge-virtual') {
+        # Independent read-only oracle over the isolated synthetic page only.
+        # Never write accessible text or browser chrome data to evidence.
+        Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase
+        $root = [System.Windows.Automation.AutomationElement]::FromHandle($window)
+        $ae = [System.Windows.Automation.AutomationElement]
+        $scope = [System.Windows.Automation.TreeScope]::Descendants
+        $types = [System.Windows.Automation.ControlType]
+        $documentCondition = New-Object System.Windows.Automation.PropertyCondition($ae::ControlTypeProperty, $types::Document)
+        $document = $null
+        $nodes = @{}
+        $end = [DateTime]::UtcNow.AddSeconds(8)
+        function Find-FixtureNode($parent, [string[]]$names, $type) {
+            foreach ($name in $names) {
+                $nc = New-Object System.Windows.Automation.PropertyCondition($ae::NameProperty, $name)
+                $tc = New-Object System.Windows.Automation.PropertyCondition($ae::ControlTypeProperty, $type)
+                $condition = New-Object System.Windows.Automation.AndCondition($nc, $tc)
+                $node = $parent.FindFirst($scope, $condition)
+                if ($node) { return $node }
+            }
+            return $null
+        }
+        while ([DateTime]::UtcNow -lt $end) {
+            $document = $root.FindFirst($scope, $documentCondition)
+            if ($document) {
+                $nodes['link'] = Find-FixtureNode $document @('x Nested fixture link','Nested fixture link') $types::Hyperlink
+                $nodes['close'] = Find-FixtureNode $document @('Close') $types::Button
+                $nodes['tab'] = Find-FixtureNode $document @('Tab Label') $types::TabItem
+                $nodes['a'] = Find-FixtureNode $document @('Sibling A') $types::Button
+                $nodes['b'] = Find-FixtureNode $document @('Sibling B') $types::Button
+                if (@($nodes.Values | Where-Object { $_ -ne $null }).Count -eq 5) { break }
+            }
+            Start-Sleep -Milliseconds 250
+        }
+        $records = @()
+        foreach ($key in @('link','close','tab','a','b')) {
+            $node = $nodes[$key]
+            if (-not $node) { throw "Fixture oracle node missing: $key" }
+            $rect = $node.Current.BoundingRectangle
+            $point = New-Object System.Windows.Point
+            if (-not $node.TryGetClickablePoint([ref]$point)) {
+                $point = New-Object System.Windows.Point(($rect.Left+$rect.Right)/2, ($rect.Top+$rect.Bottom)/2)
+            }
+            $records += "$key $([long][Math]::Round($point.X)) $([long][Math]::Round($point.Y))"
+        }
+        $oracle = Join-Path $Directory 'oracle'
+        [IO.File]::WriteAllLines($oracle + '.tmp', [string[]]$records)
+        Move-Item -LiteralPath ($oracle + '.tmp') -Destination $oracle -Force
     }
     $end = [DateTime]::UtcNow.AddSeconds(45)
     while (-not (Test-Path -LiteralPath $stop) -and [DateTime]::UtcNow -lt $end) {

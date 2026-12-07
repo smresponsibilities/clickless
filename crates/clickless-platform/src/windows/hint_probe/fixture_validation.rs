@@ -1,4 +1,7 @@
 //! Native read-only fixture windows. Compiled only for explicit test builds.
+mod faults;
+pub use faults::{dense_and_moved_controls, hung_provider_recovery};
+
 use super::{occlusion, verify_startup_dpi};
 use clickless_core::grid::Rect;
 use std::ptr::null_mut;
