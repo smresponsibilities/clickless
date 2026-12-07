@@ -134,7 +134,9 @@ impl Controller {
             snapshot,
             session,
             idle_ms: request.idle_ms,
-            expires_ms: now_ms.checked_add(request.idle_ms).ok_or(Failure::Exhausted)?,
+            expires_ms: now_ms
+                .checked_add(request.idle_ms)
+                .ok_or(Failure::Exhausted)?,
         });
         Ok(())
     }
@@ -143,15 +145,17 @@ impl Controller {
         if self.observe_clock(now_ms).is_err() {
             return;
         }
-        let stale = self.pending.is_some_and(|r| {
-            r.scope != scope || now_ms >= r.discovery_deadline_ms
-        }) || self.active.as_ref().is_some_and(|a| {
-            Self::scope_of(&a.snapshot) != scope || now_ms >= a.expires_ms
-        }) || self.selected.is_some_and(|(token, expiry)| {
-            token.worker_epoch != scope.worker_epoch
-                || token.window != scope.window
-                || now_ms >= expiry
-        });
+        let stale =
+            self.pending
+                .is_some_and(|r| r.scope != scope || now_ms >= r.discovery_deadline_ms)
+                || self.active.as_ref().is_some_and(|a| {
+                    Self::scope_of(&a.snapshot) != scope || now_ms >= a.expires_ms
+                })
+                || self.selected.is_some_and(|(token, expiry)| {
+                    token.worker_epoch != scope.worker_epoch
+                        || token.window != scope.window
+                        || now_ms >= expiry
+                });
         if stale {
             self.cancel();
         }
@@ -295,7 +299,10 @@ mod tests {
         let mut c = Controller::default();
         let old = c.begin(SCOPE, 0, 10, 100).unwrap();
         let new = c.begin(SCOPE, 1, 10, 100).unwrap();
-        assert_eq!(c.accept(old, SCOPE, 2, snapshot(old, SCOPE)), Err(Failure::Stale));
+        assert_eq!(
+            c.accept(old, SCOPE, 2, snapshot(old, SCOPE)),
+            Err(Failure::Stale)
+        );
         c.accept(new, SCOPE, 3, snapshot(new, SCOPE)).unwrap();
         assert_eq!(c.visible().count(), 1);
     }
@@ -305,9 +312,15 @@ mod tests {
         let mut c = Controller::default();
         let r = c.begin(SCOPE, 0, 10, 100).unwrap();
         c.cancel();
-        assert_eq!(c.accept(r, SCOPE, 1, snapshot(r, SCOPE)), Err(Failure::Stale));
+        assert_eq!(
+            c.accept(r, SCOPE, 1, snapshot(r, SCOPE)),
+            Err(Failure::Stale)
+        );
         let r = c.begin(SCOPE, 1, 10, 100).unwrap();
-        assert_eq!(c.accept(r, SCOPE, 11, snapshot(r, SCOPE)), Err(Failure::Expired));
+        assert_eq!(
+            c.accept(r, SCOPE, 11, snapshot(r, SCOPE)),
+            Err(Failure::Expired)
+        );
     }
 
     #[test]
@@ -323,11 +336,20 @@ mod tests {
     fn scope_and_worker_epoch_invalidate_even_same_window() {
         let mut c = Controller::default();
         let r = c.begin(SCOPE, 0, 10, 100).unwrap();
-        let other = Scope { worker_epoch: 4, ..SCOPE };
-        assert_eq!(c.accept(r, SCOPE, 1, snapshot(r, other)), Err(Failure::Stale));
+        let other = Scope {
+            worker_epoch: 4,
+            ..SCOPE
+        };
+        assert_eq!(
+            c.accept(r, SCOPE, 1, snapshot(r, other)),
+            Err(Failure::Stale)
+        );
         let token = select(&mut c, 2);
         let changed = Scope {
-            window: WindowIdentity { revision: 2, ..SCOPE.window },
+            window: WindowIdentity {
+                revision: 2,
+                ..SCOPE.window
+            },
             ..SCOPE
         };
         assert_eq!(c.take_verified(token, changed, 5, Some(token)), None);
@@ -342,7 +364,10 @@ mod tests {
         assert_eq!(c.take_verified(token, SCOPE, 4, Some(token)), None);
         let token = select(&mut c, 5);
         let changed = SelectionToken {
-            candidate: Candidate { point: (-89, 20), ..token.candidate },
+            candidate: Candidate {
+                point: (-89, 20),
+                ..token.candidate
+            },
             ..token
         };
         assert_eq!(c.take_verified(token, SCOPE, 8, Some(changed)), None);

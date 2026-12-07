@@ -221,7 +221,11 @@ mod tests {
         let narrowed = layout_hints(session.visible(), monitor, (32, 24));
         assert_eq!(narrowed.badges.len() + narrowed.overflow.len(), 9);
         for (i, (_, a)) in narrowed.badges.iter().enumerate() {
-            assert!(narrowed.badges[i + 1..].iter().all(|(_, b)| intersection(*a, *b).is_none()));
+            assert!(
+                narrowed.badges[i + 1..]
+                    .iter()
+                    .all(|(_, b)| intersection(*a, *b).is_none())
+            );
         }
     }
 
