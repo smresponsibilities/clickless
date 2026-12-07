@@ -128,6 +128,33 @@ pub fn place_badge(
     None
 }
 
+/// Layout is recomputed from the current prefix-filtered hints. Unplaced
+/// labels are preserved as explicit overflow rows, not stacked unreadably.
+/// A native renderer must display the rows before enabling this mode.
+#[derive(Debug, Default)]
+pub struct BadgeLayout {
+    pub badges: Vec<(super::Hint, Rect)>,
+    pub overflow: Vec<super::Hint>,
+}
+
+pub fn layout_hints<'a>(
+    hints: impl Iterator<Item = &'a super::Hint>,
+    monitor: Rect,
+    size: (i64, i64),
+) -> BadgeLayout {
+    let mut layout = BadgeLayout::default();
+    let mut occupied = Vec::new();
+    for hint in hints {
+        if let Some(bounds) = place_badge(hint.target.bounds, monitor, size, &occupied) {
+            occupied.push(bounds);
+            layout.badges.push((hint.clone(), bounds));
+        } else {
+            layout.overflow.push(hint.clone());
+        }
+    }
+    layout
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,6 +201,28 @@ mod tests {
         assert!(
             place_badge_with_fallback(Rect::new(99, 99, 1, 1), monitor, (22, 16), &[]).is_none()
         );
+    }
+
+    #[test]
+    fn dense_layout_preserves_every_hint_and_reflows_after_prefix() {
+        use crate::hints::{HintSession, Target};
+
+        let monitor = Rect::new(0, 0, 384, 64);
+        let targets = (0..24)
+            .map(|i| Target {
+                id: i,
+                bounds: Rect::new(i as i64 * 16, 0, 16, 16),
+            })
+            .collect();
+        let mut session = HintSession::new(1, targets).unwrap();
+        let full = layout_hints(session.visible(), monitor, (32, 24));
+        assert_eq!(full.badges.len() + full.overflow.len(), 24);
+        assert_eq!(session.press('a', 1), crate::hints::Outcome::Pending);
+        let narrowed = layout_hints(session.visible(), monitor, (32, 24));
+        assert_eq!(narrowed.badges.len() + narrowed.overflow.len(), 9);
+        for (i, (_, a)) in narrowed.badges.iter().enumerate() {
+            assert!(narrowed.badges[i + 1..].iter().all(|(_, b)| intersection(*a, *b).is_none()));
+        }
     }
 
     #[test]

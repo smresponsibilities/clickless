@@ -5,11 +5,31 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Same-repository push and PR events share a source-branch group.
+# Forks, tags, protected branches and manual runs remain isolated.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}-${{ (github.ref_type == 'tag' || github.ref_protected || (github.head_ref || github.ref_name) == 'main' || (github.head_ref || github.ref_name) == 'master' || startsWith(github.head_ref || github.ref_name, 'release')) && github.run_id || 'branch' }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' && github.ref_type != 'tag' && !github.ref_protected && (github.head_ref || github.ref_name) != 'main' && (github.head_ref || github.ref_name) != 'master' && !startsWith(github.head_ref || github.ref_name, 'release') }}
+
 env:
   CARGO_BUILD_JOBS: 2
 
 jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Toolchain and format preflight
+        run: |
+          rustc -Vv
+          rustfmt -V
+          cargo fmt --all --check
+
   build-test:
+    needs: fmt
     strategy:
       fail-fast: false
       matrix:

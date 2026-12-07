@@ -45,9 +45,16 @@ pub enum SemanticRole {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointOrigin {
+    ProviderPoint,
+    InferredCenter,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Candidate {
     pub target: Target,
     pub point: (i64, i64),
+    pub point_origin: PointOrigin,
     pub role: SemanticRole,
     /// Protected geometry is allowed; no accessible text or aliases.
     pub is_password: bool,
@@ -57,7 +64,11 @@ impl Candidate {
     /// Even non-protected roles may expose user content via Name.
     /// Search is not implemented; no names may enter this DTO.
     pub fn prohibits_future_name_index(self) -> bool {
-        self.is_password || matches!(self.role, SemanticRole::Edit | SemanticRole::Document)
+        self.is_password
+            || matches!(
+                self.role,
+                SemanticRole::Edit | SemanticRole::Document | SemanticRole::ComboBox
+            )
     }
 }
 
@@ -72,6 +83,7 @@ pub enum SnapshotError {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct DiscoverySnapshot {
+    worker_epoch: u64,
     generation: u64,
     window: WindowIdentity,
     space: CoordinateSpace,
@@ -81,13 +93,14 @@ pub struct DiscoverySnapshot {
 
 impl DiscoverySnapshot {
     pub fn new(
+        worker_epoch: u64,
         generation: u64,
         window: WindowIdentity,
         space: CoordinateSpace,
         monitors: Vec<Monitor>,
         candidates: Vec<Candidate>,
     ) -> Result<Self, SnapshotError> {
-        if generation == 0 || window.token == 0 || window.process_id == 0 {
+        if worker_epoch == 0 || generation == 0 || window.token == 0 || window.process_id == 0 {
             return Err(SnapshotError::InvalidIdentity);
         }
         if monitors.is_empty()
@@ -116,12 +129,17 @@ impl DiscoverySnapshot {
             }
         }
         Ok(Self {
+            worker_epoch,
             generation,
             window,
             space,
             monitors,
             candidates,
         })
+    }
+
+    pub fn worker_epoch(&self) -> u64 {
+        self.worker_epoch
     }
 
     pub fn generation(&self) -> u64 {
@@ -143,6 +161,16 @@ impl DiscoverySnapshot {
     pub fn candidates(&self) -> &[Candidate] {
         &self.candidates
     }
+}
+
+/// Snapshot-scoped selection, not authority to inject input.
+/// A native verifier must check every field and fresh OS evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectionToken {
+    pub worker_epoch: u64,
+    pub generation: u64,
+    pub window: WindowIdentity,
+    pub candidate: Candidate,
 }
 
 /// All entries must have the same point. Only choose the innermost member
@@ -169,6 +197,7 @@ mod tests {
     fn make(candidates: Vec<Candidate>) -> Result<DiscoverySnapshot, SnapshotError> {
         DiscoverySnapshot::new(
             1,
+            1,
             WindowIdentity {
                 token: 1,
                 process_id: 7,
@@ -191,6 +220,7 @@ mod tests {
                 bounds: Rect::new(-20, 10, 10, 10),
             },
             point: (-15, 15),
+            point_origin: PointOrigin::ProviderPoint,
             role: SemanticRole::Button,
             is_password: false,
         }
@@ -257,7 +287,11 @@ mod tests {
             session.press('a', snapshot.generation()),
             super::super::Outcome::Selected { target, .. } if target == protected.target
         ));
-        for role in [SemanticRole::Edit, SemanticRole::Document] {
+        for role in [
+            SemanticRole::Edit,
+            SemanticRole::Document,
+            SemanticRole::ComboBox,
+        ] {
             assert!(
                 Candidate {
                     role,

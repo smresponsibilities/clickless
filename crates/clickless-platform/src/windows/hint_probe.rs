@@ -4,13 +4,17 @@ use ::windows::Win32::Foundation::HWND;
 use ::windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
-use ::windows::Win32::System::Ole::SafeArrayGetDim;
+use ::windows::Win32::System::Ole::{
+    SafeArrayGetDim, SafeArrayGetElemsize, SafeArrayGetLBound, SafeArrayGetUBound,
+    SafeArrayGetVartype,
+};
 use ::windows::Win32::System::Variant::{VARIANT, VT_ARRAY, VT_BOOL, VT_R8, VariantToDoubleArray};
 use ::windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation2, IUIAutomationElement, TreeScope_Element,
     UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
     UIA_ClickablePointPropertyId, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId,
-    UIA_EditControlTypeId, UIA_HyperlinkControlTypeId, UIA_IsEnabledPropertyId,
+    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_HyperlinkControlTypeId,
+    UIA_IsEnabledPropertyId,
     UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_ListItemControlTypeId,
     UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId, UIA_TabItemControlTypeId,
     UIA_TreeItemControlTypeId,
@@ -18,7 +22,7 @@ use ::windows::Win32::UI::Accessibility::{
 use ::windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use clickless_core::grid::Rect;
 use clickless_core::hints::geometry::{provisional_center, visible_bounds};
-use clickless_core::hints::snapshot::{Candidate, SemanticRole};
+use clickless_core::hints::snapshot::{Candidate, PointOrigin, SemanticRole};
 use clickless_core::hints::{HintSession, MAX_TARGETS, Target};
 use std::collections::HashMap;
 mod occlusion;
@@ -189,6 +193,18 @@ fn decode_point(value: &VARIANT) -> Option<(i64, i64)> {
     if array.is_null() || unsafe { SafeArrayGetDim(array) } != 1 {
         return None;
     }
+    // Use the OS conversion routine rather than borrowing raw pvData.
+    // No manual array lock or borrowed kernel/provider pointer escapes.
+    if unsafe { SafeArrayGetVartype(array) }.ok()? != VT_R8
+        || unsafe { SafeArrayGetElemsize(array) } != 8
+    {
+        return None;
+    }
+    let lower = unsafe { SafeArrayGetLBound(array, 1) }.ok()?;
+    let upper = unsafe { SafeArrayGetUBound(array, 1) }.ok()?;
+    if i64::from(upper) - i64::from(lower) + 1 != 2 {
+        return None;
+    }
     let mut coords = [0.0_f64; 2];
     let mut count = 0;
     unsafe { VariantToDoubleArray(value, &mut coords, &mut count) }.ok()?;
@@ -227,6 +243,7 @@ fn candidate(
             (UIA_CheckBoxControlTypeId, SemanticRole::Toggle),
             (UIA_ComboBoxControlTypeId, SemanticRole::ComboBox),
             (UIA_EditControlTypeId, SemanticRole::Edit),
+            (UIA_DocumentControlTypeId, SemanticRole::Document),
             (UIA_HyperlinkControlTypeId, SemanticRole::Link),
             (UIA_ListItemControlTypeId, SemanticRole::ListItem),
             (UIA_MenuItemControlTypeId, SemanticRole::MenuItem),
@@ -252,9 +269,15 @@ fn candidate(
         let value = element
             .GetCachedPropertyValueEx(UIA_ClickablePointPropertyId, true)
             .ok()?;
-        let (x, y) = decode_point(&value)
-            .filter(|&(x, y)| visible_bounds(bounds, window, monitors, (x, y)).is_some())
-            .or_else(|| provisional_center(bounds, window, monitors))?;
+        let provider_point = decode_point(&value)
+            .filter(|&(x, y)| visible_bounds(bounds, window, monitors, (x, y)).is_some());
+        let ((x, y), point_origin) = match provider_point {
+            Some(point) => (point, PointOrigin::ProviderPoint),
+            None => (
+                provisional_center(bounds, window, monitors)?,
+                PointOrigin::InferredCenter,
+            ),
+        };
         let bounds = visible_bounds(bounds, window, monitors, (x, y))?;
         // Provisional discovery only. Do not issue per-target hit-test RPCs.
         if occluders.iter().any(|rect| rect.contains(x, y)) {
@@ -263,6 +286,7 @@ fn candidate(
         Some(Candidate {
             target: Target { id, bounds },
             point: (x, y),
+            point_origin,
             role,
             is_password,
         })
@@ -348,11 +372,19 @@ pub fn inspect() -> Result<ProbeStats, String> {
         {
             stack.push((next, depth, true, ancestors.clone()));
         }
-        // Geometry of a password field is targetable; never descend into
-        // protected content or collect names/values. Unknown status fails closed.
-        let Some(is_password) = password_status(&element) else {
-            continue;
-        };
+        // Unknown status never authorizes text collection. Structural
+        // containers must remain traversable; known protected fields and
+        // unknown text-bearing leaves are geometry-only and not descended.
+        let role = unsafe { element.CachedControlType() }
+            .map_err(|_| "Cannot determine cached control role")?;
+        let status = password_status(&element);
+        let text_bearing = [
+            UIA_EditControlTypeId,
+            UIA_DocumentControlTypeId,
+            UIA_ComboBoxControlTypeId,
+        ]
+        .contains(&role);
+        let is_password = status.unwrap_or(text_bearing);
         if let Some(candidate) = candidate(
             &element,
             bounds,
@@ -371,7 +403,7 @@ pub fn inspect() -> Result<ProbeStats, String> {
                 .push((candidate, ancestors.clone()));
         }
         guard(window, started)?;
-        if is_password {
+        if status == Some(true) || (status.is_none() && text_bearing) {
             continue;
         }
         if let Some(child) =
