@@ -23,7 +23,9 @@ fn mini_parent_entry() {
     let ready = Path::new(&ready);
     let exe = Path::new(env!("CARGO_BIN_EXE_clickless"));
     let mut worker = Worker::spawn(exe, 1, Instant::now() + Duration::from_secs(5)).unwrap();
-    worker.ping(Instant::now() + Duration::from_secs(5)).unwrap();
+    worker
+        .ping(Instant::now() + Duration::from_secs(5))
+        .unwrap();
     let (pid, creation) = worker.process_identity().unwrap();
     let temporary = ready.with_extension("tmp");
     std::fs::write(&temporary, format!("{pid} {creation}")).unwrap();
@@ -58,13 +60,19 @@ fn abrupt_parent_death_terminates_authenticated_packaged_worker() {
             break value;
         }
         assert!(parent.0.try_wait().unwrap().is_none());
-        assert!(Instant::now() < until, "mini-parent failed to publish identity");
+        assert!(
+            Instant::now() < until,
+            "mini-parent failed to publish identity"
+        );
         std::thread::sleep(Duration::from_millis(25));
     };
     let (pid, creation) = identity.split_once(' ').unwrap();
     let witness = WorkerExitWitness::open(pid.parse().unwrap(), creation.parse().unwrap()).unwrap();
     let started = Instant::now();
-    parent.0.kill().expect("terminate mini-parent without Rust Drop");
+    parent
+        .0
+        .kill()
+        .expect("terminate mini-parent without Rust Drop");
     witness
         .wait(started + Duration::from_secs(1))
         .expect("worker survived abrupt parent death");

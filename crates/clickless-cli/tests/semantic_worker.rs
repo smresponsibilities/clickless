@@ -16,7 +16,7 @@ fn packaged_gui_worker_authenticates_and_replies_twice() {
 
 // The fixture independently creates and identifies its actual top-level
 // window. The test does not send mouse input or share UIA candidate IDs
-// with the fixture. A runner unable to activate the fixture fails loudly.
+// with the fixture. Fixture scope is independent of foreground-lock policy.
 static DESKTOP: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 struct Fixture {
@@ -65,11 +65,11 @@ impl Fixture {
             }
             assert!(
                 self.process.try_wait().unwrap().is_none(),
-                "fixture exited before foreground activation; see fixture stderr"
+                "fixture exited before publishing window; see fixture stderr"
             );
             assert!(
                 std::time::Instant::now() < until,
-                "fixture could not obtain an interactive foreground window"
+                "fixture could not publish a visible window"
             );
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
@@ -104,11 +104,15 @@ fn discover_fixture(mode: &str) {
     let hwnd = fixture.window();
     let executable = std::path::Path::new(env!("CARGO_BIN_EXE_clickless"));
     let started = Instant::now();
-    let mut worker = Worker::spawn(executable, 1, started + Duration::from_secs(5)).unwrap();
+    let deadline = started + Duration::from_secs(5);
+    #[cfg(feature = "test-fixture-target")]
+    let mut worker = Worker::spawn_fixture(executable, 1, deadline, hwnd).unwrap();
+    #[cfg(not(feature = "test-fixture-target"))]
+    let mut worker = Worker::spawn(executable, 1, deadline).unwrap();
     let spawn_ms = started.elapsed().as_millis();
     // Browser title readiness is not accessibility-tree readiness. Only
     // retry successful read-only snapshots that lack the expected controls;
-    // a rejected RPC or wrong foreground is still an immediate test failure.
+    // a rejected RPC or wrong window is still an immediate test failure.
     let hydration_started = Instant::now();
     let until = hydration_started + Duration::from_secs(8);
     let mut generation = 1;

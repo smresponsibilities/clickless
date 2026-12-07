@@ -63,13 +63,20 @@ pub(super) fn verify_parent(pid: u32, expected: u64) -> Result<Handle, String> {
 }
 
 pub(super) fn open_live_process(pid: u32, expected: u64) -> Result<Handle, String> {
-    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid) };
+    let raw = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        )
+    };
     if raw.is_null() {
         return Err("Cannot open worker exit witness".into());
     }
     let handle = Handle(raw);
     if creation(handle.0)? != expected
-        || unsafe { WaitForSingleObject(handle.0, 0) } != windows_sys::Win32::Foundation::WAIT_TIMEOUT
+        || unsafe { WaitForSingleObject(handle.0, 0) }
+            != windows_sys::Win32::Foundation::WAIT_TIMEOUT
     {
         return Err("Worker identity changed or process is not live".into());
     }
@@ -143,22 +150,27 @@ pub(super) struct Child {
 }
 
 impl Child {
-    pub(super) fn spawn(exe: &Path, name: &std::ffi::OsStr) -> Result<Self, String> {
+    pub(super) fn spawn(
+        exe: &Path,
+        name: &std::ffi::OsStr,
+        fixture: Option<u64>,
+    ) -> Result<Self, String> {
         let exe = exe
             .canonicalize()
             .map_err(|_| "Cannot resolve worker executable")?;
         let exe_wide: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
         let name = name.to_str().ok_or("Invalid pipe name")?;
         // Pipe names are generated locally from ASCII hex; no user input.
-        let mut command: Vec<u16> = format!(
+        let mut command = format!(
             "clickless --a11y-worker {} {} {}",
             name,
             std::process::id(),
             current_creation()?
-        )
-        .encode_utf16()
-        .chain([0])
-        .collect();
+        );
+        if let Some(hwnd) = fixture {
+            command.push_str(&format!(" --fixture-hwnd={hwnd}"));
+        }
+        let mut command: Vec<u16> = command.encode_utf16().chain([0]).collect();
         let job = unsafe { CreateJobObjectW(null(), null()) };
         if job.is_null() {
             return Err("Cannot create private worker job".into());

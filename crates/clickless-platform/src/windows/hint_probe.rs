@@ -35,6 +35,9 @@ mod foreground;
 mod integrity;
 mod occlusion;
 pub mod transport;
+#[cfg(feature = "test-fixture-target")]
+#[doc(hidden)]
+pub mod fixture_validation;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, RECT};
 use windows_sys::Win32::System::Threading::{
@@ -46,7 +49,8 @@ use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, SetThreadDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GA_ROOT, GetAncestor, GetWindowRect, GetWindowThreadProcessId, WindowFromPoint,
+    GA_ROOT, GetAncestor, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, WindowFromPoint,
 };
 
 const MAX_NODES: usize = 2048;
@@ -392,6 +396,7 @@ struct RetainedGeneration {
 /// before the apartment. No method can inject input.
 pub struct ProbeSession {
     retained: Option<RetainedGeneration>,
+    fixture: Option<(HWND, WindowIdentity)>,
     automation: IUIAutomation2,
     watch: foreground::Watch,
     _apartment: Apartment,
@@ -401,6 +406,18 @@ pub struct ProbeSession {
 
 impl ProbeSession {
     pub fn new() -> Result<Self, String> {
+        Self::new_scoped(None)
+    }
+
+    #[cfg(feature = "test-fixture-target")]
+    pub(super) fn new_fixture(raw: u64) -> Result<Self, String> {
+        let address = usize::try_from(raw).map_err(|_| "Invalid fixture window")?;
+        let window = HWND(address as *mut core::ffi::c_void);
+        let identity = Self::fixture_identity(window)?;
+        Self::new_scoped(Some((window, identity)))
+    }
+
+    fn new_scoped(fixture: Option<(HWND, WindowIdentity)>) -> Result<Self, String> {
         let dpi = DpiContext::enter()?;
         let apartment = Apartment::initialize()?;
         let watch = foreground::Watch::start()?;
@@ -420,12 +437,51 @@ impl ProbeSession {
         }
         Ok(Self {
             retained: None,
+            fixture,
             automation,
             watch,
             _apartment: apartment,
             _dpi: dpi,
             _thread_affine: std::marker::PhantomData,
         })
+    }
+
+    fn fixture_identity(window: HWND) -> Result<WindowIdentity, String> {
+        if window.0.is_null()
+            || unsafe { IsWindow(window.0) } == 0
+            || unsafe { IsWindowVisible(window.0) } == 0
+            || unsafe { IsIconic(window.0) } != 0
+        {
+            return Err("Invalid fixture window".into());
+        }
+        let identity = WindowIdentity::capture(window)?;
+        if identity.root != window.0 as usize {
+            return Err("Invalid fixture window".into());
+        }
+        integrity::check_window(window.0).map_err(|error| error.to_string())?;
+        Ok(identity)
+    }
+
+    fn guard(&self, window: HWND, started: Instant, revision: u64) -> Result<(), String> {
+        if let Some((target, _)) = self.fixture {
+            if started.elapsed() >= BUDGET {
+                return Err("UIA scan exceeded its cooperative time budget.".into());
+            }
+            if target != window || unsafe { IsWindow(window.0) } == 0 {
+                return Err("Fixture window identity changed".into());
+            }
+            return Ok(());
+        }
+        guard(window, started, &self.watch, revision)
+    }
+
+    fn check_fixture_scope(&self, window: HWND) -> Result<(), String> {
+        if let Some((target, identity)) = self.fixture
+            && (window != target || Self::fixture_identity(window)? != identity)
+        {
+            return Err("Fixture window identity changed".into());
+        }
+        Ok(())
     }
 
     pub fn cancel(&mut self) {
@@ -439,11 +495,15 @@ impl ProbeSession {
     ) -> Result<(DiscoverySnapshot, usize), String> {
         self.cancel();
         let started = Instant::now();
-        let revision = self.watch.revision()?;
-        let window = unsafe { GetForegroundWindow() };
+        let (window, revision) = if let Some((window, _)) = self.fixture {
+            (window, 1)
+        } else {
+            (unsafe { GetForegroundWindow() }, self.watch.revision()?)
+        };
         if window.0.is_null() {
             return Err("No foreground window available.".into());
         }
+        self.check_fixture_scope(window)?;
         integrity::check_window(window.0).map_err(|error| error.to_string())?;
         let identity = WindowIdentity::capture(window)?;
         let bounds = window_bounds(window)?;
@@ -489,7 +549,7 @@ impl ProbeSession {
         let mut retained = HashMap::new();
         let mut found = 0;
         while let Some((element, depth, sibling, ancestors)) = stack.pop() {
-            guard(window, started, &self.watch, revision)?;
+            self.guard(window, started, revision)?;
             if visited >= MAX_NODES || depth > MAX_DEPTH {
                 return Err("UIA traversal limit reached; discarded scan.".into());
             }
@@ -541,7 +601,7 @@ impl ProbeSession {
                         .push((candidate, ancestors.clone()));
                 }
             }
-            guard(window, started, &self.watch, revision)?;
+            self.guard(window, started, revision)?;
             if status == Some(true) || (status.is_none() && text_bearing) {
                 continue;
             }
@@ -553,7 +613,7 @@ impl ProbeSession {
                 stack.push((child, depth + 1, true, path));
             }
         }
-        guard(window, started, &self.watch, revision)?;
+        self.guard(window, started, revision)?;
         if super::display::displays() != displays
             || WindowIdentity::capture(window)? != identity
             || window_bounds(window)? != bounds
@@ -561,7 +621,8 @@ impl ProbeSession {
         {
             return Err("Window identity or display geometry changed; discarded scan.".into());
         }
-        guard(window, started, &self.watch, revision)?;
+        self.guard(window, started, revision)?;
+        self.check_fixture_scope(window)?;
         let mut candidates: Vec<_> = points
             .into_values()
             .filter_map(|group| clickless_core::hints::snapshot::resolve_point_conflict(&group))
@@ -625,9 +686,10 @@ impl ProbeSession {
         }
         let started = Instant::now();
         let window = generation.window;
+        self.check_fixture_scope(window)?;
         integrity::check_window(window.0).map_err(|error| error.to_string())?;
         let revision = token.window.revision;
-        guard(window, started, &self.watch, revision)?;
+        self.guard(window, started, revision)?;
         if WindowIdentity::capture(window)? != generation.identity
             || window_bounds(window)? != generation.window_bounds
             || super::display::displays() != generation.displays
@@ -693,12 +755,13 @@ impl ProbeSession {
         let walker =
             unsafe { self.automation.RawViewWalker() }.map_err(|_| "Raw UIA view unavailable")?;
         for hop in 0..=8 {
-            guard(window, started, &self.watch, revision)?;
+            self.guard(window, started, revision)?;
             if unsafe { self.automation.CompareElements(element, &hit) }
                 .map_err(|_| "Native identity comparison failed")?
                 .as_bool()
             {
-                guard(window, started, &self.watch, revision)?;
+                self.guard(window, started, revision)?;
+                self.check_fixture_scope(window)?;
                 return Ok(token);
             }
             let role =

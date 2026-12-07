@@ -26,6 +26,7 @@ pub fn worker_entry() -> Option<Result<(), String>> {
         let name = args.next().ok_or("Missing pipe name")?;
         let parent = args.next().ok_or("Missing parent PID")?;
         let creation = args.next().ok_or("Missing parent identity")?;
+        let fixture = parse_fixture_arg(args.next())?;
         if args.next().is_some() {
             return Err("Invalid worker arguments".into());
         }
@@ -73,7 +74,7 @@ pub fn worker_entry() -> Option<Result<(), String>> {
                         return Err("Invalid discovery generation".into());
                     }
                     if provider.is_none() {
-                        provider = Some(super::ProbeSession::new()?);
+                        provider = Some(open_provider(fixture)?);
                     }
                     let session = provider.as_mut().ok_or("Provider unavailable")?;
                     let (snapshot, _) = session.discover(request.epoch, generation)?;
@@ -106,6 +107,35 @@ pub fn worker_entry() -> Option<Result<(), String>> {
             }
         }
     })())
+}
+
+fn parse_fixture_arg(argument: Option<std::ffi::OsString>) -> Result<Option<u64>, String> {
+    let Some(argument) = argument else {
+        return Ok(None);
+    };
+    if cfg!(feature = "test-fixture-target") {
+        let hwnd = argument
+            .to_str()
+            .and_then(|value| value.strip_prefix("--fixture-hwnd="))
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|value| *value != 0)
+            .ok_or("Invalid fixture window")?;
+        return Ok(Some(hwnd));
+    }
+    Err("Invalid worker arguments".into())
+}
+
+fn open_provider(fixture: Option<u64>) -> Result<super::ProbeSession, String> {
+    if let Some(hwnd) = fixture {
+        #[cfg(feature = "test-fixture-target")]
+        return super::ProbeSession::new_fixture(hwnd);
+        #[cfg(not(feature = "test-fixture-target"))]
+        {
+            let _ = hwnd;
+            return Err("Invalid fixture window".into());
+        }
+    }
+    super::ProbeSession::new()
 }
 
 fn read_frame(connection: &mut pipe::Pipe, until: Instant) -> Result<(Header, Vec<u8>), String> {
@@ -142,11 +172,31 @@ pub struct Worker {
 
 impl Worker {
     pub fn spawn(executable: &std::path::Path, epoch: u64, until: Instant) -> Result<Self, String> {
+        Self::spawn_scoped(executable, epoch, until, None)
+    }
+
+    #[cfg(feature = "test-fixture-target")]
+    #[doc(hidden)]
+    pub fn spawn_fixture(
+        executable: &std::path::Path,
+        epoch: u64,
+        until: Instant,
+        hwnd: u64,
+    ) -> Result<Self, String> {
+        Self::spawn_scoped(executable, epoch, until, Some(hwnd))
+    }
+
+    fn spawn_scoped(
+        executable: &std::path::Path,
+        epoch: u64,
+        until: Instant,
+        fixture: Option<u64>,
+    ) -> Result<Self, String> {
         if epoch == 0 {
             return Err("Invalid worker epoch".into());
         }
         let (name, mut connection) = pipe::Pipe::server()?;
-        let child = job::Child::spawn(executable, &name)?;
+        let child = job::Child::spawn(executable, &name, fixture)?;
         connection.connect(until)?;
         connection.authenticate_client(child.pid())?;
         Ok(Self {

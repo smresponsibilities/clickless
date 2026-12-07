@@ -11,7 +11,7 @@ public static class FixtureWindow {
     private delegate bool EnumProc(IntPtr h, IntPtr l);
     [DllImport("user32.dll")] private static extern bool EnumWindows(EnumProc cb, IntPtr l);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetWindowText(IntPtr h, StringBuilder text, int size);
-    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
@@ -36,7 +36,7 @@ function Publish-Window([IntPtr]$Window) {
     if ([FixtureWindow]::GetForegroundWindow() -ne $Window) {
         [void][FixtureWindow]::SetForegroundWindow($Window)
     }
-    if ([FixtureWindow]::GetForegroundWindow() -eq $Window) {
+    if ([FixtureWindow]::IsWindowVisible($Window)) {
         # Publish atomically; the reader never sees a partial numeric value.
         $temporary = $ready + '.tmp'
         [IO.File]::WriteAllText($temporary, $Window.ToInt64().ToString())
@@ -84,7 +84,7 @@ if ($Mode -eq 'native') {
     })
     $timer.Start()
     try { [void]$form.ShowDialog() } finally { $timer.Dispose(); $form.Dispose() }
-    if (-not (Test-Path -LiteralPath $ready)) { throw 'Native fixture did not obtain foreground' }
+    if (-not (Test-Path -LiteralPath $ready)) { throw 'Native fixture did not publish visible window' }
     exit 0
 }
 $edge = @(
@@ -117,7 +117,7 @@ try {
         Start-Sleep -Milliseconds 100
     }
     if (-not (Test-Path -LiteralPath $ready)) {
-        throw 'Edge fixture window missing or foreground activation refused'
+        throw 'Edge fixture window missing'
     }
     $end = [DateTime]::UtcNow.AddSeconds(45)
     while (-not (Test-Path -LiteralPath $stop) -and [DateTime]::UtcNow -lt $end) {

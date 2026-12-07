@@ -65,6 +65,8 @@ const REASONS: &[&str] = &[
     "Window disappeared during occlusion sampling.",
     "Window identity or display geometry changed; discarded scan.",
     "Z-order changed during occlusion sampling.",
+    "Invalid fixture window",
+    "Fixture window identity changed",
 ];
 
 pub(super) fn encode(reason: &str) -> [u8; 1] {

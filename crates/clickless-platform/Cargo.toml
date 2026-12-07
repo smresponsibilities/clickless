@@ -9,6 +9,8 @@ edition = "2024"
 build = "build.rs"
 
 [features]
+# Explicit read-only CI fixture scope; never part of default builds.
+test-fixture-target = ["semantic-hints"]
 default = []
 gpui-settings = []
 semantic-hints = [
