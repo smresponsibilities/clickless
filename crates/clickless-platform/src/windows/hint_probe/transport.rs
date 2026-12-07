@@ -3,6 +3,10 @@
 mod job;
 mod pipe;
 
+use clickless_core::hints::snapshot::{DiscoverySnapshot, SelectionToken};
+use clickless_core::hints::wire::payload::{
+    decode_snapshot, decode_token, encode_snapshot, encode_token,
+};
 use clickless_core::hints::wire::{HEADER_LEN, Header, Kind};
 use std::time::{Duration, Instant};
 
@@ -32,27 +36,62 @@ pub fn worker_entry() -> Option<Result<(), String>> {
         let mut connection = pipe::Pipe::client(&name, parent, creation)?;
         let mut epoch = None;
         let mut last = 0;
+        let mut provider: Option<super::ProbeSession> = None;
         loop {
             // Persistent worker may remain idle. Its Job Object is the
             // parent-death boundary; each response has a finite deadline.
             let (request, payload) = read_frame(&mut connection, Instant::now() + Duration::from_secs(300))?;
             if epoch.is_some_and(|value| value != request.epoch)
                 || request.request <= last
-                || !payload.is_empty()
             {
                 return Err("Invalid worker request".into());
             }
             epoch = Some(request.epoch);
             last = request.request;
-            let kind = match request.kind {
-                Kind::Ping | Kind::Cancel | Kind::Shutdown => Kind::Reply,
-                // Snapshot serialization/dispatch is a subsequent gate.
-                Kind::Discover | Kind::Verify => Kind::Error,
+            let result: Result<Vec<u8>, String> = match request.kind {
+                Kind::Ping if payload.is_empty() => Ok(Vec::new()),
+                Kind::Cancel | Kind::Shutdown if payload.is_empty() => {
+                    if let Some(session) = &mut provider {
+                        session.cancel();
+                    }
+                    Ok(Vec::new())
+                }
+                Kind::Discover => (|| {
+                    let generation = u64::from_le_bytes(
+                        payload.as_slice().try_into().map_err(|_| "Invalid discovery request")?,
+                    );
+                    if generation == 0 {
+                        return Err("Invalid discovery generation".into());
+                    }
+                    if provider.is_none() {
+                        provider = Some(super::ProbeSession::new()?);
+                    }
+                    let session = provider.as_mut().ok_or("Provider unavailable")?;
+                    let (snapshot, _) = session.discover(request.epoch, generation)?;
+                    Ok(encode_snapshot(&snapshot))
+                })(),
+                Kind::Verify => (|| {
+                    let token = decode_token(&payload).map_err(|_| "Invalid verification token")?;
+                    if token.worker_epoch != request.epoch {
+                        return Err("Stale worker epoch".into());
+                    }
+                    let session = provider.as_mut().ok_or("Provider unavailable")?;
+                    Ok(encode_token(session.verify(token)?))
+                })(),
                 _ => return Err("Unexpected worker message".into()),
             };
-            let reply = Header::new(kind, request.epoch, request.request, 0)
+            let (kind, bytes) = match result {
+                Ok(bytes) => (Kind::Reply, bytes),
+                Err(_) => {
+                    if let Some(session) = &mut provider {
+                        session.cancel();
+                    }
+                    (Kind::Error, Vec::new())
+                }
+            };
+            let reply = Header::new(kind, request.epoch, request.request, bytes.len())
                 .map_err(|_| "Cannot construct reply")?;
-            write_frame(&mut connection, reply, &[], deadline())?;
+            write_frame(&mut connection, reply, &bytes, deadline())?;
             if request.kind == Kind::Shutdown {
                 return Ok(());
             }
@@ -83,24 +122,102 @@ fn write_frame(
     connection.write_all(payload, until)
 }
 
-/// Read-only process/pipe smoke path; never starts a GUI or installs hooks.
-/// The supplied executable must be the packaged Clickless binary.
-pub fn smoke_worker(executable: &std::path::Path) -> Result<(), String> {
-    let (name, mut connection) = pipe::Pipe::server()?;
-    let child = job::Child::spawn(executable, &name)?;
-    let until = deadline();
-    connection.connect(until)?;
-    connection.authenticate_client(child.pid())?;
-    for (request, kind) in [(1, Kind::Ping), (2, Kind::Ping), (3, Kind::Shutdown)] {
-        let header = Header::new(kind, 1, request, 0).map_err(|_| "Invalid request")?;
-        write_frame(&mut connection, header, &[], until)?;
-        let (reply, payload) = read_frame(&mut connection, until)?;
-        header.validate_reply(reply).map_err(|_| "Unexpected reply")?;
-        if reply.kind != Kind::Reply || !payload.is_empty() {
-            return Err("Worker rejected smoke request".into());
+/// Persistent request/response connection. Call on a supervisor thread,
+/// never from a low-level keyboard callback. The child is dropped before
+/// the pipe so a failed transaction kills its job before retirement.
+pub struct Worker {
+    child: Option<job::Child>,
+    connection: Option<pipe::Pipe>,
+    epoch: u64,
+    request: u64,
+}
+
+impl Worker {
+    pub fn spawn(executable: &std::path::Path, epoch: u64, until: Instant) -> Result<Self, String> {
+        if epoch == 0 {
+            return Err("Invalid worker epoch".into());
         }
+        let (name, mut connection) = pipe::Pipe::server()?;
+        let child = job::Child::spawn(executable, &name)?;
+        connection.connect(until)?;
+        connection.authenticate_client(child.pid())?;
+        Ok(Self {
+            child: Some(child),
+            connection: Some(connection),
+            epoch,
+            request: 0,
+        })
     }
-    child.wait(until)
+
+    fn transact(&mut self, kind: Kind, payload: &[u8], until: Instant) -> Result<Vec<u8>, String> {
+        let result = (|| {
+            self.request = self.request.checked_add(1).ok_or("Worker request exhausted")?;
+            let header = Header::new(kind, self.epoch, self.request, payload.len())
+                .map_err(|_| "Invalid worker request")?;
+            let connection = self.connection.as_mut().ok_or("Worker unavailable")?;
+            write_frame(connection, header, payload, until)?;
+            let (reply, bytes) = read_frame(connection, until)?;
+            header.validate_reply(reply).map_err(|_| "Unexpected worker reply")?;
+            if reply.kind != Kind::Reply {
+                return Err("Worker rejected request".into());
+            }
+            Ok(bytes)
+        })();
+        if result.is_err() {
+            self.child = None;
+            self.connection = None;
+        }
+        result
+    }
+
+    pub fn ping(&mut self, until: Instant) -> Result<(), String> {
+        if !self.transact(Kind::Ping, &[], until)?.is_empty() {
+            return Err("Invalid ping reply".into());
+        }
+        Ok(())
+    }
+
+    pub fn discover(&mut self, generation: u64, until: Instant) -> Result<DiscoverySnapshot, String> {
+        let bytes = self.transact(Kind::Discover, &generation.to_le_bytes(), until)?;
+        let snapshot = decode_snapshot(&bytes).map_err(|_| "Invalid snapshot payload")?;
+        if snapshot.worker_epoch() != self.epoch || snapshot.generation() != generation {
+            return Err("Stale discovery reply".into());
+        }
+        Ok(snapshot)
+    }
+
+    pub fn verify(&mut self, token: SelectionToken, until: Instant) -> Result<SelectionToken, String> {
+        let bytes = self.transact(Kind::Verify, &encode_token(token), until)?;
+        let observed = decode_token(&bytes).map_err(|_| "Invalid verification payload")?;
+        if observed != token {
+            return Err("Stale verification reply".into());
+        }
+        Ok(observed)
+    }
+
+    pub fn cancel(&mut self, until: Instant) -> Result<(), String> {
+        if !self.transact(Kind::Cancel, &[], until)?.is_empty() {
+            return Err("Invalid cancellation reply".into());
+        }
+        Ok(())
+    }
+
+    pub fn shutdown(mut self, until: Instant) -> Result<(), String> {
+        if !self.transact(Kind::Shutdown, &[], until)?.is_empty() {
+            return Err("Invalid shutdown reply".into());
+        }
+        self.child.as_ref().ok_or("Worker unavailable")?.wait(until)
+    }
+}
+
+/// Read-only packaged-binary smoke path; never starts a GUI or hooks.
+pub fn smoke_worker(executable: &std::path::Path) -> Result<(), String> {
+    let until = deadline();
+    let mut worker = Worker::spawn(executable, 1, until)?;
+    worker.ping(until)?;
+    worker.ping(until)?;
+    worker.cancel(until)?;
+    worker.shutdown(until)
 }
 
 #[cfg(test)]

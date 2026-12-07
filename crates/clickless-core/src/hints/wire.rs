@@ -1,5 +1,7 @@
 //! Transport-independent framing. Peer authentication and deadlines
 //! belong to the transport. This codec grants no input authority.
+pub mod payload;
+
 pub const HEADER_LEN: usize = 32;
 pub const MAX_PAYLOAD: usize = 256 * 1024;
 const MAGIC: u32 = u32::from_le_bytes(*b"CLAH");
