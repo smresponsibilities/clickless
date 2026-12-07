@@ -324,23 +324,31 @@ pub fn smoke_worker_containment(executable: &std::path::Path) -> Result<(), Stri
 
     one_cycle(executable)?;
     let before = job::handle_count()?;
+    let owned_before = job::owned_handle_count();
+    let mut counts = Vec::with_capacity(20);
     let mut spawn = Vec::with_capacity(20);
     let mut ping = Vec::with_capacity(20);
     for _ in 0..20 {
         let (spawn_us, ping_us) = one_cycle(executable)?;
         spawn.push(spawn_us);
         ping.push(ping_us);
+        counts.push(job::handle_count()?);
     }
     let after = job::handle_count()?;
-    if after > before {
-        return Err(format!("Parent handle count grew: {before} -> {after}"));
-    }
+    let owned_after = job::owned_handle_count();
     spawn.sort_unstable();
     ping.sort_unstable();
     eprintln!(
         "windows-latest CI runner: n=20 cold_spawn_auth_us p50={} p95={} warm_ping_us p50={} p95={} handles_before={before} handles_after={after}",
         spawn[9], spawn[18], ping[9], ping[18]
     );
+    eprintln!("parent_handles_per_cycle={counts:?} owned_before={owned_before} owned_after={owned_after}");
+    if owned_after != owned_before {
+        return Err(format!("Owned handle count changed: {owned_before} -> {owned_after}"));
+    }
+    if after > before {
+        return Err(format!("Parent handle count grew: {before} -> {after}"));
+    }
     Ok(())
 }
 

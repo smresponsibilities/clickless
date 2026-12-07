@@ -17,13 +17,27 @@ use windows_sys::Win32::System::Threading::{
     TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
+static OWNED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(super) fn owned_handle_count() -> usize {
+    OWNED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 pub(super) struct Handle(pub(super) HANDLE);
+
+impl Handle {
+    pub(super) fn new(raw: HANDLE) -> Self {
+        OWNED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(raw)
+    }
+}
 
 impl Drop for Handle {
     fn drop(&mut self) {
         if !self.0.is_null() {
             unsafe { CloseHandle(self.0) };
         }
+        OWNED.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -55,7 +69,7 @@ pub(super) fn verify_parent(pid: u32, expected: u64) -> Result<Handle, String> {
     if process.is_null() {
         return Err("Cannot open worker parent".into());
     }
-    let process = Handle(process);
+    let process = Handle::new(process);
     if creation(process.0)? != expected {
         return Err("Worker parent identity changed".into());
     }
@@ -73,7 +87,7 @@ pub(super) fn open_live_process(pid: u32, expected: u64) -> Result<Handle, Strin
     if raw.is_null() {
         return Err("Cannot open worker exit witness".into());
     }
-    let handle = Handle(raw);
+    let handle = Handle::new(raw);
     if creation(handle.0)? != expected
         || unsafe { WaitForSingleObject(handle.0, 0) }
             != windows_sys::Win32::Foundation::WAIT_TIMEOUT
@@ -175,7 +189,7 @@ impl Child {
         if job.is_null() {
             return Err("Cannot create private worker job".into());
         }
-        let job = Handle(job);
+        let job = Handle::new(job);
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         if unsafe {
@@ -212,8 +226,8 @@ impl Child {
             return Err("Cannot create contained worker".into());
         }
         drop(attributes);
-        let process = Handle(info.hProcess);
-        let thread = Handle(info.hThread);
+        let process = Handle::new(info.hProcess);
+        let thread = Handle::new(info.hThread);
         let mut contained = 0;
         if unsafe { IsProcessInJob(process.0, job.0, &mut contained) } == 0
             || contained == 0

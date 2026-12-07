@@ -13,10 +13,10 @@ use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT,
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetWindowRect, MSG, MoveWindow,
-    PM_REMOVE, PeekMessageW, RegisterClassW, SW_SHOWNOACTIVATE, ShowWindow, TranslateMessage,
-    WM_GETOBJECT, WNDCLASSW, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP, WS_TABSTOP, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetWindowRect, MSG, MoveWindow, PM_REMOVE,
+    PeekMessageW, RegisterClassW, SW_SHOWNOACTIVATE, ShowWindow, TranslateMessage, WM_GETOBJECT,
+    WNDCLASSW, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP,
+    WS_VISIBLE,
 };
 
 static ARM: AtomicBool = AtomicBool::new(false);
@@ -234,7 +234,12 @@ impl Fixture {
     }
 
     fn worker(&self, executable: &Path, epoch: u64) -> Result<Worker, String> {
-        Worker::spawn_fixture(executable, epoch, Instant::now() + Duration::from_secs(5), self.hwnd)
+        Worker::spawn_fixture(
+            executable,
+            epoch,
+            Instant::now() + Duration::from_secs(5),
+            self.hwnd,
+        )
     }
 }
 
@@ -269,12 +274,18 @@ pub fn hung_provider_recovery(executable: &Path) -> Result<(), String> {
     let mut worker = healthy.worker(executable, 2)?;
     let snapshot = worker.discover(1, until())?;
     if snapshot.window().token != healthy.hwnd
-        || !snapshot.candidates().iter().any(|c| c.role == SemanticRole::Button)
+        || !snapshot
+            .candidates()
+            .iter()
+            .any(|c| c.role == SemanticRole::Button)
     {
         return Err("Healthy worker rediscovery failed".into());
     }
     worker.shutdown(until())?;
-    eprintln!("windows-latest CI runner: hung_provider_timeout_ms={}", elapsed.as_millis());
+    eprintln!(
+        "windows-latest CI runner: hung_provider_timeout_ms={}",
+        elapsed.as_millis()
+    );
     Ok(())
 }
 
@@ -289,9 +300,11 @@ pub fn dense_and_moved_controls(executable: &Path) -> Result<(), String> {
             return Err("Wrong dense fixture window".into());
         }
         for &(x, y) in &fixture.points {
-            if !snapshot.candidates().iter().any(|c| {
-                c.role == SemanticRole::Button && c.target.bounds.contains(x, y)
-            }) {
+            if !snapshot
+                .candidates()
+                .iter()
+                .any(|c| c.role == SemanticRole::Button && c.target.bounds.contains(x, y))
+            {
                 return Err("Expected dense fixture button absent".into());
             }
         }
@@ -308,18 +321,26 @@ pub fn dense_and_moved_controls(executable: &Path) -> Result<(), String> {
             window: snapshot.window(),
             candidate,
         };
-        fixture.command.send(Command::Move).map_err(|_| "Fixture move command failed")?;
-        let moved = fixture.moved.recv_timeout(Duration::from_secs(2))
+        fixture
+            .command
+            .send(Command::Move)
+            .map_err(|_| "Fixture move command failed")?;
+        let moved = fixture
+            .moved
+            .recv_timeout(Duration::from_secs(2))
             .map_err(|_| "Fixture move acknowledgement timed out")??;
         if moved != (x + 80, y) {
             return Err("Fixture did not move by expected distance".into());
         }
         match worker.verify(token, until()) {
-            Err(error) if error == "Native element geometry, identity or visibility changed"
-                || error == "Native element changed" => {}
+            Err(error)
+                if error == "Native element geometry, identity or visibility changed"
+                    || error == "Native element changed" => {}
             _ => return Err("Moved target was not strictly rejected".into()),
         }
-        eprintln!("windows-latest CI runner: dense_count={count} discovery_ms={discovery_ms} moved_rejected=true");
+        eprintln!(
+            "windows-latest CI runner: dense_count={count} discovery_ms={discovery_ms} moved_rejected=true"
+        );
     }
     Ok(())
 }

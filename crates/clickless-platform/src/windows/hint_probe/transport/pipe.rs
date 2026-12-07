@@ -53,7 +53,7 @@ fn security_descriptor() -> Result<Local, String> {
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
         return Err("Cannot open current token".into());
     }
-    let token = Handle(token);
+    let token = Handle::new(token);
     let mut bytes = 0;
     unsafe { GetTokenInformation(token.0, TokenUser, null_mut(), 0, &mut bytes) };
     if bytes < size_of::<TOKEN_USER>() as u32 || bytes > 4096 {
@@ -121,7 +121,7 @@ impl Operation {
         if event.is_null() {
             return Err("Cannot allocate I/O event".into());
         }
-        let event = Handle(event);
+        let event = Handle::new(event);
         let ov = OVERLAPPED {
             hEvent: event.0,
             ..OVERLAPPED::default()
@@ -228,7 +228,7 @@ impl Pipe {
         if handle == INVALID_HANDLE_VALUE || handle.is_null() {
             return Err("Cannot open private pipe".into());
         }
-        let handle = Handle(handle);
+        let handle = Handle::new(handle);
         reserve()?;
         Ok(Self {
             handle: Some(handle),

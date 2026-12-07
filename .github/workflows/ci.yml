@@ -134,7 +134,7 @@ jobs:
           ruby -c "$GITHUB_WORKSPACE/packaging/homebrew-tap/Casks/clickless.rb"
           ruby -c "$GITHUB_WORKSPACE/packaging/homebrew-tap/Formula/clickless.rb"
       - name: Test
-        run: cargo test --workspace --all-targets --all-features -- --show-output
+        run: cargo test --workspace --all-targets --all-features --no-fail-fast -- --show-output
       - name: Linux X11 overlay smoke test
         if: runner.os == 'Linux'
         run: xvfb-run -a cargo test -p clickless-platform t03_x11_smoke_maps_and_unmaps_grid --locked -- --ignored

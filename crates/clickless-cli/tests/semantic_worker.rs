@@ -212,8 +212,10 @@ fn hung_wm_getobject_times_out_and_respawns_healthy_worker() {
 fn randomized_native_dense_controls_reject_moved_target() {
     let _desktop = DESKTOP.lock().unwrap_or_else(|poison| poison.into_inner());
     let executable = std::path::Path::new(env!("CARGO_BIN_EXE_clickless"));
-    clickless_platform::windows::hint_probe::fixture_validation::dense_and_moved_controls(executable)
-        .expect("native dense button discovery and moved target rejection");
+    clickless_platform::windows::hint_probe::fixture_validation::dense_and_moved_controls(
+        executable,
+    )
+    .expect("native dense button discovery and moved target rejection");
 }
 
 #[cfg(feature = "test-fixture-target")]
@@ -231,7 +233,10 @@ fn edge_virtual_controls_verify_and_unrelated_tie_is_rejected() {
         if let Ok(value) = std::fs::read_to_string(fixture.directory.join("oracle")) {
             break value;
         }
-        assert!(fixture.process.try_wait().unwrap().is_none(), "Edge oracle exited");
+        assert!(
+            fixture.process.try_wait().unwrap().is_none(),
+            "Edge oracle exited"
+        );
         assert!(Instant::now() < until, "Edge oracle did not publish nodes");
         std::thread::sleep(Duration::from_millis(50));
     };
@@ -247,12 +252,18 @@ fn edge_virtual_controls_verify_and_unrelated_tie_is_rejected() {
         })
         .collect();
     assert_eq!(points.len(), 5);
-    assert_eq!(points["a"], points["b"], "provider did not expose sibling tie");
-    assert_eq!(points["tab"], points["close"], "provider did not expose nested tie");
+    assert_eq!(
+        points["a"], points["b"],
+        "provider did not expose sibling tie"
+    );
+    assert_eq!(
+        points["tab"], points["close"],
+        "provider did not expose nested tie"
+    );
     let executable = std::path::Path::new(env!("CARGO_BIN_EXE_clickless"));
-    let mut worker = Worker::spawn_fixture(
-        executable, 1, Instant::now() + Duration::from_secs(5), hwnd,
-    ).unwrap();
+    let mut worker =
+        Worker::spawn_fixture(executable, 1, Instant::now() + Duration::from_secs(5), hwnd)
+            .unwrap();
     for (generation, key, role) in [
         (1, "link", SemanticRole::Link),
         (2, "close", SemanticRole::Button),
@@ -262,7 +273,9 @@ fn edge_virtual_controls_verify_and_unrelated_tie_is_rejected() {
             .unwrap();
         assert_eq!(snapshot.window().token, hwnd);
         assert!(!snapshot.candidates().iter().any(|c| c.point == points["a"]));
-        let candidate = snapshot.candidates().iter()
+        let candidate = snapshot
+            .candidates()
+            .iter()
             .find(|c| c.role == role && c.point == points[key])
             .copied()
             .expect("independently identified virtual target missing");
@@ -272,7 +285,14 @@ fn edge_virtual_controls_verify_and_unrelated_tie_is_rejected() {
             window: snapshot.window(),
             candidate,
         };
-        assert_eq!(worker.verify(token, Instant::now() + Duration::from_secs(5)).unwrap(), token);
+        assert_eq!(
+            worker
+                .verify(token, Instant::now() + Duration::from_secs(5))
+                .unwrap(),
+            token
+        );
     }
-    worker.shutdown(Instant::now() + Duration::from_secs(5)).unwrap();
+    worker
+        .shutdown(Instant::now() + Duration::from_secs(5))
+        .unwrap();
 }
