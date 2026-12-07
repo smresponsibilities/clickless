@@ -183,7 +183,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get install -y xdotool x11-utils imagemagick openbox xcompmgr dbus-x11 python3-pil libgl1-mesa-dri mesa-vulkan-drivers python3-evdev acl
+          sudo apt-get install -y xdotool x11-utils imagemagick openbox xcompmgr dbus-x11 python3-pil libgl1-mesa-dri mesa-vulkan-drivers xfce4-panel libglib2.0-bin python3-evdev acl
           install_dir="$RUNNER_TEMP/clickless-installed"
           mkdir -p "$install_dir"
           cp -R release-verify/. "$install_dir/"
@@ -219,6 +219,13 @@ jobs:
           # Exercise the normal runtime too, not just the --no-tray mode.
           # The first launch has already proven the exact input device is usable.
           bash scripts/with_ci_desktop.sh /usr/bin/python3 scripts/capture_unix_desktop.py --app clickless --bin-dir "$install_dir" --out "$evidence/default-launch" --clickless-default-tray
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && runner.os == 'Linux' }}
+        with:
+          name: clickless-linux-desktop-session-logs
+          path: ${{ runner.temp }}/clickless-desktop-session
+          if-no-files-found: warn
 
       - uses: actions/setup-python@v5
         if: runner.os == 'Windows'
