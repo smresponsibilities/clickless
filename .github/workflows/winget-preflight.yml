@@ -5,6 +5,8 @@ on:
     paths:
       - 'scripts/prepare_winget.py'
       - 'scripts/test_prepare_winget.py'
+      - 'scripts/validate_winget_output.py'
+      - 'scripts/validate_winget_schema.py'
       - '.github/workflows/winget-preflight.yml'
   schedule:
     - cron: '17 5 * * *'
@@ -32,6 +34,29 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 scripts/test_prepare_winget.py
+  native-fixture:
+    if: github.event_name == 'pull_request'
+    needs: tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate synthetic manifests without claiming a real release
+        shell: pwsh
+        run: |
+          python -m pip install PyYAML==6.0.2 jsonschema==4.23.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/validate_winget_schema.py fixture --fixture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $client = (winget --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $result = winget validate --manifest fixture 2>&1
+          $code = $LASTEXITCODE
+          $result | Tee-Object -FilePath native-validation.txt
+          python scripts/validate_winget_output.py $code native-validation.txt $client
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          exit 0
   published-release:
     if: github.event_name != 'pull_request' && (github.event_name != 'release' || !github.event.release.prerelease)
     needs: tests
@@ -51,11 +76,11 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $version = $env:VERSION -replace '^v',''
           if (!$version) {
-            $releases = gh api --paginate --slurp 'repos/smresponsibilities/clickless/releases?per_page=100' | ConvertFrom-Json
+            $tags = gh api --paginate 'repos/smresponsibilities/clickless/releases?per_page=100' --jq '.[] | select(.draft == false and .prerelease == false and .published_at != null) | .tag_name'
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $latest = @($releases | ForEach-Object { $_ } | Where-Object { !$_.draft -and !$_.prerelease -and $_.published_at -and $_.tag_name -match '^v\d+\.\d+\.\d+$' } | Sort-Object { [version]($_.tag_name.Substring(1)) } -Descending | Select-Object -First 1)
+            $latest = @($tags | Where-Object { $_ -match '^v\d+\.\d+\.\d+$' } | Sort-Object { [version]($_.Substring(1)) } -Descending | Select-Object -First 1)
             if ($latest.Count -eq 0) { Write-Host 'No published stable release; nothing to package'; exit 0 }
-            $version = $latest[0].tag_name.Substring(1)
+            $version = $latest[0].Substring(1)
           }
           if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid stable version' }
           "version=$version" >> $env:GITHUB_OUTPUT
@@ -70,8 +95,18 @@ jobs:
           python scripts/prepare_winget.py $version --out winget-out
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $directory = "winget-out/manifests/s/smresponsibilities/clickless/$version"
-          winget validate --manifest $directory
+          python -m pip install PyYAML==6.0.2 jsonschema==4.23.0
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/validate_winget_schema.py $directory
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $client = (winget --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $result = winget validate --manifest $directory 2>&1
+          $code = $LASTEXITCODE
+          $result | Tee-Object -FilePath native-validation.txt
+          python scripts/validate_winget_output.py $code native-validation.txt $client
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          exit 0
       - uses: actions/upload-artifact@v4
         if: steps.release.outputs.version != ''
         with:

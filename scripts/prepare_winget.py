@@ -17,6 +17,8 @@ PACKAGE = "smresponsibilities.clickless"
 ARCHIVE = "Clickless-windows-x64.zip"
 EXES = ("clickless.exe", "clicklessctl.exe", "clickless-settings.exe")
 SCHEMA = "1.28.0"
+SCHEMA_TYPES = {".installer.yaml": "installer", ".locale.en-US.yaml": "defaultLocale", ".yaml": "version"}
+SCHEMA_REF = "794d29b57265de6508aae1fefb41839b7e7a1006"
 VC = "Microsoft.VCRedist.2015+.x64"
 APP_RUNTIME = "Microsoft.WindowsAppRuntime.2"
 
@@ -48,7 +50,7 @@ def verify_archive(path, sums, asset):
     if len(matches) != 1 or len(matches[0]) != 2 or matches[0][0].lower() != digest:
         raise ValueError("Windows ZIP does not match published SHA256SUMS")
     api_digest = asset.get("digest")
-    if api_digest and api_digest != "sha256:" + digest:
+    if api_digest != "sha256:" + digest:
         raise ValueError("GitHub release asset digest mismatch")
     if path.stat().st_size != asset.get("size"):
         raise ValueError("GitHub release asset size mismatch")

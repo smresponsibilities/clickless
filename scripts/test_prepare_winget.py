@@ -51,7 +51,7 @@ class Preflight(unittest.TestCase):
                 module.verify_archive(p, "0"*64+"  "+module.ARCHIVE, {})
             digest = hashlib.sha256(p.read_bytes()).hexdigest()
             with self.assertRaisesRegex(ValueError, "not a PE"):
-                module.verify_archive(p, digest+"  "+module.ARCHIVE, {"size": p.stat().st_size})
+                module.verify_archive(p, digest+"  "+module.ARCHIVE, {"size": p.stat().st_size, "digest": "sha256:" + digest})
 
 
 if __name__ == "__main__":
