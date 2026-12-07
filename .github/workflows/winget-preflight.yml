@@ -36,6 +36,7 @@ jobs:
     if: github.event_name != 'pull_request' && (github.event_name != 'release' || !github.event.release.prerelease)
     needs: tests
     runs-on: windows-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
@@ -50,9 +51,16 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $version = $env:VERSION -replace '^v',''
           if (!$version) {
-            $releases = gh api 'repos/smresponsibilities/clickless/releases?per_page=100' | ConvertFrom-Json
+            $releases = gh api --paginate --slurp 'repos/smresponsibilities/clickless/releases?per_page=100' | ConvertFrom-Json
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $latest = @($releases | Where-Object { !$_.draft -and !$_.prerelease -and $_.published_at -and $_.tag_name -match '^v\d+\.\d+\.\d+
+            $latest = @($releases | ForEach-Object { $_ } | Where-Object { !$_.draft -and !$_.prerelease -and $_.published_at -and $_.tag_name -match '^v\d+\.\d+\.\d+$' } | Sort-Object { [version]($_.tag_name.Substring(1)) } -Descending | Select-Object -First 1)
+            if ($latest.Count -eq 0) { Write-Host 'No published stable release; nothing to package'; exit 0 }
+            $version = $latest[0].tag_name.Substring(1)
+          }
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid stable version' }
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - name: Generate from public stable release and validate
+        if: steps.release.outputs.version != ''
         shell: pwsh
         env:
           VERSION: ${{ steps.release.outputs.version }}
@@ -66,47 +74,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         if: steps.release.outputs.version != ''
-        with:
-          name: verified-winget-manifests
-          path: winget-out/manifests
-          if-no-files-found: error
- } | Sort-Object { [version]($_.tag_name.Substring(1)) } -Descending | Select-Object -First 1)
-            if ($latest.Count -eq 0) { Write-Host 'No published stable release; nothing to package'; exit 0 }
-            $version = $latest[0].tag_name.Substring(1)
-          }
-          if ($version -notmatch '^\d+\.\d+\.\d+
-        shell: pwsh
-        env:
-          VERSION: ${{ inputs.version || github.event.release.tag_name }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $version = $env:VERSION -replace '^v',''
-          python scripts/prepare_winget.py $version --out winget-out
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $directory = "winget-out/manifests/s/smresponsibilities/clickless/$version"
-          winget validate --manifest $directory
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - uses: actions/upload-artifact@v4
-        with:
-          name: verified-winget-manifests
-          path: winget-out/manifests
-          if-no-files-found: error
-) { throw 'Invalid stable version' }
-          "version=$version" >> $env:GITHUB_OUTPUT
-      - name: Generate from public stable release and validate
-        if: steps.release.outputs.version != ''
-        shell: pwsh
-        env:
-          VERSION: ${{ inputs.version || github.event.release.tag_name }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $version = $env:VERSION -replace '^v',''
-          python scripts/prepare_winget.py $version --out winget-out
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $directory = "winget-out/manifests/s/smresponsibilities/clickless/$version"
-          winget validate --manifest $directory
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - uses: actions/upload-artifact@v4
         with:
           name: verified-winget-manifests
           path: winget-out/manifests
