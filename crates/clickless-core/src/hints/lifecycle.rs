@@ -261,7 +261,12 @@ mod tests {
     const CANDIDATE: Candidate = Candidate {
         target: Target {
             id: 1,
-            bounds: Rect::new(-100, 10, 20, 20),
+            bounds: Rect {
+                x: -100,
+                y: 10,
+                width: 20,
+                height: 20,
+            },
         },
         point: (-90, 20),
         point_origin: PointOrigin::InferredCenter,
