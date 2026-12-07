@@ -294,6 +294,28 @@ pub fn smoke_worker_containment(executable: &std::path::Path) -> Result<(), Stri
     Ok(())
 }
 
+// The witness owns an independent process handle, not a reusable PID.
+#[doc(hidden)]
+pub struct WorkerExitWitness(job::Handle);
+
+impl WorkerExitWitness {
+    pub fn open(pid: u32, creation: u64) -> Result<Self, String> {
+        job::open_live_process(pid, creation).map(Self)
+    }
+
+    pub fn wait(&self, until: Instant) -> Result<(), String> {
+        job::wait_for_exit(&self.0, until)
+    }
+}
+
+impl Worker {
+    #[doc(hidden)]
+    pub fn process_identity(&self) -> Result<(u32, u64), String> {
+        let child = self.child.as_ref().ok_or("Worker unavailable")?;
+        Ok((child.pid(), child.creation()?))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -315,8 +337,8 @@ mod tests {
             let mut client = pipe::Pipe::client(&name, pid, creation).unwrap();
             let (request, _) = read_frame(&mut client, deadline()).unwrap();
             assert_eq!(request.kind, kind);
-            let reply = Header::new(Kind::Reply, request.epoch, request.request, payload.len())
-                .unwrap();
+            let reply =
+                Header::new(Kind::Reply, request.epoch, request.request, payload.len()).unwrap();
             write_frame(&mut client, reply, &payload, deadline()).unwrap();
             hold.recv_timeout(Duration::from_secs(5)).unwrap();
         });

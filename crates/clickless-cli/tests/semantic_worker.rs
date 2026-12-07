@@ -106,15 +106,43 @@ fn discover_fixture(mode: &str) {
     let started = Instant::now();
     let mut worker = Worker::spawn(executable, 1, started + Duration::from_secs(5)).unwrap();
     let spawn_ms = started.elapsed().as_millis();
+    // Browser title readiness is not accessibility-tree readiness. Only
+    // retry successful read-only snapshots that lack the expected controls;
+    // a rejected RPC or wrong foreground is still an immediate test failure.
+    let hydration_started = Instant::now();
+    let until = hydration_started + Duration::from_secs(8);
+    let mut generation = 1;
+    loop {
+        let snapshot = worker
+            .discover(generation, until)
+            .expect("fixture readiness discovery");
+        assert_eq!(
+            snapshot.window().token,
+            hwnd,
+            "worker scanned a different window"
+        );
+        let controls = snapshot.candidates();
+        let button = controls.iter().any(|c| c.role == SemanticRole::Button);
+        let password = controls
+            .iter()
+            .any(|c| c.role == SemanticRole::Edit && c.is_password);
+        let link = controls.iter().any(|c| c.role == SemanticRole::Link);
+        if button && password && (mode != "edge" || link) {
+            break;
+        }
+        assert!(
+            mode == "edge" && Instant::now() < until,
+            "fixture expected interactive controls absent"
+        );
+        generation += 1;
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let hydration_ms = hydration_started.elapsed().as_millis();
     let discovery_started = Instant::now();
     let snapshot = worker
-        .discover(1, discovery_started + Duration::from_secs(6))
-        .expect("native fixture discovery");
-    assert_eq!(
-        snapshot.window().token,
-        hwnd,
-        "worker scanned a different window"
-    );
+        .discover(generation + 1, discovery_started + Duration::from_secs(6))
+        .expect("warm fixture discovery");
+    assert_eq!(snapshot.window().token, hwnd);
     let discovery_ms = discovery_started.elapsed().as_millis();
     assert!(
         snapshot
@@ -151,7 +179,7 @@ fn discover_fixture(mode: &str) {
         .shutdown(Instant::now() + Duration::from_secs(5))
         .unwrap();
     eprintln!(
-        "windows-latest CI runner: mode={mode} spawn_ms={spawn_ms} discovery_ms={discovery_ms} verify_ms={verify_ms} candidates={}",
+        "windows-latest CI runner: mode={mode} spawn_ms={spawn_ms} hydration_ms={hydration_ms} warm_discovery_ms={discovery_ms} verify_ms={verify_ms} candidates={}",
         snapshot.candidates().len()
     );
 }

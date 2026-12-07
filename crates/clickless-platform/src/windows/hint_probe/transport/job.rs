@@ -13,8 +13,8 @@ use windows_sys::Win32::System::Threading::{
     CREATE_SUSPENDED, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
     GetCurrentProcess, GetProcessHandleCount, GetProcessTimes, InitializeProcThreadAttributeList,
     OpenProcess, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION,
-    PROCESS_QUERY_LIMITED_INFORMATION, ResumeThread, STARTUPINFOEXW, TerminateProcess,
-    UpdateProcThreadAttribute, WaitForSingleObject,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, ResumeThread, STARTUPINFOEXW,
+    TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 pub(super) struct Handle(pub(super) HANDLE);
@@ -60,6 +60,27 @@ pub(super) fn verify_parent(pid: u32, expected: u64) -> Result<Handle, String> {
         return Err("Worker parent identity changed".into());
     }
     Ok(process)
+}
+
+pub(super) fn open_live_process(pid: u32, expected: u64) -> Result<Handle, String> {
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid) };
+    if raw.is_null() {
+        return Err("Cannot open worker exit witness".into());
+    }
+    let handle = Handle(raw);
+    if creation(handle.0)? != expected
+        || unsafe { WaitForSingleObject(handle.0, 0) } != windows_sys::Win32::Foundation::WAIT_TIMEOUT
+    {
+        return Err("Worker identity changed or process is not live".into());
+    }
+    Ok(handle)
+}
+
+pub(super) fn wait_for_exit(process: &Handle, until: Instant) -> Result<(), String> {
+    if unsafe { WaitForSingleObject(process.0, remaining(until)) } != WAIT_OBJECT_0 {
+        return Err("Worker exit not confirmed".into());
+    }
+    Ok(())
 }
 
 pub(super) fn remaining(until: Instant) -> u32 {
@@ -213,11 +234,12 @@ impl Child {
         self.pid
     }
 
+    pub(super) fn creation(&self) -> Result<u64, String> {
+        creation(self.process.0)
+    }
+
     pub(super) fn wait(&self, until: Instant) -> Result<(), String> {
-        if unsafe { WaitForSingleObject(self.process.0, remaining(until)) } != WAIT_OBJECT_0 {
-            return Err("Worker exit not confirmed".into());
-        }
-        Ok(())
+        wait_for_exit(&self.process, until)
     }
 }
 
