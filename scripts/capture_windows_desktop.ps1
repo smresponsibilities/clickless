@@ -100,12 +100,26 @@ function Get-InstalledProcesses {
         $_.SessionId -eq $session -and $_.Path -and $_.Path.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)
     })
 }
+$startedProcesses = New-Object 'System.Collections.Generic.List[System.Diagnostics.Process]'
+function Get-ExitStatus([System.Diagnostics.Process]$Process) {
+    try {
+        $Process.WaitForExit()
+        $code = $Process.ExitCode
+        if ($null -ne $code) { return "$code" }
+    } catch { Write-Warning "Could not recover process exit status: $_" }
+    return 'unavailable (see captured stderr)'
+}
 function Start-Installed([string]$Name, [string[]]$Arguments = @()) {
     $exe = Join-Path $InstallDir "$Name.exe"
     if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Missing installed binary $exe" }
-    $params = @{FilePath=$exe;WorkingDirectory=$env:RUNNER_TEMP;PassThru=$true}
+    $params = @{FilePath=$exe;WorkingDirectory=$env:RUNNER_TEMP;PassThru=$true;
+        RedirectStandardOutput=(Join-Path $OutputDir "$Name-stdout.txt");
+        RedirectStandardError=(Join-Path $OutputDir "$Name-stderr.txt")}
     if ($Arguments.Count -gt 0) { $params.ArgumentList=$Arguments }
     $p = Start-Process @params
+    # Cache the process handle before a rapidly exiting GUI can lose its exit status.
+    try { $null = $p.Handle } catch { Write-Warning "Process handle unavailable for $Name (PID $($p.Id)): $_" }
+    $startedProcesses.Add($p)
     Write-Host "Launched installed $Name (PID $($p.Id))"
     return $p
 }
@@ -172,7 +186,7 @@ try {
             $main = Start-Installed 'clickless'
             Start-Sleep -Seconds 5
             $main.Refresh()
-            if ($main.HasExited) { throw "Clickless runtime exited: $($main.ExitCode)" }
+            if ($main.HasExited) { throw "Clickless runtime exited: $(Get-ExitStatus $main)" }
             $existing = @(Get-InstalledProcesses | Where-Object ProcessName -eq 'clickless-settings')
             if ($existing.Count -eq 0) {
                 $settings = Start-Installed 'clickless-settings' @('--gpui')
@@ -196,4 +210,12 @@ try {
 } finally {
     [pscustomobject]@{ app=$App; commit=$env:GITHUB_SHA; run=$env:GITHUB_RUN_ID; session=$session; display=@($screen.X,$screen.Y,$screen.Width,$screen.Height); captures=@($records.ToArray()) } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $OutputDir 'desktop-evidence.json') -Encoding UTF8
     foreach ($name in $names) { Close-Installed $name }
+    foreach ($process in $startedProcesses) { $process.Dispose() }
+    foreach ($name in $names) {
+        $errPath = Join-Path $OutputDir "$name-stderr.txt"
+        if ((Test-Path -LiteralPath $errPath) -and (Get-Item -LiteralPath $errPath).Length -gt 0) {
+            Write-Host "=== $name stderr (last 30 lines) ==="
+            Get-Content -LiteralPath $errPath -Tail 30 | Write-Host
+        }
+    }
 }
