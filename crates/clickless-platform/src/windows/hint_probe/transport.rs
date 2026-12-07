@@ -1,5 +1,6 @@
 //! Experimental worker transport. No keyboard capture or pointer output.
 //! The connected peer is authenticated before any frame is decoded.
+mod failure;
 mod job;
 mod pipe;
 
@@ -90,11 +91,11 @@ pub fn worker_entry() -> Option<Result<(), String>> {
             };
             let (kind, bytes) = match result {
                 Ok(bytes) => (Kind::Reply, bytes),
-                Err(_) => {
+                Err(reason) => {
                     if let Some(session) = &mut provider {
                         session.cancel();
                     }
-                    (Kind::Error, Vec::new())
+                    (Kind::Error, failure::encode(&reason).to_vec())
                 }
             };
             let reply = Header::new(kind, request.epoch, request.request, bytes.len())
@@ -177,7 +178,7 @@ impl Worker {
                 .validate_reply(reply)
                 .map_err(|_| "Unexpected worker reply")?;
             if reply.kind != Kind::Reply {
-                return Err("Worker rejected request".into());
+                return Err(failure::decode(&bytes).into());
             }
             // A valid frame is not sufficient: payload and provenance must
             // be accepted before this connection can be used again.

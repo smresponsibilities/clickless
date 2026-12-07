@@ -13,7 +13,7 @@ use ::windows::Win32::System::Variant::{
     VARIANT, VT_ARRAY, VT_BOOL, VT_I4, VT_R8, VariantToDoubleArray,
 };
 use ::windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation2, IUIAutomationElement, TreeScope_Element,
+    CUIAutomation8, IUIAutomation2, IUIAutomationElement, TreeScope_Element,
     UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
     UIA_ClickablePointPropertyId, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId,
     UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_GroupControlTypeId,
@@ -405,7 +405,7 @@ impl ProbeSession {
         let apartment = Apartment::initialize()?;
         let watch = foreground::Watch::start()?;
         let automation: IUIAutomation2 =
-            unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
+            unsafe { CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) }
                 .map_err(|_| "Cannot initialize UI Automation 2")?;
         unsafe {
             automation
