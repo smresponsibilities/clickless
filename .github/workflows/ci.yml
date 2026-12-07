@@ -183,12 +183,42 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get install -y xdotool x11-utils imagemagick openbox xcompmgr dbus-x11 python3-pil libgl1-mesa-dri mesa-vulkan-drivers
+          sudo apt-get install -y xdotool x11-utils imagemagick openbox xcompmgr dbus-x11 python3-pil libgl1-mesa-dri mesa-vulkan-drivers python3-evdev acl
           install_dir="$RUNNER_TEMP/clickless-installed"
           mkdir -p "$install_dir"
           cp -R release-verify/. "$install_dir/"
           "$install_dir/clicklessctl" --version
-          bash scripts/with_ci_desktop.sh /usr/bin/python3 scripts/capture_unix_desktop.py --app clickless --bin-dir "$install_dir" --out "$RUNNER_TEMP/unix-desktop"
+          # Xvfb has no physical evdev keyboard. Use a real kernel uinput
+          # fixture and pin capture to its single device, never host keyboards.
+          if [[ ! -c /dev/uinput ]]; then sudo modprobe uinput; fi
+          test -c /dev/uinput
+          fixture=$(mktemp -d)
+          evidence="$RUNNER_TEMP/unix-desktop"
+          mkdir -p "$evidence"
+          sudo -n /usr/bin/python3 -I scripts/ci_virtual_keyboard.py "$fixture" "$(id -un)" > "$evidence/virtual-keyboard.log" 2>&1 &
+          fixture_job=$!
+          cleanup() {
+            if [[ -s "$fixture/pid" ]]; then
+              sudo -n kill -TERM "$(cat "$fixture/pid")" 2>/dev/null || true
+            fi
+            wait "$fixture_job" || true
+            rm -rf "$fixture"
+          }
+          trap cleanup EXIT
+          for _ in $(seq 1 60); do
+            [[ -s "$fixture/device" ]] && break
+            if ! kill -0 "$fixture_job" 2>/dev/null; then cat "$evidence/virtual-keyboard.log"; exit 1; fi
+            sleep 0.5
+          done
+          if [[ ! -s "$fixture/device" ]]; then cat "$evidence/virtual-keyboard.log"; exit 1; fi
+          export CLICKLESS_INPUT_DEVICES="$(cat "$fixture/device")"
+          [[ "$CLICKLESS_INPUT_DEVICES" =~ ^/dev/input/event[0-9]+$ ]]
+          test -c "$CLICKLESS_INPUT_DEVICES" && test -r "$CLICKLESS_INPUT_DEVICES" && test -w "$CLICKLESS_INPUT_DEVICES"
+          export XDG_SESSION_TYPE=x11
+          bash scripts/with_ci_desktop.sh /usr/bin/python3 scripts/capture_unix_desktop.py --app clickless --bin-dir "$install_dir" --out "$evidence"
+          # Exercise the normal runtime too, not just the --no-tray mode.
+          # The first launch has already proven the exact input device is usable.
+          bash scripts/with_ci_desktop.sh /usr/bin/python3 scripts/capture_unix_desktop.py --app clickless --bin-dir "$install_dir" --out "$evidence/default-launch" --clickless-default-tray
 
       - uses: actions/setup-python@v5
         if: runner.os == 'Windows'

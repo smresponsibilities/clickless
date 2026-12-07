@@ -102,6 +102,8 @@ def main():
     p.add_argument("--bin-dir", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--allow-unavailable-macos", action="store_true")
+    p.add_argument("--clickless-default-tray", action="store_true",
+                   help="Launch the normal runtime with its optional tray integration")
     a = p.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
     mac = platform.system() == "Darwin"
@@ -129,13 +131,16 @@ def main():
                     else [("clickless-settings", r"Clickless", ["--gpui"])])
             if a.app == "clickless":
                 exe = a.bin_dir / ("Clickless" if mac else "clickless")
-                daemon = subprocess.Popen([str(exe.resolve()), "--no-tray"], cwd=tmp, start_new_session=True,
+                runtime_args = [] if a.clickless_default_tray else ["--no-tray"]
+                daemon = subprocess.Popen([str(exe.resolve()), *runtime_args], cwd=tmp, start_new_session=True,
                                           stdout=(a.out/"runtime-stdout.txt").open("wb"),
                                           stderr=(a.out/"runtime-stderr.txt").open("wb"))
                 children.append(daemon)
+                report["runtime_args"] = runtime_args
                 time.sleep(3)
                 if daemon.poll() is not None:
-                    raise RuntimeError(f"Clickless runtime exited {daemon.returncode}")
+                    stderr = (a.out / "runtime-stderr.txt").read_text(errors="replace")
+                    raise RuntimeError(f"Clickless runtime exited {daemon.returncode}: {stderr[-2000:]}")
             for name, title_pattern, args in plan:
                 before = grab(a.out / f"{name}-before.png", mac)
                 exe = a.bin_dir / name
