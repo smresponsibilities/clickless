@@ -287,3 +287,33 @@ jobs:
         run: cargo install cargo-audit --locked --version 0.23.0
       - name: Audit committed lockfile
         run: cargo audit --file Cargo.lock
+
+  resolve-security-update:
+    name: Resolve additional security updates (review only)
+    if: github.event_name == 'pull_request' && github.head_ref == 'feat/release-assets'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Resolve targeted updates and capture dependency paths
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo update -p rustls@0.23.45 --precise 0.23.46
+          cargo update -p rustls-webpki@0.103.15 --precise 0.103.16
+          cargo update -p url@2.5.8 --precise 2.5.9
+          cargo update -p heapless@0.9.3 --precise 0.9.4
+          cargo update -p rustix@1.1.4 --precise 1.1.6
+          cargo update -p tokio@1.53.2 --precise 1.53.3
+          cargo update -p async-executor@1.14.0
+          git diff --check
+          git diff --stat
+          echo BEGIN_REVIEW_PATCH
+          git diff --no-color -- Cargo.lock
+          echo END_REVIEW_PATCH
+          cargo tree --locked --target all -i rustls
+          cargo tree --locked --target all -i heapless

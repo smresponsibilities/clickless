@@ -19,7 +19,7 @@ EXES = {"clickless.exe", "clicklessctl.exe", "clickless-settings.exe"}
 SYSTEM = set("""
 advapi32 bcrypt bcryptprimitives cabinet cfgmgr32 clbcatq combase comctl32
 comdlg32 crypt32 cryptbase cryptsp cryptui d2d1 d3d11 d3d12 d3d9 dcomp dbghelp
-dnsapi dsound dwmapi dwrite dxgi dxva2 gdi32 gdi32full hid imm32 iphlpapi
+dnsapi dsound dwmapi dwrite dxgi dxva2 gdi32 gdi32full gdiplus hid imm32 iphlpapi
 kernel32 kernelbase ksuser mf mfplat mfreadwrite mfuuid mmdevapi mpr msimg32
 msvcrt mswsock ncrypt netapi32 normaliz ntdll ole32 oleacc oleaut32 opengl32
 powrprof profapi propsys psapi rasapi32 rpcrt4 secur32 setupapi shell32
