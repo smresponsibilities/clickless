@@ -172,6 +172,44 @@ jobs:
           done
           release-verify/clicklessctl --version
 
+      - uses: actions/setup-python@v5
+        if: runner.os == 'Windows'
+        with:
+          python-version: '3.12'
+      - name: Audit Windows portable ZIP imports
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python -m pip install pefile==2024.8.26
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $archive = 'dist/Clickless-windows-x64.zip'
+          $hash = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLower()
+          "$hash  Clickless-windows-x64.zip" | Out-File "$archive.sha256" -Encoding ascii
+          python scripts/audit_windows_package.py $archive "$archive.sha256" --prerequisites-doc README.md --report windows-dependencies.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item "$archive.sha256"
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: clickless-windows-dependency-report
+          path: windows-dependencies.json
+          if-no-files-found: error
+      - name: Record Linux release ELF ABI inventory
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in clickless clicklessctl clickless-settings; do
+            echo "=== $name ==="
+            readelf -h -l -d --version-info "release-verify/$name"
+          done | tee linux-abi-report.txt
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          name: clickless-linux-abi-report
+          path: linux-abi-report.txt
+          if-no-files-found: error
+
       - name: Retain Windows or Linux package
         if: runner.os != 'macOS'
         uses: actions/upload-artifact@v4
@@ -249,35 +287,3 @@ jobs:
         run: cargo install cargo-audit --locked --version 0.23.0
       - name: Audit committed lockfile
         run: cargo audit --file Cargo.lock
-
-  resolve-security-update:
-    name: Resolve targeted security update (review only)
-    if: github.event_name == 'pull_request' && github.head_ref == 'feat/release-assets'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
-      - name: Resolve patched crate and yanked dependency using Cargo
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo update -p serde_json --precise 1.0.157
-          cargo update -p pin-project-lite
-          cargo fmt --all --check
-          git diff --check
-          git diff --stat
-          echo 'BEGIN_REVIEW_PATCH'
-          git diff --no-color
-          echo 'END_REVIEW_PATCH'
-          git diff --binary > security-update.patch
-      - uses: actions/upload-artifact@v4
-        with:
-          name: targeted-security-update-patch
-          path: security-update.patch
-          if-no-files-found: error
