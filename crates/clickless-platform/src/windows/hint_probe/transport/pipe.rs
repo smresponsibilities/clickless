@@ -143,7 +143,7 @@ fn terminal(handle: HANDLE, op: &Operation) -> bool {
     if unsafe { GetOverlappedResult(handle, &op.ov, &mut count, 0) } != 0 {
         return true;
     }
-    unsafe { GetLastError() } != windows_sys::Win32::Foundation::ERROR_IO_INCOMPLETE
+    (unsafe { GetLastError() }) != windows_sys::Win32::Foundation::ERROR_IO_INCOMPLETE
 }
 
 fn reap(rx: Receiver<Retired>) {
