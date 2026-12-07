@@ -107,6 +107,37 @@ jobs:
           python scripts/validate_winget_output.py $code native-validation.txt $client
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           exit 0
+      - name: Install real published package and capture desktop
+        if: steps.release.outputs.version != ''
+        shell: powershell
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $evidence = Join-Path $env:RUNNER_TEMP 'clickless-winget-desktop'
+          New-Item -ItemType Directory -Force -Path $evidence | Out-Null
+          winget settings --enable LocalManifestFiles
+          if ($LASTEXITCODE -ne 0) { throw 'Local manifest setting failed' }
+          winget install --manifest "winget-out/manifests/s/smresponsibilities/clickless/$env:VERSION" --scope user --silent --accept-package-agreements --accept-source-agreements --disable-interactivity
+          if ($LASTEXITCODE -ne 0) { throw "WinGet install failed: $LASTEXITCODE" }
+          try {
+            $root = Join-Path $env:LOCALAPPDATA 'Microsoft/WinGet/Packages'
+            $dirs = @(Get-ChildItem -LiteralPath $root -Directory | Where-Object { $_.Name -like 'smresponsibilities.clickless*' })
+            $installed = @($dirs | ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Recurse -File -Filter clickless.exe })
+            if ($installed.Count -ne 1) { throw "Expected exactly one installed Clickless executable" }
+            $dir = $installed[0].DirectoryName
+            & ./scripts/capture_windows_desktop.ps1 -App clickless -InstallDir $dir -OutputDir $evidence
+          } finally {
+            winget uninstall --id smresponsibilities.clickless --exact --scope user --disable-interactivity --silent
+            if ($LASTEXITCODE -ne 0) { throw "WinGet uninstall failed: $LASTEXITCODE" }
+            if ($dir -and (Test-Path (Join-Path $dir 'clickless.exe'))) { throw 'Installed executable remains after removal' }
+          }
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.release.outputs.version != ''
+        with:
+          name: clickless-winget-desktop
+          path: ${{ runner.temp }}/clickless-winget-desktop
+          if-no-files-found: warn
       - uses: actions/upload-artifact@v4
         if: steps.release.outputs.version != ''
         with:
