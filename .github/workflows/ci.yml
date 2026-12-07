@@ -28,8 +28,8 @@ jobs:
           rustfmt -V
           cargo fmt --all --check
 
+  # Formatting is independently mandatory; don't suppress native diagnostics.
   build-test:
-    needs: fmt
     strategy:
       fail-fast: false
       matrix:
@@ -67,8 +67,6 @@ jobs:
           fi
       - name: Check clickless-platform without default features
         run: cargo check -p clickless-platform --no-default-features
-      - name: Format check
-        run: cargo fmt --all --check
       - name: Check signing orchestration fixtures
         if: runner.os != 'Windows'
         shell: bash
@@ -156,7 +154,7 @@ jobs:
           if-no-files-found: error
 
   universal-macos:
-    needs: build-test
+    needs: [fmt, build-test]
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4

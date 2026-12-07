@@ -31,13 +31,13 @@ use clickless_core::hints::snapshot::{
 };
 use clickless_core::hints::{MAX_TARGETS, Target};
 use std::collections::HashMap;
+#[cfg(feature = "test-fixture-target")]
+#[doc(hidden)]
+pub mod fixture_validation;
 mod foreground;
 mod integrity;
 mod occlusion;
 pub mod transport;
-#[cfg(feature = "test-fixture-target")]
-#[doc(hidden)]
-pub mod fixture_validation;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, RECT};
 use windows_sys::Win32::System::Threading::{

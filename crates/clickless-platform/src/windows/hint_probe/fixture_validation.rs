@@ -5,11 +5,10 @@ use std::ptr::null_mut;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow, HWND_TOPMOST,
-    LWA_ALPHA, RegisterClassW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SetLayeredWindowAttributes, SetWindowPos, ShowWindow, WM_ACTIVATE, WNDCLASSW, WNDPROC,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-    WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow, HWND_TOPMOST, LWA_ALPHA,
+    RegisterClassW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetLayeredWindowAttributes,
+    SetWindowPos, ShowWindow, WM_ACTIVATE, WNDCLASSW, WNDPROC, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 static ACTIVATIONS: AtomicUsize = AtomicUsize::new(0);
@@ -132,9 +131,7 @@ pub fn occlusion_and_nonactivation() -> Result<(), String> {
     show(&a, 90, 60)?;
     show(&b, 170, 60)?;
     show(&c, 250, 60)?;
-    if ACTIVATIONS.load(Ordering::Relaxed) != 0
-        || unsafe { GetForegroundWindow() } != foreground
-    {
+    if ACTIVATIONS.load(Ordering::Relaxed) != 0 || unsafe { GetForegroundWindow() } != foreground {
         return Err("Native no-activate overlay changed activation".into());
     }
     let bounds = occlusion::above(target.0)?;
