@@ -133,6 +133,9 @@ mod tests {
         );
         assert_eq!(compare_integrity(0x2000, 0x2000), Ok(()));
         assert_eq!(compare_integrity(0x2000, 0x1000), Ok(()));
-        assert_ne!(DiscoveryBlocked::ElevatedWindow, DiscoveryBlocked::AccessDenied);
+        assert_ne!(
+            DiscoveryBlocked::ElevatedWindow,
+            DiscoveryBlocked::AccessDenied
+        );
     }
 }

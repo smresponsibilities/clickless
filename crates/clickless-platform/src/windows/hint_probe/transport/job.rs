@@ -10,11 +10,10 @@ use windows_sys::Win32::System::JobObjects::{
     SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_SUSPENDED, CreateProcessW, DeleteProcThreadAttributeList,
-    EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetProcessTimes,
-    InitializeProcThreadAttributeList, OpenProcess, PROCESS_INFORMATION,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROC_THREAD_ATTRIBUTE_JOB_LIST, ResumeThread,
-    STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    CREATE_SUSPENDED, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+    GetCurrentProcess, GetProcessTimes, InitializeProcThreadAttributeList, OpenProcess,
+    PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    ResumeThread, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
 pub(super) struct Handle(pub(super) HANDLE);
@@ -55,7 +54,10 @@ pub(super) fn verify_parent(pid: u32, expected: u64) -> Result<Handle, String> {
 }
 
 pub(super) fn remaining(until: Instant) -> u32 {
-    until.saturating_duration_since(Instant::now()).as_millis().min(u128::from(u32::MAX - 1)) as u32
+    until
+        .saturating_duration_since(Instant::now())
+        .as_millis()
+        .min(u128::from(u32::MAX - 1)) as u32
 }
 
 struct Attributes {
@@ -76,7 +78,10 @@ impl Attributes {
         if unsafe { InitializeProcThreadAttributeList(ptr, 1, 0, &mut bytes) } == 0 {
             return Err("Cannot initialize process attributes".into());
         }
-        let mut result = Self { storage, jobs: Box::new([job]) };
+        let mut result = Self {
+            storage,
+            jobs: Box::new([job]),
+        };
         if unsafe {
             UpdateProcThreadAttribute(
                 result.storage.as_mut_ptr().cast(),
@@ -87,7 +92,8 @@ impl Attributes {
                 null_mut(),
                 null(),
             )
-        } == 0 {
+        } == 0
+        {
             return Err("Cannot attach creation-time Job Object".into());
         }
         Ok(result)
@@ -108,14 +114,21 @@ pub(super) struct Child {
 
 impl Child {
     pub(super) fn spawn(exe: &Path, name: &std::ffi::OsStr) -> Result<Self, String> {
-        let exe = exe.canonicalize().map_err(|_| "Cannot resolve worker executable")?;
+        let exe = exe
+            .canonicalize()
+            .map_err(|_| "Cannot resolve worker executable")?;
         let exe_wide: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
         let name = name.to_str().ok_or("Invalid pipe name")?;
         // Pipe names are generated locally from ASCII hex; no user input.
         let mut command: Vec<u16> = format!(
             "clickless --a11y-worker {} {} {}",
-            name, std::process::id(), current_creation()?
-        ).encode_utf16().chain([0]).collect();
+            name,
+            std::process::id(),
+            current_creation()?
+        )
+        .encode_utf16()
+        .chain([0])
+        .collect();
         let job = unsafe { CreateJobObjectW(null(), null()) };
         if job.is_null() {
             return Err("Cannot create private worker job".into());
@@ -125,11 +138,13 @@ impl Child {
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         if unsafe {
             SetInformationJobObject(
-                job.0, JobObjectExtendedLimitInformation,
+                job.0,
+                JobObjectExtendedLimitInformation,
                 (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
                 size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
             )
-        } == 0 {
+        } == 0
+        {
             return Err("Cannot configure private worker job".into());
         }
         let mut attributes = Attributes::new(job.0)?;
@@ -139,11 +154,19 @@ impl Child {
         let mut info = PROCESS_INFORMATION::default();
         if unsafe {
             CreateProcessW(
-                exe_wide.as_ptr(), command.as_mut_ptr(), null(), null(), 0,
-                EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED, null(), null(),
-                &startup.StartupInfo, &mut info,
+                exe_wide.as_ptr(),
+                command.as_mut_ptr(),
+                null(),
+                null(),
+                0,
+                EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED,
+                null(),
+                null(),
+                &startup.StartupInfo,
+                &mut info,
             )
-        } == 0 {
+        } == 0
+        {
             return Err("Cannot create contained worker".into());
         }
         drop(attributes);
@@ -157,7 +180,11 @@ impl Child {
             unsafe { TerminateProcess(process.0, 1) };
             return Err("Cannot verify and resume contained worker".into());
         }
-        Ok(Self { job, process, pid: info.dwProcessId })
+        Ok(Self {
+            job,
+            process,
+            pid: info.dwProcessId,
+        })
     }
 
     pub(super) fn pid(&self) -> u32 {

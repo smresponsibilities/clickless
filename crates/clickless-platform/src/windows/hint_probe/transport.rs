@@ -28,10 +28,16 @@ pub fn worker_entry() -> Option<Result<(), String>> {
         if args.next().is_some() {
             return Err("Invalid worker arguments".into());
         }
-        let parent = parent.to_str().ok_or("Invalid parent PID")?
-            .parse::<u32>().map_err(|_| "Invalid parent PID")?;
-        let creation = creation.to_str().ok_or("Invalid parent identity")?
-            .parse::<u64>().map_err(|_| "Invalid parent identity")?;
+        let parent = parent
+            .to_str()
+            .ok_or("Invalid parent PID")?
+            .parse::<u32>()
+            .map_err(|_| "Invalid parent PID")?;
+        let creation = creation
+            .to_str()
+            .ok_or("Invalid parent identity")?
+            .parse::<u64>()
+            .map_err(|_| "Invalid parent identity")?;
         super::verify_startup_dpi()?;
         let mut connection = pipe::Pipe::client(&name, parent, creation)?;
         let mut epoch = None;
@@ -40,10 +46,9 @@ pub fn worker_entry() -> Option<Result<(), String>> {
         loop {
             // Persistent worker may remain idle. Its Job Object is the
             // parent-death boundary; each response has a finite deadline.
-            let (request, payload) = read_frame(&mut connection, Instant::now() + Duration::from_secs(300))?;
-            if epoch.is_some_and(|value| value != request.epoch)
-                || request.request <= last
-            {
+            let (request, payload) =
+                read_frame(&mut connection, Instant::now() + Duration::from_secs(300))?;
+            if epoch.is_some_and(|value| value != request.epoch) || request.request <= last {
                 return Err("Invalid worker request".into());
             }
             epoch = Some(request.epoch);
@@ -58,7 +63,10 @@ pub fn worker_entry() -> Option<Result<(), String>> {
                 }
                 Kind::Discover => (|| {
                     let generation = u64::from_le_bytes(
-                        payload.as_slice().try_into().map_err(|_| "Invalid discovery request")?,
+                        payload
+                            .as_slice()
+                            .try_into()
+                            .map_err(|_| "Invalid discovery request")?,
                     );
                     if generation == 0 {
                         return Err("Invalid discovery generation".into());
@@ -99,10 +107,7 @@ pub fn worker_entry() -> Option<Result<(), String>> {
     })())
 }
 
-fn read_frame(
-    connection: &mut pipe::Pipe,
-    until: Instant,
-) -> Result<(Header, Vec<u8>), String> {
+fn read_frame(connection: &mut pipe::Pipe, until: Instant) -> Result<(Header, Vec<u8>), String> {
     let mut bytes = [0; HEADER_LEN];
     connection.read_exact(&mut bytes, until)?;
     let header = Header::decode(&bytes).map_err(|_| "Invalid IPC header")?;
@@ -117,7 +122,9 @@ fn write_frame(
     payload: &[u8],
     until: Instant,
 ) -> Result<(), String> {
-    header.validate_payload(payload).map_err(|_| "Invalid IPC payload")?;
+    header
+        .validate_payload(payload)
+        .map_err(|_| "Invalid IPC payload")?;
     connection.write_all(&header.encode().map_err(|_| "Invalid IPC header")?, until)?;
     connection.write_all(payload, until)
 }
@@ -151,13 +158,18 @@ impl Worker {
 
     fn transact(&mut self, kind: Kind, payload: &[u8], until: Instant) -> Result<Vec<u8>, String> {
         let result = (|| {
-            self.request = self.request.checked_add(1).ok_or("Worker request exhausted")?;
+            self.request = self
+                .request
+                .checked_add(1)
+                .ok_or("Worker request exhausted")?;
             let header = Header::new(kind, self.epoch, self.request, payload.len())
                 .map_err(|_| "Invalid worker request")?;
             let connection = self.connection.as_mut().ok_or("Worker unavailable")?;
             write_frame(connection, header, payload, until)?;
             let (reply, bytes) = read_frame(connection, until)?;
-            header.validate_reply(reply).map_err(|_| "Unexpected worker reply")?;
+            header
+                .validate_reply(reply)
+                .map_err(|_| "Unexpected worker reply")?;
             if reply.kind != Kind::Reply {
                 return Err("Worker rejected request".into());
             }
@@ -177,7 +189,11 @@ impl Worker {
         Ok(())
     }
 
-    pub fn discover(&mut self, generation: u64, until: Instant) -> Result<DiscoverySnapshot, String> {
+    pub fn discover(
+        &mut self,
+        generation: u64,
+        until: Instant,
+    ) -> Result<DiscoverySnapshot, String> {
         let bytes = self.transact(Kind::Discover, &generation.to_le_bytes(), until)?;
         let snapshot = decode_snapshot(&bytes).map_err(|_| "Invalid snapshot payload")?;
         if snapshot.worker_epoch() != self.epoch || snapshot.generation() != generation {
@@ -186,7 +202,11 @@ impl Worker {
         Ok(snapshot)
     }
 
-    pub fn verify(&mut self, token: SelectionToken, until: Instant) -> Result<SelectionToken, String> {
+    pub fn verify(
+        &mut self,
+        token: SelectionToken,
+        until: Instant,
+    ) -> Result<SelectionToken, String> {
         let bytes = self.transact(Kind::Verify, &encode_token(token), until)?;
         let observed = decode_token(&bytes).map_err(|_| "Invalid verification payload")?;
         if observed != token {
@@ -241,7 +261,11 @@ mod tests {
         server.authenticate_client(pid).unwrap();
         let started = Instant::now();
         let mut bytes = [0; 16];
-        assert!(server.read_exact(&mut bytes, started + Duration::from_millis(50)).is_err());
+        assert!(
+            server
+                .read_exact(&mut bytes, started + Duration::from_millis(50))
+                .is_err()
+        );
         assert!(started.elapsed() < Duration::from_millis(750));
         drop(server);
         release.send(()).unwrap();

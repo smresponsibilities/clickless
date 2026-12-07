@@ -9,15 +9,17 @@ use ::windows::Win32::System::Ole::{
     SafeArrayDestroy, SafeArrayGetDim, SafeArrayGetElement, SafeArrayGetElemsize,
     SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayGetVartype,
 };
-use ::windows::Win32::System::Variant::{VARIANT, VT_ARRAY, VT_BOOL, VT_I4, VT_R8, VariantToDoubleArray};
+use ::windows::Win32::System::Variant::{
+    VARIANT, VT_ARRAY, VT_BOOL, VT_I4, VT_R8, VariantToDoubleArray,
+};
 use ::windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation2, IUIAutomationElement, TreeScope_Element,
     UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
     UIA_ClickablePointPropertyId, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId,
-    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_HyperlinkControlTypeId,
-    UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
-    UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId,
-    UIA_GroupControlTypeId, UIA_ImageControlTypeId, UIA_RuntimeIdPropertyId,
+    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_GroupControlTypeId,
+    UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_IsEnabledPropertyId,
+    UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_ListItemControlTypeId,
+    UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId, UIA_RuntimeIdPropertyId,
     UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TreeItemControlTypeId,
 };
 use ::windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
@@ -263,8 +265,7 @@ fn runtime_id(array: *const SAFEARRAY) -> Option<Vec<i32>> {
 }
 
 fn cached_runtime_id(element: &IUIAutomationElement) -> Option<Vec<i32>> {
-    let value =
-        unsafe { element.GetCachedPropertyValueEx(UIA_RuntimeIdPropertyId, true) }.ok()?;
+    let value = unsafe { element.GetCachedPropertyValueEx(UIA_RuntimeIdPropertyId, true) }.ok()?;
     if value.vt().0 != (VT_ARRAY.0 | VT_I4.0) {
         return None;
     }
@@ -294,21 +295,26 @@ fn password_status(element: &IUIAutomationElement) -> Option<bool> {
     bool::try_from(&value).ok()
 }
 
-fn semantic_role(role: ::windows::Win32::UI::Accessibility::UIA_CONTROLTYPE_ID) -> Option<SemanticRole> {
+fn semantic_role(
+    role: ::windows::Win32::UI::Accessibility::UIA_CONTROLTYPE_ID,
+) -> Option<SemanticRole> {
     let roles = [
-            (UIA_ButtonControlTypeId, SemanticRole::Button),
-            (UIA_CheckBoxControlTypeId, SemanticRole::Toggle),
-            (UIA_ComboBoxControlTypeId, SemanticRole::ComboBox),
-            (UIA_EditControlTypeId, SemanticRole::Edit),
-            (UIA_DocumentControlTypeId, SemanticRole::Document),
-            (UIA_HyperlinkControlTypeId, SemanticRole::Link),
-            (UIA_ListItemControlTypeId, SemanticRole::ListItem),
-            (UIA_MenuItemControlTypeId, SemanticRole::MenuItem),
-            (UIA_RadioButtonControlTypeId, SemanticRole::Toggle),
-            (UIA_TabItemControlTypeId, SemanticRole::Tab),
-            (UIA_TreeItemControlTypeId, SemanticRole::TreeItem),
-        ];
-    roles.iter().find(|(kind, _)| *kind == role).map(|(_, role)| *role)
+        (UIA_ButtonControlTypeId, SemanticRole::Button),
+        (UIA_CheckBoxControlTypeId, SemanticRole::Toggle),
+        (UIA_ComboBoxControlTypeId, SemanticRole::ComboBox),
+        (UIA_EditControlTypeId, SemanticRole::Edit),
+        (UIA_DocumentControlTypeId, SemanticRole::Document),
+        (UIA_HyperlinkControlTypeId, SemanticRole::Link),
+        (UIA_ListItemControlTypeId, SemanticRole::ListItem),
+        (UIA_MenuItemControlTypeId, SemanticRole::MenuItem),
+        (UIA_RadioButtonControlTypeId, SemanticRole::Toggle),
+        (UIA_TabItemControlTypeId, SemanticRole::Tab),
+        (UIA_TreeItemControlTypeId, SemanticRole::TreeItem),
+    ];
+    roles
+        .iter()
+        .find(|(kind, _)| *kind == role)
+        .map(|(_, role)| *role)
 }
 
 fn candidate(
@@ -435,172 +441,175 @@ impl ProbeSession {
         let started = Instant::now();
         let revision = self.watch.revision()?;
         let window = unsafe { GetForegroundWindow() };
-    if window.0.is_null() {
-        return Err("No foreground window available.".into());
-    }
-    integrity::check_window(window.0).map_err(|error| error.to_string())?;
-    let identity = WindowIdentity::capture(window)?;
-    let bounds = window_bounds(window)?;
-    let occluders = occlusion::above(window.0)?;
-    let displays = super::display::displays();
-    let monitors: Vec<_> = displays.iter().map(|display| display.rect).collect();
-    if monitors.is_empty() {
-        return Err("No monitor geometry available.".into());
-    }
-    let automation = &self.automation;
-    let cache = unsafe { automation.CreateCacheRequest() }
-        .map_err(|_| "Cannot create UIA cache request")?;
-    // Element-only caching retains the bounded walker. No unrestricted
-    // subtree query, names, values, or patterns. Live references remain
-    // local to this apartment for traversal and strict hit testing.
-    unsafe {
-        cache
-            .SetTreeScope(TreeScope_Element)
-            .map_err(|_| "Cannot configure UIA cache scope")?;
-        for property in [
-            UIA_ControlTypePropertyId,
-            UIA_IsEnabledPropertyId,
-            UIA_IsOffscreenPropertyId,
-            UIA_IsPasswordPropertyId,
-            UIA_BoundingRectanglePropertyId,
-            UIA_ClickablePointPropertyId,
-            UIA_RuntimeIdPropertyId,
-        ] {
+        if window.0.is_null() {
+            return Err("No foreground window available.".into());
+        }
+        integrity::check_window(window.0).map_err(|error| error.to_string())?;
+        let identity = WindowIdentity::capture(window)?;
+        let bounds = window_bounds(window)?;
+        let occluders = occlusion::above(window.0)?;
+        let displays = super::display::displays();
+        let monitors: Vec<_> = displays.iter().map(|display| display.rect).collect();
+        if monitors.is_empty() {
+            return Err("No monitor geometry available.".into());
+        }
+        let automation = &self.automation;
+        let cache = unsafe { automation.CreateCacheRequest() }
+            .map_err(|_| "Cannot create UIA cache request")?;
+        // Element-only caching retains the bounded walker. No unrestricted
+        // subtree query, names, values, or patterns. Live references remain
+        // local to this apartment for traversal and strict hit testing.
+        unsafe {
             cache
-                .AddProperty(property)
-                .map_err(|_| "Cannot configure UIA cached property")?;
-        }
-    }
-    let root = unsafe { automation.ElementFromHandleBuildCache(window, &cache) }
-        .map_err(|_| "Cannot resolve foreground accessibility root")?;
-    let walker =
-        unsafe { automation.ControlViewWalker() }.map_err(|_| "Cannot resolve UIA control view")?;
-    // Stack entries visit one node and optionally its sibling. Never
-    // traverse the foreground root's siblings (other windows).
-    let mut stack = vec![(root, 0, false, Vec::<u64>::new())];
-    let mut visited = 0;
-    let mut points = HashMap::new();
-    let mut retained = HashMap::new();
-    let mut found = 0;
-    while let Some((element, depth, sibling, ancestors)) = stack.pop() {
-        guard(window, started, &self.watch, revision)?;
-        if visited >= MAX_NODES || depth > MAX_DEPTH {
-            return Err("UIA traversal limit reached; discarded scan.".into());
-        }
-        visited += 1;
-        if sibling
-            && let Some(next) = optional_element(unsafe {
-                walker.GetNextSiblingElementBuildCache(&element, &cache)
-            })?
-        {
-            stack.push((next, depth, true, ancestors.clone()));
-        }
-        // Unknown status never authorizes text collection. Structural
-        // containers must remain traversable; known protected fields and
-        // unknown text-bearing leaves are geometry-only and not descended.
-        let role = unsafe { element.CachedControlType() }
-            .map_err(|_| "Cannot determine cached control role")?;
-        let status = password_status(&element);
-        let text_bearing = [
-            UIA_EditControlTypeId,
-            UIA_DocumentControlTypeId,
-            UIA_ComboBoxControlTypeId,
-        ]
-        .contains(&role);
-        let is_password = status.unwrap_or(text_bearing);
-        if let Some(candidate) = candidate(
-            &element,
-            bounds,
-            &monitors,
-            &occluders,
-            visited as u64,
-            is_password,
-        ) {
-            if found >= MAX_TARGETS {
-                return Err("Hint capacity reached; discarded scan.".into());
-            }
-            found += 1;
-            if let Some(runtime_id) = cached_runtime_id(&element) {
-                retained.insert(
-                    candidate.target.id,
-                    RetainedCandidate {
-                        candidate,
-                        element: element.clone(),
-                        runtime_id,
-                    },
-                );
-                points
-                    .entry(candidate.point)
-                    .or_insert_with(Vec::new)
-                    .push((candidate, ancestors.clone()));
+                .SetTreeScope(TreeScope_Element)
+                .map_err(|_| "Cannot configure UIA cache scope")?;
+            for property in [
+                UIA_ControlTypePropertyId,
+                UIA_IsEnabledPropertyId,
+                UIA_IsOffscreenPropertyId,
+                UIA_IsPasswordPropertyId,
+                UIA_BoundingRectanglePropertyId,
+                UIA_ClickablePointPropertyId,
+                UIA_RuntimeIdPropertyId,
+            ] {
+                cache
+                    .AddProperty(property)
+                    .map_err(|_| "Cannot configure UIA cached property")?;
             }
         }
+        let root = unsafe { automation.ElementFromHandleBuildCache(window, &cache) }
+            .map_err(|_| "Cannot resolve foreground accessibility root")?;
+        let walker = unsafe { automation.ControlViewWalker() }
+            .map_err(|_| "Cannot resolve UIA control view")?;
+        // Stack entries visit one node and optionally its sibling. Never
+        // traverse the foreground root's siblings (other windows).
+        let mut stack = vec![(root, 0, false, Vec::<u64>::new())];
+        let mut visited = 0;
+        let mut points = HashMap::new();
+        let mut retained = HashMap::new();
+        let mut found = 0;
+        while let Some((element, depth, sibling, ancestors)) = stack.pop() {
+            guard(window, started, &self.watch, revision)?;
+            if visited >= MAX_NODES || depth > MAX_DEPTH {
+                return Err("UIA traversal limit reached; discarded scan.".into());
+            }
+            visited += 1;
+            if sibling
+                && let Some(next) = optional_element(unsafe {
+                    walker.GetNextSiblingElementBuildCache(&element, &cache)
+                })?
+            {
+                stack.push((next, depth, true, ancestors.clone()));
+            }
+            // Unknown status never authorizes text collection. Structural
+            // containers must remain traversable; known protected fields and
+            // unknown text-bearing leaves are geometry-only and not descended.
+            let role = unsafe { element.CachedControlType() }
+                .map_err(|_| "Cannot determine cached control role")?;
+            let status = password_status(&element);
+            let text_bearing = [
+                UIA_EditControlTypeId,
+                UIA_DocumentControlTypeId,
+                UIA_ComboBoxControlTypeId,
+            ]
+            .contains(&role);
+            let is_password = status.unwrap_or(text_bearing);
+            if let Some(candidate) = candidate(
+                &element,
+                bounds,
+                &monitors,
+                &occluders,
+                visited as u64,
+                is_password,
+            ) {
+                if found >= MAX_TARGETS {
+                    return Err("Hint capacity reached; discarded scan.".into());
+                }
+                found += 1;
+                if let Some(runtime_id) = cached_runtime_id(&element) {
+                    retained.insert(
+                        candidate.target.id,
+                        RetainedCandidate {
+                            candidate,
+                            element: element.clone(),
+                            runtime_id,
+                        },
+                    );
+                    points
+                        .entry(candidate.point)
+                        .or_insert_with(Vec::new)
+                        .push((candidate, ancestors.clone()));
+                }
+            }
+            guard(window, started, &self.watch, revision)?;
+            if status == Some(true) || (status.is_none() && text_bearing) {
+                continue;
+            }
+            if let Some(child) = optional_element(unsafe {
+                walker.GetFirstChildElementBuildCache(&element, &cache)
+            })? {
+                let mut path = ancestors;
+                path.push(visited as u64);
+                stack.push((child, depth + 1, true, path));
+            }
+        }
         guard(window, started, &self.watch, revision)?;
-        if status == Some(true) || (status.is_none() && text_bearing) {
-            continue;
-        }
-        if let Some(child) =
-            optional_element(unsafe { walker.GetFirstChildElementBuildCache(&element, &cache) })?
+        if super::display::displays() != displays
+            || WindowIdentity::capture(window)? != identity
+            || window_bounds(window)? != bounds
+            || occlusion::above(window.0)? != occluders
         {
-            let mut path = ancestors;
-            path.push(visited as u64);
-            stack.push((child, depth + 1, true, path));
+            return Err("Window identity or display geometry changed; discarded scan.".into());
         }
-    }
-    guard(window, started, &self.watch, revision)?;
-    if super::display::displays() != displays
-        || WindowIdentity::capture(window)? != identity
-        || window_bounds(window)? != bounds
-        || occlusion::above(window.0)? != occluders
-    {
-        return Err("Window identity or display geometry changed; discarded scan.".into());
-    }
-    guard(window, started, &self.watch, revision)?;
-    let mut candidates: Vec<_> = points
-        .into_values()
-        .filter_map(|group| clickless_core::hints::snapshot::resolve_point_conflict(&group))
-        .collect();
-    candidates.sort_unstable_by_key(|c| c.target.id);
-    retained.retain(|id, _| candidates.iter().any(|c| c.target.id == *id));
-    let snapshot_window = SnapshotWindow {
-        token: window.0 as usize as u64,
-        process_id: identity.pid,
-        process_creation: identity.creation,
-        revision,
-    };
-    let snapshot = DiscoverySnapshot::new(
-        epoch,
-        generation,
-        snapshot_window,
-        CoordinateSpace::WindowsPhysicalPixels,
-        displays
-            .iter()
-            .map(|d| Monitor {
-                bounds: d.rect,
-                scale_percent: d.scale_percent,
-            })
-            .collect(),
-        candidates,
-    )
-    .map_err(|_| "Invalid native discovery snapshot")?;
-    self.retained = Some(RetainedGeneration {
-        epoch,
-        generation,
-        window,
-        identity,
-        snapshot_window,
-        window_bounds: bounds,
-        displays,
-        candidates: retained,
-    });
-    Ok((snapshot, visited))
+        guard(window, started, &self.watch, revision)?;
+        let mut candidates: Vec<_> = points
+            .into_values()
+            .filter_map(|group| clickless_core::hints::snapshot::resolve_point_conflict(&group))
+            .collect();
+        candidates.sort_unstable_by_key(|c| c.target.id);
+        retained.retain(|id, _| candidates.iter().any(|c| c.target.id == *id));
+        let snapshot_window = SnapshotWindow {
+            token: window.0 as usize as u64,
+            process_id: identity.pid,
+            process_creation: identity.creation,
+            revision,
+        };
+        let snapshot = DiscoverySnapshot::new(
+            epoch,
+            generation,
+            snapshot_window,
+            CoordinateSpace::WindowsPhysicalPixels,
+            displays
+                .iter()
+                .map(|d| Monitor {
+                    bounds: d.rect,
+                    scale_percent: d.scale_percent,
+                })
+                .collect(),
+            candidates,
+        )
+        .map_err(|_| "Invalid native discovery snapshot")?;
+        self.retained = Some(RetainedGeneration {
+            epoch,
+            generation,
+            window,
+            identity,
+            snapshot_window,
+            window_bounds: bounds,
+            displays,
+            candidates: retained,
+        });
+        Ok((snapshot, visited))
     }
 
     /// Consumes the generation on any verification attempt. Returns
     /// evidence only, not dispatch authority. The supervisor must also
     /// enforce a cumulative request deadline and daemon-side scope.
     pub fn verify(&mut self, token: SelectionToken) -> Result<SelectionToken, String> {
-        let generation = self.retained.take().ok_or("No active discovery generation")?;
+        let generation = self
+            .retained
+            .take()
+            .ok_or("No active discovery generation")?;
         if token.worker_epoch != generation.epoch
             || token.generation != generation.generation
             || token.window != generation.snapshot_window
@@ -633,14 +642,25 @@ impl ProbeSession {
         };
         let monitors: Vec<_> = generation.displays.iter().map(|d| d.rect).collect();
         let live = unsafe {
-            if !element.CurrentIsEnabled().map_err(|_| "Native state unavailable")?.as_bool()
-                || element.CurrentIsOffscreen().map_err(|_| "Native state unavailable")?.as_bool()
-                || semantic_role(element.CurrentControlType().map_err(|_| "Native role unavailable")?)
-                    != Some(token.candidate.role)
+            if !element
+                .CurrentIsEnabled()
+                .map_err(|_| "Native state unavailable")?
+                .as_bool()
+                || element
+                    .CurrentIsOffscreen()
+                    .map_err(|_| "Native state unavailable")?
+                    .as_bool()
+                || semantic_role(
+                    element
+                        .CurrentControlType()
+                        .map_err(|_| "Native role unavailable")?,
+                ) != Some(token.candidate.role)
             {
                 return Err("Native element changed".into());
             }
-            element.CurrentBoundingRectangle().map_err(|_| "Native bounds unavailable")?
+            element
+                .CurrentBoundingRectangle()
+                .map_err(|_| "Native bounds unavailable")?
         };
         let live = Rect::new(
             i64::from(live.left),
@@ -658,7 +678,10 @@ impl ProbeSession {
         // Native HWND hit test also works for virtual DOM descendants whose
         // UIA CurrentNativeWindowHandle is zero.
         let hit_window = unsafe {
-            WindowFromPoint(windows_sys::Win32::Foundation::POINT { x: point.x, y: point.y })
+            WindowFromPoint(windows_sys::Win32::Foundation::POINT {
+                x: point.x,
+                y: point.y,
+            })
         };
         if hit_window.is_null()
             || unsafe { GetAncestor(hit_window, GA_ROOT) } as usize != generation.identity.root
@@ -667,8 +690,8 @@ impl ProbeSession {
         }
         let mut hit = unsafe { self.automation.ElementFromPoint(point) }
             .map_err(|_| "Native point hit test failed")?;
-        let walker = unsafe { self.automation.RawViewWalker() }
-            .map_err(|_| "Raw UIA view unavailable")?;
+        let walker =
+            unsafe { self.automation.RawViewWalker() }.map_err(|_| "Raw UIA view unavailable")?;
         for hop in 0..=8 {
             guard(window, started, &self.watch, revision)?;
             if unsafe { self.automation.CompareElements(element, &hit) }
@@ -678,13 +701,16 @@ impl ProbeSession {
                 guard(window, started, &self.watch, revision)?;
                 return Ok(token);
             }
-            let role = unsafe { hit.CurrentControlType() }
-                .map_err(|_| "Native hit role unavailable")?;
-            if hop == 8 || ![
-                UIA_TextControlTypeId,
-                UIA_ImageControlTypeId,
-                UIA_GroupControlTypeId,
-            ].contains(&role) {
+            let role =
+                unsafe { hit.CurrentControlType() }.map_err(|_| "Native hit role unavailable")?;
+            if hop == 8
+                || ![
+                    UIA_TextControlTypeId,
+                    UIA_ImageControlTypeId,
+                    UIA_GroupControlTypeId,
+                ]
+                .contains(&role)
+            {
                 break;
             }
             hit = optional_element(unsafe { walker.GetParentElement(&hit) })?

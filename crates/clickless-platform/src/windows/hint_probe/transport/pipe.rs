@@ -9,34 +9,33 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
-    LocalFree, WAIT_OBJECT_0,
+    ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+    WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
 };
-use windows_sys::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
+use windows_sys::Win32::Security::Cryptography::{
+    BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+};
 use windows_sys::Win32::Security::{
     GetTokenInformation, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ,
     FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile,
-    SECURITY_ANONYMOUS,
-    SECURITY_SQOS_PRESENT, SYNCHRONIZE, WriteFile,
+    SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT, SYNCHRONIZE, WriteFile,
 };
-use windows_sys::Win32::System::IO::{
-    CancelIoEx, GetOverlappedResult, OVERLAPPED,
-};
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId,
-    GetNamedPipeClientSessionId, GetNamedPipeServerProcessId,
-    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeClientSessionId,
+    GetNamedPipeServerProcessId, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+    PIPE_WAIT,
 };
+use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, OpenProcessToken, WaitForSingleObject,
 };
-use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 
 const RIGHTS: u32 = FILE_GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE;
 const CHUNK: usize = 65_536;
@@ -61,7 +60,16 @@ fn security_descriptor() -> Result<Local, String> {
         return Err("Invalid user SID allocation".into());
     }
     let mut buffer = vec![0_usize; (bytes as usize).div_ceil(size_of::<usize>())];
-    if unsafe { GetTokenInformation(token.0, TokenUser, buffer.as_mut_ptr().cast(), bytes, &mut bytes) } == 0 {
+    if unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            bytes,
+            &mut bytes,
+        )
+    } == 0
+    {
         return Err("Cannot obtain current user SID".into());
     }
     let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
@@ -82,11 +90,19 @@ fn security_descriptor() -> Result<Local, String> {
     // The client ACE explicitly excludes append/create-instance rights.
     // Native tests must verify first-instance creation with this DACL.
     let sddl: Vec<u16> = format!("D:P(A;;0x{RIGHTS:08x};;;{sid})")
-        .encode_utf16().chain([0]).collect();
+        .encode_utf16()
+        .chain([0])
+        .collect();
     let mut descriptor = null_mut();
     if unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut descriptor, null_mut())
-    } == 0 {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            1,
+            &mut descriptor,
+            null_mut(),
+        )
+    } == 0
+    {
         return Err("Cannot create private pipe DACL".into());
     }
     Ok(Local(descriptor))
@@ -106,8 +122,16 @@ impl Operation {
             return Err("Cannot allocate I/O event".into());
         }
         let event = Handle(event);
-        let ov = OVERLAPPED { hEvent: event.0, ..OVERLAPPED::default() };
-        Ok(Box::new(Self { ov, event, bytes: [0; CHUNK], transferred: 0 }))
+        let ov = OVERLAPPED {
+            hEvent: event.0,
+            ..OVERLAPPED::default()
+        };
+        Ok(Box::new(Self {
+            ov,
+            event,
+            bytes: [0; CHUNK],
+            transferred: 0,
+        }))
     }
 }
 
@@ -129,9 +153,12 @@ struct Retired {
 unsafe impl Send for Retired {}
 
 fn reserve() -> Result<(), String> {
-    SLOTS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-        (n < MAX_SLOTS).then_some(n + 1)
-    }).map(|_| ()).map_err(|_| "RetirementSaturated".into())
+    SLOTS
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (n < MAX_SLOTS).then_some(n + 1)
+        })
+        .map(|_| ())
+        .map_err(|_| "RetirementSaturated".into())
 }
 
 fn release() {
@@ -203,20 +230,41 @@ impl Pipe {
         }
         let handle = Handle(handle);
         reserve()?;
-        Ok(Self { handle: Some(handle), retired: None, _parent: None })
+        Ok(Self {
+            handle: Some(handle),
+            retired: None,
+            _parent: None,
+        })
     }
 
     fn raw(&self) -> Result<HANDLE, String> {
-        self.handle.as_ref().map(|h| h.0).ok_or_else(|| "Pipe unavailable".into())
+        self.handle
+            .as_ref()
+            .map(|h| h.0)
+            .ok_or_else(|| "Pipe unavailable".into())
     }
 
     pub(super) fn server() -> Result<(OsString, Self), String> {
         let mut random = [0_u8; 16];
-        if unsafe { BCryptGenRandom(null_mut(), random.as_mut_ptr(), 16, BCRYPT_USE_SYSTEM_PREFERRED_RNG) } < 0 {
+        if unsafe {
+            BCryptGenRandom(
+                null_mut(),
+                random.as_mut_ptr(),
+                16,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        } < 0
+        {
             return Err("Cannot generate pipe name".into());
         }
-        let suffix = random.iter().map(|b| format!("{b:02x}")).collect::<String>();
-        let name = OsString::from(format!(r"\\.\pipe\clickless-a11y-{}-{suffix}", std::process::id()));
+        let suffix = random
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        let name = OsString::from(format!(
+            r"\\.\pipe\clickless-a11y-{}-{suffix}",
+            std::process::id()
+        ));
         let wide: Vec<u16> = name.encode_wide().chain([0]).collect();
         let descriptor = security_descriptor()?;
         let attrs = SECURITY_ATTRIBUTES {
@@ -229,7 +277,11 @@ impl Pipe {
                 wide.as_ptr(),
                 PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                1, CHUNK as u32, CHUNK as u32, 0, &attrs,
+                1,
+                CHUNK as u32,
+                CHUNK as u32,
+                0,
+                &attrs,
             )
         };
         Ok((name, Self::new(handle)?))
@@ -244,12 +296,18 @@ impl Pipe {
         let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
         let mut pipe = Self::new(unsafe {
             CreateFileW(
-                wide.as_ptr(), RIGHTS, 0, null(), OPEN_EXISTING,
-                FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS, null_mut(),
+                wide.as_ptr(),
+                RIGHTS,
+                0,
+                null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS,
+                null_mut(),
             )
         })?;
         let mut server = 0;
-        if unsafe { GetNamedPipeServerProcessId(pipe.raw()?, &mut server) } == 0 || server != parent {
+        if unsafe { GetNamedPipeServerProcessId(pipe.raw()?, &mut server) } == 0 || server != parent
+        {
             return Err("Worker server identity mismatch".into());
         }
         pipe._parent = Some(parent_handle);
@@ -272,7 +330,12 @@ impl Pipe {
         Ok(())
     }
 
-    fn complete(&mut self, mut op: Box<Operation>, immediate: i32, until: Instant) -> Result<Box<Operation>, String> {
+    fn complete(
+        &mut self,
+        mut op: Box<Operation>,
+        immediate: i32,
+        until: Instant,
+    ) -> Result<Box<Operation>, String> {
         let handle = self.raw()?;
         if immediate == 0 {
             let error = unsafe { GetLastError() };
@@ -319,7 +382,11 @@ impl Pipe {
         self.complete(op, result, until).map(|_| ())
     }
 
-    pub(super) fn read_exact(&mut self, mut output: &mut [u8], until: Instant) -> Result<(), String> {
+    pub(super) fn read_exact(
+        &mut self,
+        mut output: &mut [u8],
+        until: Instant,
+    ) -> Result<(), String> {
         while !output.is_empty() {
             if Instant::now() >= until {
                 return Err("Pipe read deadline".into());
@@ -327,7 +394,15 @@ impl Pipe {
             let handle = self.available()?;
             let mut op = Operation::new()?;
             let size = output.len().min(CHUNK);
-            let result = unsafe { ReadFile(handle, op.bytes.as_mut_ptr(), size as u32, null_mut(), &mut op.ov) };
+            let result = unsafe {
+                ReadFile(
+                    handle,
+                    op.bytes.as_mut_ptr(),
+                    size as u32,
+                    null_mut(),
+                    &mut op.ov,
+                )
+            };
             let op = self.complete(op, result, until)?;
             let count = op.transferred;
             if count == 0 || count > size {
@@ -348,7 +423,15 @@ impl Pipe {
             let mut op = Operation::new()?;
             let size = input.len().min(CHUNK);
             op.bytes[..size].copy_from_slice(&input[..size]);
-            let result = unsafe { WriteFile(handle, op.bytes.as_ptr(), size as u32, null_mut(), &mut op.ov) };
+            let result = unsafe {
+                WriteFile(
+                    handle,
+                    op.bytes.as_ptr(),
+                    size as u32,
+                    null_mut(),
+                    &mut op.ov,
+                )
+            };
             let op = self.complete(op, result, until)?;
             let count = op.transferred;
             if count == 0 || count > size {
