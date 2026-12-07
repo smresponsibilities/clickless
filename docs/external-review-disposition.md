@@ -91,3 +91,6 @@ Blind scorecard (all pending; no measured latency): labels, fuzzy search, stable
 ### Native transport candidate
 
 Adds early worker dispatch before GUI setup, creation-time Job Object assignment with retained attribute buffer, restricted local overlapped named pipe and mutual PID/creation/session checks, framed Ping/Shutdown smoke, and native fragmented pipe/PID test. This is deliberately not a production supervisor: the diagnostic has one pending operation, no reusable retirement pool, and does not dispatch Discover/Verify payloads yet. No live input or blind equivalence credit. Native compilation and tests pending. Gate 3/4 incomplete; Gate 5 locked.
+
+
+Native transport follow-up: reserves at most four active/retired connection slots per process, moves pending overlapped allocations and handles to a round-robin nonblocking reaper after cancellation, fails closed on exhausted slots, and retains a slot if cleanup ownership cannot be transferred. Added native pending-read cancellation test and packaged GUI worker integration smoke test (included in existing all-target/all-feature Windows matrix). The reaper still needs explicit shutdown/parent-job ordering tests; no discovery/verify payload dispatch, persistent daemon supervisor, real provider or browser fixture, or blind product workflow is certified. No measured runner timings yet.

@@ -107,8 +107,33 @@ pub fn smoke_worker(executable: &std::path::Path) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn native_pipe_pending_read_is_cancelled_without_dropping_buffer() {
+        let _serial = SERIAL.lock().unwrap();
+        let (name, mut server) = pipe::Pipe::server().unwrap();
+        let pid = std::process::id();
+        let creation = job::current_creation().unwrap();
+        let (release, wait) = std::sync::mpsc::channel();
+        let client = std::thread::spawn(move || {
+            let _pipe = pipe::Pipe::client(&name, pid, creation).unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        server.connect(deadline()).unwrap();
+        server.authenticate_client(pid).unwrap();
+        let started = Instant::now();
+        let mut bytes = [0; 16];
+        assert!(server.read_exact(&mut bytes, started + Duration::from_millis(50)).is_err());
+        assert!(started.elapsed() < Duration::from_millis(750));
+        drop(server);
+        release.send(()).unwrap();
+        client.join().unwrap();
+    }
+
     #[test]
     fn native_pipe_rejects_wrong_pid_and_roundtrips_fragmented_data() {
+        let _serial = SERIAL.lock().unwrap();
         let (name, mut server) = pipe::Pipe::server().unwrap();
         let pid = std::process::id();
         let creation = job::current_creation().unwrap();

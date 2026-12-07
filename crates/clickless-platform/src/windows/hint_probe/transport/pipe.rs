@@ -4,7 +4,10 @@ use super::job::{Handle, remaining, verify_parent};
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::{null, null_mut};
-use std::time::Instant;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
     LocalFree, WAIT_OBJECT_0,
@@ -18,7 +21,8 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ,
-    FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, OPEN_EXISTING, ReadFile, SECURITY_ANONYMOUS,
+    FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile,
+    SECURITY_ANONYMOUS,
     SECURITY_SQOS_PRESENT, SYNCHRONIZE, WriteFile,
 };
 use windows_sys::Win32::System::IO::{
@@ -26,7 +30,7 @@ use windows_sys::Win32::System::IO::{
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId,
-    GetNamedPipeClientSessionId, GetNamedPipeServerProcessId, PIPE_ACCESS_DUPLEX,
+    GetNamedPipeClientSessionId, GetNamedPipeServerProcessId,
     PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::{
@@ -75,9 +79,8 @@ fn security_descriptor() -> Result<Local, String> {
     }
     let sid = String::from_utf16(unsafe { std::slice::from_raw_parts(sid, length) })
         .map_err(|_| "Invalid current SID")?;
-    // Owner gets create-instance access only through the implicit owner
-    // control rights; the data ACE itself explicitly excludes append/create.
-    // Server creation requires its own access check; validate in native CI.
+    // The client ACE explicitly excludes append/create-instance rights.
+    // Native tests must verify first-instance creation with this DACL.
     let sddl: Vec<u16> = format!("D:P(A;;0x{RIGHTS:08x};;;{sid})")
         .encode_utf16().chain([0]).collect();
     let mut descriptor = null_mut();
@@ -93,6 +96,7 @@ struct Operation {
     ov: OVERLAPPED,
     event: Handle,
     bytes: [u8; CHUNK],
+    transferred: usize,
 }
 
 impl Operation {
@@ -103,7 +107,85 @@ impl Operation {
         }
         let event = Handle(event);
         let ov = OVERLAPPED { hEvent: event.0, ..OVERLAPPED::default() };
-        Ok(Box::new(Self { ov, event, bytes: [0; CHUNK] }))
+        Ok(Box::new(Self { ov, event, bytes: [0; CHUNK], transferred: 0 }))
+    }
+}
+
+// Each connection reserves a slot before issuing any I/O. Timed-out
+// operations keep the reservation until kernel completion. A dead reaper
+// fails closed, rather than letting restart loops leak unbounded buffers.
+const MAX_SLOTS: usize = 4;
+static SLOTS: AtomicUsize = AtomicUsize::new(0);
+static REAPER: OnceLock<Option<SyncSender<Retired>>> = OnceLock::new();
+
+struct Retired {
+    handle: Handle,
+    op: Box<Operation>,
+}
+
+// SAFETY: the handle and boxed operation have a unique owner. Moving
+// the box pointer does not move the OVERLAPPED, event, or data buffer.
+// The new owner only observes completion; it never mutates pending bytes.
+unsafe impl Send for Retired {}
+
+fn reserve() -> Result<(), String> {
+    SLOTS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+        (n < MAX_SLOTS).then_some(n + 1)
+    }).map(|_| ()).map_err(|_| "RetirementSaturated".into())
+}
+
+fn release() {
+    SLOTS.fetch_sub(1, Ordering::AcqRel);
+}
+
+fn terminal(handle: HANDLE, op: &Operation) -> bool {
+    let mut count = 0;
+    if unsafe { GetOverlappedResult(handle, &op.ov, &mut count, 0) } != 0 {
+        return true;
+    }
+    unsafe { GetLastError() } != windows_sys::Win32::Foundation::ERROR_IO_INCOMPLETE
+}
+
+fn reap(rx: Receiver<Retired>) {
+    let mut active = Vec::<Retired>::new();
+    loop {
+        if let Ok(item) = rx.recv_timeout(Duration::from_millis(25)) {
+            active.push(item);
+        }
+        while let Ok(item) = rx.try_recv() {
+            active.push(item);
+        }
+        active.retain(|item| {
+            if terminal(item.handle.0, &item.op) {
+                release();
+                false
+            } else {
+                true
+            }
+        });
+    }
+}
+
+fn retire(item: Retired) {
+    let sender = REAPER.get_or_init(|| {
+        let (tx, rx) = sync_channel(MAX_SLOTS);
+        std::thread::Builder::new()
+            .name("clickless-a11y-reaper".into())
+            .spawn(move || reap(rx))
+            .ok()
+            .map(|_| tx)
+    });
+    if let Some(sender) = sender {
+        match sender.try_send(item) {
+            Ok(()) => (),
+            Err(TrySendError::Full(item) | TrySendError::Disconnected(item)) => {
+                // Keep the reservation permanently if no cleanup owner
+                // can be established. At most four such allocations.
+                std::mem::forget(item);
+            }
+        }
+    } else {
+        std::mem::forget(item);
     }
 }
 
@@ -119,7 +201,9 @@ impl Pipe {
         if handle == INVALID_HANDLE_VALUE || handle.is_null() {
             return Err("Cannot open private pipe".into());
         }
-        Ok(Self { handle: Some(Handle(handle)), retired: None, _parent: None })
+        let handle = Handle(handle);
+        reserve()?;
+        Ok(Self { handle: Some(handle), retired: None, _parent: None })
     }
 
     fn raw(&self) -> Result<HANDLE, String> {
@@ -214,7 +298,7 @@ impl Pipe {
             return Err(format!("Pipe completion failed: {error}"));
         }
         // Store the exact count separately from any data bytes.
-        op.ov.InternalHigh = transferred as usize;
+        op.transferred = transferred as usize;
         Ok(op)
     }
 
@@ -245,7 +329,7 @@ impl Pipe {
             let size = output.len().min(CHUNK);
             let result = unsafe { ReadFile(handle, op.bytes.as_mut_ptr(), size as u32, null_mut(), &mut op.ov) };
             let op = self.complete(op, result, until)?;
-            let count = op.ov.InternalHigh;
+            let count = op.transferred;
             if count == 0 || count > size {
                 return Err("Invalid pipe read count".into());
             }
@@ -266,7 +350,7 @@ impl Pipe {
             op.bytes[..size].copy_from_slice(&input[..size]);
             let result = unsafe { WriteFile(handle, op.bytes.as_ptr(), size as u32, null_mut(), &mut op.ov) };
             let op = self.complete(op, result, until)?;
-            let count = op.ov.InternalHigh;
+            let count = op.transferred;
             if count == 0 || count > size {
                 return Err("Invalid pipe write count".into());
             }
@@ -278,19 +362,15 @@ impl Pipe {
 
 impl Drop for Pipe {
     fn drop(&mut self) {
-        if let Some(op) = self.retired.take() {
-            if let Ok(handle) = self.raw() {
-                unsafe { CancelIoEx(handle, &op.ov) };
-                let mut count = 0;
-                if unsafe { GetOverlappedResult(handle, &op.ov, &mut count, 0) } == 0
-                    && unsafe { GetLastError() } == windows_sys::Win32::Foundation::ERROR_IO_INCOMPLETE
-                {
-                    // Prototype fail-safe: retain kernel-owned allocation.
-                    // Production supervisor must implement bounded reaping
-                    // before allowing repeated worker restarts.
-                    std::mem::forget(op);
-                }
+        if let Some(op) = self.retired.take()
+            && let Some(handle) = self.handle.take()
+        {
+            unsafe { CancelIoEx(handle.0, &op.ov) };
+            if !terminal(handle.0, &op) {
+                retire(Retired { handle, op });
+                return;
             }
         }
+        release();
     }
 }
