@@ -49,6 +49,7 @@ pub struct Candidate {
     pub target: Target,
     pub point: (i64, i64),
     pub role: SemanticRole,
+    /// Protected geometry is allowed; no accessible text or aliases.
     pub is_password: bool,
 }
 
@@ -67,7 +68,6 @@ pub enum SnapshotError {
     TooManyTargets,
     DuplicateTarget,
     InvalidCandidate,
-    ProtectedCandidate,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -103,9 +103,6 @@ impl DiscoverySnapshot {
         }
         let mut ids = HashSet::new();
         for candidate in &candidates {
-            if candidate.is_password {
-                return Err(SnapshotError::ProtectedCandidate);
-            }
             if !ids.insert(candidate.target.id) {
                 return Err(SnapshotError::DuplicateTarget);
             }
@@ -245,16 +242,23 @@ mod tests {
     }
 
     #[test]
-    fn protected_fields_are_excluded_and_content_roles_are_flagged() {
+    fn protected_fields_remain_targetable_without_content() {
         let protected = Candidate {
             is_password: true,
             ..candidate()
         };
         assert!(protected.prohibits_future_name_index());
-        assert_eq!(
-            make(vec![protected]),
-            Err(SnapshotError::ProtectedCandidate)
-        );
+        let snapshot = make(vec![protected]).unwrap();
+        assert_eq!(snapshot.candidates(), &[protected]);
+        let mut session = super::super::HintSession::new_ergonomic(
+            snapshot.generation(),
+            vec![protected.target],
+        )
+        .unwrap();
+        assert!(matches!(
+            session.press('a', snapshot.generation()),
+            super::super::Outcome::Selected { target, .. } if target == protected.target
+        ));
         for role in [SemanticRole::Edit, SemanticRole::Document] {
             assert!(
                 Candidate {

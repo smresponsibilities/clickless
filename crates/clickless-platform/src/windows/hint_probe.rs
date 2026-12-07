@@ -1,20 +1,25 @@
 //! Explicit read-only UI Automation diagnostic. No hooks, names, values,
 //! screenshots, invocation, pointer output, or persistent identifiers.
-use ::windows::Win32::Foundation::{HWND, POINT};
+use ::windows::Win32::Foundation::HWND;
 use ::windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
 use ::windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation2, IUIAutomationElement, TreeScope_Element,
     UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
-    UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_HyperlinkControlTypeId,
+    UIA_ClickablePointPropertyId, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId,
+    UIA_EditControlTypeId, UIA_HyperlinkControlTypeId,
     UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
     UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId,
     UIA_TabItemControlTypeId, UIA_TreeItemControlTypeId,
 };
+use ::windows::Win32::System::Ole::SafeArrayGetDim;
+use ::windows::Win32::System::Variant::{
+    VARIANT, VT_ARRAY, VT_BOOL, VT_R8, VariantToDoubleArray,
+};
 use ::windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use clickless_core::grid::Rect;
-use clickless_core::hints::geometry::visible_bounds;
+use clickless_core::hints::geometry::{provisional_center, visible_bounds};
 use clickless_core::hints::snapshot::{Candidate, SemanticRole};
 use clickless_core::hints::{HintSession, MAX_TARGETS, Target};
 use std::collections::HashMap;
@@ -25,7 +30,9 @@ use windows_sys::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+    AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetThreadDpiAwarenessContext,
+    SetProcessDpiAwarenessContext, SetThreadDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, GetWindowThreadProcessId};
 
@@ -54,6 +61,23 @@ impl Drop for Apartment {
     fn drop(&mut self) {
         unsafe { CoUninitialize() };
     }
+}
+
+/// Call before creating UI or initializing COM in feature-enabled binaries.
+/// A manifest may already have fixed the process context; verify the
+/// effective context rather than treating any access-denied as success.
+pub fn verify_startup_dpi() -> Result<(), String> {
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        if AreDpiAwarenessContextsEqual(
+            GetThreadDpiAwarenessContext(),
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        ) == 0
+        {
+            return Err("Semantic hints require effective PerMonitorV2 DPI awareness.".into());
+        }
+    }
+    Ok(())
 }
 
 // Keep physical screen coordinates consistent with UIA for this diagnostic.
@@ -157,12 +181,45 @@ fn optional_element(
     }
 }
 
+fn decode_point(value: &VARIANT) -> Option<(i64, i64)> {
+    if value.vt().0 != (VT_ARRAY.0 | VT_R8.0) {
+        return None;
+    }
+    // SAFETY: exact non-BYREF VT_ARRAY | VT_R8 checked above. The
+    // VARIANT owns the array and remains alive throughout conversion.
+    let array = unsafe { value.Anonymous.Anonymous.Anonymous.parray };
+    if array.is_null() || unsafe { SafeArrayGetDim(array) } != 1 {
+        return None;
+    }
+    let mut coords = [0.0_f64; 2];
+    let mut count = 0;
+    unsafe { VariantToDoubleArray(value, &mut coords, &mut count) }.ok()?;
+    if count != 2
+        || coords.iter().any(|v| {
+            !v.is_finite() || *v < f64::from(i32::MIN) || *v > f64::from(i32::MAX)
+        })
+    {
+        return None;
+    }
+    Some((coords[0].round() as i64, coords[1].round() as i64))
+}
+
+fn password_status(element: &IUIAutomationElement) -> Option<bool> {
+    let value =
+        unsafe { element.GetCachedPropertyValueEx(UIA_IsPasswordPropertyId, true) }.ok()?;
+    if value.vt() != VT_BOOL {
+        return None;
+    }
+    bool::try_from(&value).ok()
+}
+
 fn candidate(
     element: &IUIAutomationElement,
     window: Rect,
     monitors: &[Rect],
     occluders: &[Rect],
     id: u64,
+    is_password: bool,
 ) -> Option<Candidate> {
     // All untrusted provider failures here mean omission, not permission
     // to dispatch an action. Only conservative control types are sampled.
@@ -172,6 +229,7 @@ fn candidate(
             (UIA_ButtonControlTypeId, SemanticRole::Button),
             (UIA_CheckBoxControlTypeId, SemanticRole::Toggle),
             (UIA_ComboBoxControlTypeId, SemanticRole::ComboBox),
+            (UIA_EditControlTypeId, SemanticRole::Edit),
             (UIA_HyperlinkControlTypeId, SemanticRole::Link),
             (UIA_ListItemControlTypeId, SemanticRole::ListItem),
             (UIA_MenuItemControlTypeId, SemanticRole::MenuItem),
@@ -194,11 +252,12 @@ fn candidate(
         if bounds.width <= 0 || bounds.height <= 0 {
             return None;
         }
-        let mut point = POINT::default();
-        if !element.GetClickablePoint(&mut point).ok()?.as_bool() {
-            return None;
-        }
-        let (x, y) = (i64::from(point.x), i64::from(point.y));
+        let value = element
+            .GetCachedPropertyValueEx(UIA_ClickablePointPropertyId, true)
+            .ok()?;
+        let (x, y) = decode_point(&value)
+            .filter(|&(x, y)| visible_bounds(bounds, window, monitors, (x, y)).is_some())
+            .or_else(|| provisional_center(bounds, window, monitors))?;
         let bounds = visible_bounds(bounds, window, monitors, (x, y))?;
         // Provisional discovery only. Do not issue per-target hit-test RPCs.
         if occluders.iter().any(|rect| rect.contains(x, y)) {
@@ -208,7 +267,7 @@ fn candidate(
             target: Target { id, bounds },
             point: (x, y),
             role,
-            is_password: false,
+            is_password,
         })
     }
 }
@@ -262,6 +321,7 @@ pub fn inspect() -> Result<ProbeStats, String> {
             UIA_IsOffscreenPropertyId,
             UIA_IsPasswordPropertyId,
             UIA_BoundingRectanglePropertyId,
+            UIA_ClickablePointPropertyId,
         ] {
             cache
                 .AddProperty(property)
@@ -291,13 +351,19 @@ pub fn inspect() -> Result<ProbeStats, String> {
         {
             stack.push((next, depth, true, ancestors.clone()));
         }
-        // Never inspect text or descend into a password subtree; unknown
-        // password status is treated conservatively too.
-        if unsafe { element.CachedIsPassword() }.map_or(true, |value| value.as_bool()) {
+        // Geometry of a password field is targetable; never descend into
+        // protected content or collect names/values. Unknown status fails closed.
+        let Some(is_password) = password_status(&element) else {
             continue;
-        }
-        if let Some(candidate) = candidate(&element, bounds, &monitors, &occluders, visited as u64)
-        {
+        };
+        if let Some(candidate) = candidate(
+            &element,
+            bounds,
+            &monitors,
+            &occluders,
+            visited as u64,
+            is_password,
+        ) {
             if found >= MAX_TARGETS {
                 return Err("Hint capacity reached; discarded scan.".into());
             }
@@ -308,6 +374,9 @@ pub fn inspect() -> Result<ProbeStats, String> {
                 .push((candidate, ancestors.clone()));
         }
         guard(window, started)?;
+        if is_password {
+            continue;
+        }
         if let Some(child) =
             optional_element(unsafe { walker.GetFirstChildElementBuildCache(&element, &cache) })?
         {

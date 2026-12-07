@@ -12,6 +12,8 @@ fn main() {
 }
 
 fn run() -> Result<(), String> {
+    #[cfg(all(windows, feature = "semantic-hints"))]
+    clickless_platform::windows::hint_probe::verify_startup_dpi()?;
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args
         .iter()

@@ -7,7 +7,8 @@ use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GW_HWNDPREV, GWL_EXSTYLE, GetLayeredWindowAttributes, GetWindow, GetWindowLongW, GetWindowRect,
+    GA_ROOT, GW_HWNDPREV, GWL_EXSTYLE, GetAncestor, GetLayeredWindowAttributes, GetWindow,
+    GetWindowLongW, GetWindowRect,
     IsIconic, IsWindow, IsWindowVisible, LWA_ALPHA, WS_EX_LAYERED, WS_EX_TRANSPARENT,
 };
 
@@ -69,6 +70,11 @@ fn frame(hwnd: HWND) -> Result<Option<Rect>, String> {
 /// predecessor traversal with a visited set and hard cap instead; any
 /// invalid handle or incomplete enumeration discards the diagnostic.
 pub(super) fn above(target: HWND) -> Result<Vec<Rect>, String> {
+    let root = unsafe { GetAncestor(target, GA_ROOT) };
+    if root.is_null() {
+        return Err("Cannot resolve top-level occlusion root.".into());
+    }
+    let target = root;
     let mut seen = HashSet::new();
     seen.insert(target);
     let mut hwnd = target;

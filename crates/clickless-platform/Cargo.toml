@@ -15,6 +15,8 @@ semantic-hints = [
     "dep:windows",
     "windows/Win32_Foundation",
     "windows/Win32_System_Com",
+    "windows/Win32_System_Ole",
+    "windows/Win32_System_Variant",
     "windows/Win32_UI_Accessibility",
     "windows/Win32_UI_WindowsAndMessaging",
 ]

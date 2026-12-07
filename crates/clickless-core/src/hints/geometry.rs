@@ -75,6 +75,21 @@ pub fn place_badge_with_fallback(
     })
 }
 
+/// A provisional center of the largest visible monitor segment.
+/// No inferred point is authorization for a native action.
+pub fn provisional_center(
+    bounds: Rect,
+    window: Rect,
+    monitors: &[Rect],
+) -> Option<(i64, i64)> {
+    let clipped = intersection(bounds, window)?;
+    let segment = monitors
+        .iter()
+        .filter_map(|monitor| intersection(clipped, *monitor))
+        .max_by_key(|r| i128::from(r.width) * i128::from(r.height))?;
+    Some(segment.center())
+}
+
 /// Choose a non-overlapping label in the visible monitor. If no safe
 /// placement exists, report None instead of hiding a collision. Caller
 /// must present an explicit overflow or alternative selection path.
@@ -134,6 +149,15 @@ mod tests {
             visible_bounds(target, window, &[monitor], (-1930, 10)),
             None
         );
+    }
+
+    #[test]
+    fn provisional_center_is_on_a_real_monitor_not_in_gap() {
+        let bounds = Rect::new(-100, 0, 300, 100);
+        let monitors = [Rect::new(-100, 0, 100, 100), Rect::new(100, 0, 100, 100)];
+        let point = provisional_center(bounds, bounds, &monitors).unwrap();
+        assert!(monitors.iter().any(|r| r.contains(point.0, point.1)));
+        assert_eq!(provisional_center(bounds, bounds, &[]), None);
     }
 
     #[test]
