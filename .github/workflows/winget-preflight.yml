@@ -1,0 +1,53 @@
+name: WinGet submission preflight
+
+on:
+  pull_request:
+    paths:
+      - 'scripts/prepare_winget.py'
+      - 'scripts/test_prepare_winget.py'
+      - '.github/workflows/winget-preflight.yml'
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Published stable version without v prefix
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 scripts/test_prepare_winget.py
+  published-release:
+    if: github.event_name != 'pull_request'
+    needs: tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Generate from public stable release and validate
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.version || github.event.release.tag_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:VERSION -replace '^v',''
+          python scripts/prepare_winget.py $version --out winget-out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $directory = "winget-out/manifests/s/smresponsibilities/clickless/$version"
+          winget validate --manifest $directory
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-winget-manifests
+          path: winget-out/manifests
+          if-no-files-found: error
