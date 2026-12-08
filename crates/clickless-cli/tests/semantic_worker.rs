@@ -233,10 +233,9 @@ fn edge_virtual_controls_verify_and_unrelated_tie_is_rejected() {
         if let Ok(value) = std::fs::read_to_string(fixture.directory.join("oracle")) {
             break value;
         }
-        assert!(
-            fixture.process.try_wait().unwrap().is_none(),
-            "Edge oracle exited"
-        );
+        if let Some(status) = fixture.process.try_wait().unwrap() {
+            panic!("Edge oracle exited ({status}); see fixture stderr");
+        }
         assert!(Instant::now() < until, "Edge oracle did not publish nodes");
         std::thread::sleep(Duration::from_millis(50));
     };

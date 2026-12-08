@@ -13,8 +13,9 @@ use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT,
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetWindowRect, MSG, MoveWindow, PM_REMOVE,
-    PeekMessageW, RegisterClassW, SW_SHOWNOACTIVATE, ShowWindow, TranslateMessage, WM_GETOBJECT,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetWindowRect, MSG, MWMO_INPUTAVAILABLE,
+    MoveWindow, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, QS_ALLINPUT, RegisterClassW,
+    SW_SHOWNOACTIVATE, ShowWindow, TranslateMessage, WM_GETOBJECT,
     WNDCLASSW, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP,
     WS_VISIBLE,
 };
@@ -193,7 +194,11 @@ fn owner(
                 })();
                 let _ = moved.send(result);
             }
-            Err(mpsc::TryRecvError::Empty) => thread::sleep(Duration::from_millis(2)),
+            Err(mpsc::TryRecvError::Empty) => {
+                // Wake immediately for synchronous UIA window messages.
+                // Keep the two-millisecond command-channel polling bound.
+                unsafe { MsgWaitForMultipleObjectsEx(0, null(), 2, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
+            }
         }
     }
     Ok(())
@@ -267,7 +272,11 @@ pub fn hung_provider_recovery(executable: &Path) -> Result<(), String> {
     }
     match result {
         Err(error) if error == "Pipe operation timed out" || error == "Pipe read deadline" => {}
-        Err(error) => return Err(format!("Hung provider returned before IPC timeout: {error}")),
+        Err(error) => {
+            return Err(format!(
+                "Hung provider returned before IPC timeout: {error}"
+            ));
+        }
         Ok(_) => return Err("Hung provider unexpectedly returned a snapshot".into()),
     }
     witness.wait(started + Duration::from_secs(1))?;

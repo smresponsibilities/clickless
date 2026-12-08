@@ -98,7 +98,7 @@ $profile = Join-Path $Directory 'profile'
 <!doctype html>
 <html><head><title>$token</title><meta charset="utf-8">
 <style>body{font:20px Arial;margin:24px} button,input,a{display:inline-block;margin:16px;padding:12px} aside{height:160px;width:220px;overflow:auto;border:1px solid} main{height:180px;overflow:auto}</style>
-</head><body><button>Fixture action</button><a href="#target"><span><img alt="x" width="16" height="16" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7">Nested fixture link</span></a>
+</head><body><button>Fixture action</button><a href="#target" style="padding:0"><img alt="Nested fixture link" width="120" height="64" style="display:block;background:#a8b9ca" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"></a>
 <label>Protected fixture <input type="password" value="FakeSecret#99"></label>
 <div role="tab" aria-label="Tab Label" tabindex="0" style="position:relative;width:160px;height:52px"><button style="position:absolute;inset:0;margin:0">Close</button></div>
 <div style="position:relative;width:160px;height:52px"><button style="position:absolute;inset:0;margin:0">Sibling A</button><button style="position:absolute;inset:0;margin:0">Sibling B</button></div>
@@ -108,7 +108,7 @@ $profile = Join-Path $Directory 'profile'
 </body></html>
 "@ | Set-Content -LiteralPath $html -Encoding UTF8
 $url = ([uri]$html).AbsoluteUri
-$arguments = @('--force-renderer-accessibility', '--no-first-run', '--no-default-browser-check',
+$arguments = @('--force-renderer-accessibility', '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--disable-gpu',
     "--user-data-dir=`"$profile`"", '--window-size=1280,800', "`"$url`"")
 $launcher = Start-Process -FilePath $edge -ArgumentList $arguments -PassThru
 $window = [IntPtr]::Zero
@@ -182,7 +182,7 @@ try {
                     $hops++
                 }
                 if (-not $hit -or -not $hit.Equals($node) -or $hops -eq 0) {
-                    throw 'Fixture link did not expose a passive raw-view descendant'
+                    throw "Fixture link did not expose a passive raw-view descendant (hops=$hops)"
                 }
                 $records += "link_leaf $hops 0"
             }

@@ -13,7 +13,7 @@ use ::windows::Win32::System::Variant::{
     VARIANT, VT_ARRAY, VT_BOOL, VT_I4, VT_R8, VariantToDoubleArray,
 };
 use ::windows::Win32::UI::Accessibility::{
-    CUIAutomation8, IUIAutomation2, IUIAutomationElement, TreeScope_Element,
+    CUIAutomation8, IUIAutomation2, IUIAutomationElement, TreeScope_Children, TreeScope_Element,
     UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
     UIA_ClickablePointPropertyId, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId,
     UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_GroupControlTypeId,
@@ -30,7 +30,7 @@ use clickless_core::hints::snapshot::{
     SemanticRole, WindowIdentity as SnapshotWindow,
 };
 use clickless_core::hints::{MAX_TARGETS, Target};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 #[cfg(feature = "test-fixture-target")]
 #[doc(hidden)]
 pub mod fixture_validation;
@@ -525,9 +525,9 @@ impl ProbeSession {
         let automation = &self.automation;
         let cache = unsafe { automation.CreateCacheRequest() }
             .map_err(|_| "Cannot create UIA cache request")?;
-        // Element-only caching retains the bounded walker. No unrestricted
-        // subtree query, names, values, or patterns. Live references remain
-        // local to this apartment for traversal and strict hit testing.
+        // Cache only the root, then fetch direct children in batches.
+        // No subtree query, names, values, or patterns. Live references
+        // remain local to this apartment for strict hit testing.
         unsafe {
             cache
                 .SetTreeScope(TreeScope_Element)
@@ -548,28 +548,24 @@ impl ProbeSession {
         }
         let root = unsafe { automation.ElementFromHandleBuildCache(window, &cache) }
             .map_err(|_| "Cannot resolve foreground accessibility root")?;
-        let walker = unsafe { automation.ControlViewWalker() }
-            .map_err(|_| "Cannot resolve UIA control view")?;
-        // Stack entries visit one node and optionally its sibling. Never
-        // traverse the foreground root's siblings (other windows).
-        let mut stack = vec![(root, 0, false, Vec::<u64>::new())];
+        unsafe {
+            cache
+                .SetTreeScope(TreeScope_Children)
+                .map_err(|_| "Cannot configure UIA child cache scope")?;
+        }
+        // The default cache filter is the control view. Never enumerate
+        // the root's siblings, and never ask for an entire subtree.
+        let mut stack = vec![(root, 0, Vec::<u64>::new())];
         let mut visited = 0;
         let mut points = HashMap::new();
         let mut retained = HashMap::new();
         let mut found = 0;
-        while let Some((element, depth, sibling, ancestors)) = stack.pop() {
+        while let Some((element, depth, ancestors)) = stack.pop() {
             self.guard(window, started, revision)?;
             if visited >= MAX_NODES || depth > MAX_DEPTH {
                 return Err("UIA traversal limit reached; discarded scan.".into());
             }
             visited += 1;
-            if sibling
-                && let Some(next) = optional_element(unsafe {
-                    walker.GetNextSiblingElementBuildCache(&element, &cache)
-                })?
-            {
-                stack.push((next, depth, true, ancestors.clone()));
-            }
             // Unknown status never authorizes text collection. Structural
             // containers must remain traversable; known protected fields and
             // unknown text-bearing leaves are geometry-only and not descended.
@@ -614,12 +610,31 @@ impl ProbeSession {
             if status == Some(true) || (status.is_none() && text_bearing) {
                 continue;
             }
-            if let Some(child) = optional_element(unsafe {
-                walker.GetFirstChildElementBuildCache(&element, &cache)
-            })? {
-                let mut path = ancestors;
-                path.push(visited as u64);
-                stack.push((child, depth + 1, true, path));
+            // UIA does not offer a provider-side maximum child count.
+            // Reject excess fanout before materializing local stack entries;
+            // the existing supervisor deadline bounds blocked provider calls.
+            let parent = unsafe { element.BuildUpdatedCache(&cache) }
+                .map_err(|_| "UIA tree traversal failed")?;
+            self.guard(window, started, revision)?;
+            let children = match unsafe { parent.GetCachedChildren() } {
+                Ok(children) => children,
+                Err(error) if error == ::windows::core::Error::empty() => continue,
+                Err(_) => return Err("UIA tree traversal failed".into()),
+            };
+            let count = usize::try_from(
+                unsafe { children.Length() }.map_err(|_| "UIA tree traversal failed")?,
+            )
+            .map_err(|_| "UIA tree traversal failed")?;
+            if count > MAX_NODES - visited - stack.len() || (count > 0 && depth >= MAX_DEPTH) {
+                return Err("UIA traversal limit reached; discarded scan.".into());
+            }
+            let mut path = ancestors;
+            path.push(visited as u64);
+            for index in (0..count).rev() {
+                self.guard(window, started, revision)?;
+                let child = unsafe { children.GetElement(index as i32) }
+                    .map_err(|_| "UIA tree traversal failed")?;
+                stack.push((child, depth + 1, path.clone()));
             }
         }
         self.guard(window, started, revision)?;
@@ -637,7 +652,8 @@ impl ProbeSession {
             .filter_map(|group| clickless_core::hints::snapshot::resolve_point_conflict(&group))
             .collect();
         candidates.sort_unstable_by_key(|c| c.target.id);
-        retained.retain(|id, _| candidates.iter().any(|c| c.target.id == *id));
+        let accepted: HashSet<_> = candidates.iter().map(|c| c.target.id).collect();
+        retained.retain(|id, _| accepted.contains(id));
         let snapshot_window = SnapshotWindow {
             token: window.0 as usize as u64,
             process_id: identity.pid,
