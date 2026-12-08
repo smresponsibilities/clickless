@@ -34,6 +34,7 @@ use std::collections::{HashMap, HashSet};
 #[cfg(feature = "test-fixture-target")]
 #[doc(hidden)]
 pub mod fixture_validation;
+pub mod daemon_scope;
 mod foreground;
 mod integrity;
 mod occlusion;

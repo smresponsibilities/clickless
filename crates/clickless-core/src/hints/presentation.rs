@@ -57,7 +57,9 @@ fn badges(
     for hint in hints {
         let badge = monitors
             .iter()
-            .filter(|monitor| intersection(hint.target.bounds, **monitor) == Some(hint.target.bounds))
+            .filter(|monitor| {
+                intersection(hint.target.bounds, **monitor) == Some(hint.target.bounds)
+            })
             .find_map(|monitor| place_badge(hint.target.bounds, *monitor, BADGE_SIZE, &occupied));
         if let Some(rect) = badge {
             occupied.push(rect);
@@ -106,14 +108,22 @@ pub fn semantic_frame<'a>(
         if columns < 5 || monitor.height < 72 {
             return Err("Semantic display too small; use grid");
         }
-        // Reserve enough space for the worst case (all hints overflow).
-        let rows = (hints.len() as i64 + columns - 1) / columns;
-        let height = 36 * (rows + 1);
-        if height > monitor.height / 2 {
-            return Err("Semantic display crowded; use grid");
-        }
-        let panel = Rect::new(monitor.x, monitor.y, columns * 64, height);
-        (cells, direct, overflow) = badges(&hints, monitors, &[panel]);
+        // Grow only as needed. Every iteration reserves more rows, so
+        // even pathological layouts are bounded by MAX_TARGETS.
+        let mut rows = overflow.len().div_ceil(columns as usize);
+        let panel = loop {
+            let height = 36 * (rows as i64 + 1);
+            if height > monitor.height / 2 {
+                return Err("Semantic display crowded; use grid");
+            }
+            let panel = Rect::new(monitor.x, monitor.y, columns * 64, height);
+            (cells, direct, overflow) = badges(&hints, monitors, &[panel]);
+            let required = overflow.len().div_ceil(columns as usize);
+            if required <= rows {
+                break panel;
+            }
+            rows = required;
+        };
         let status = if hints.is_empty() {
             "no targets / esc"
         } else if partial {
@@ -146,7 +156,11 @@ pub fn semantic_frame<'a>(
         help: None,
     };
     let bounds = frame_bounds(&frame).ok_or("Empty semantic presentation")?;
-    if bounds.width.checked_mul(bounds.height).is_none_or(|n| n > MAX_PIXELS) {
+    if bounds
+        .width
+        .checked_mul(bounds.height)
+        .is_none_or(|n| n > MAX_PIXELS)
+    {
         return Err("Semantic surface too large; use grid");
     }
     Ok(SemanticFrame {
@@ -200,9 +214,11 @@ mod tests {
             );
         }
         for (i, cell) in presentation.frame().cells.iter().enumerate() {
-            assert!(presentation.frame().cells[i + 1..]
-                .iter()
-                .all(|other| intersection(cell.rect, other.rect).is_none()));
+            assert!(
+                presentation.frame().cells[i + 1..]
+                    .iter()
+                    .all(|other| intersection(cell.rect, other.rect).is_none())
+            );
         }
     }
 
