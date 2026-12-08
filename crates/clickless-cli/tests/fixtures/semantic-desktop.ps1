@@ -1,5 +1,5 @@
 param(
-    [Parameter(Mandatory=$true)][ValidateSet('native','edge','edge-virtual')][string]$Mode,
+    [Parameter(Mandatory=$true)][ValidateSet('native','edge','edge-virtual','edge-interaction')][string]$Mode,
     [Parameter(Mandatory=$true)][string]$Directory
 )
 $ErrorActionPreference = 'Stop'
@@ -107,10 +107,24 @@ $profile = Join-Path $Directory 'profile'
 <main id="target"><button onclick="this.style.marginLeft='50px'">Move fixture</button><div style="height:600px">Main scroll fixture</div></main>
 </body></html>
 "@ | Set-Content -LiteralPath $html -Encoding UTF8
+if ($Mode -eq 'edge-interaction') {
+    @"
+<!doctype html><html><head><meta charset="utf-8"><title>$token-clicks-0</title>
+<style>body{margin:0;background:white;font:18px Arial}button{position:absolute;left:100px;top:100px;width:240px;height:80px;background:#eee;color:#111}</style></head>
+<body><button id="target" onclick="document.title='$token-clicks-'+(++window.clicks)">Synthetic semantic target</button>
+<script>window.clicks=0;</script></body></html>
+"@ | Set-Content -LiteralPath $html -Encoding UTF8
+}
 $url = ([uri]$html).AbsoluteUri
 $arguments = @('--force-renderer-accessibility', '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--disable-gpu',
     "--user-data-dir=`"$profile`"", '--window-size=1280,800', "`"$url`"")
-$launcher = Start-Process -FilePath $edge -ArgumentList $arguments -PassThru
+$edgeArguments = $arguments
+if ($Mode -eq 'edge-interaction') {
+    $edgeArguments = @('--force-renderer-accessibility', '--no-first-run', '--no-default-browser-check',
+        '--disable-extensions', '--disable-gpu', "--user-data-dir=`"$profile`"",
+        '--window-position=40,40', '--window-size=720,520', "--app=`"$url`"")
+}
+$launcher = Start-Process -FilePath $edge -ArgumentList $edgeArguments -PassThru
 $window = [IntPtr]::Zero
 try {
     $end = [DateTime]::UtcNow.AddSeconds(30)
@@ -121,6 +135,38 @@ try {
     }
     if (-not (Test-Path -LiteralPath $ready)) {
         throw 'Edge fixture window missing'
+    }
+    if ($Mode -eq 'edge-interaction') {
+        Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase
+        $ae = [System.Windows.Automation.AutomationElement]
+        $root = $ae::FromHandle($window)
+        $name = New-Object System.Windows.Automation.PropertyCondition($ae::NameProperty, 'Synthetic semantic target')
+        $role = New-Object System.Windows.Automation.PropertyCondition($ae::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)
+        $condition = New-Object System.Windows.Automation.AndCondition($name, $role)
+        $end = [DateTime]::UtcNow.AddSeconds(10)
+        $target = $null
+        while ([DateTime]::UtcNow -lt $end) {
+            $target = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition)
+            if ($target) { break }
+            Start-Sleep -Milliseconds 200
+        }
+        if (-not $target) { throw 'Edge interaction oracle: synthetic button absent' }
+        $point = New-Object System.Windows.Point
+        if (-not $target.TryGetClickablePoint([ref]$point)) {
+            throw 'Edge interaction oracle: no provider clickable point'
+        }
+        $rect = $target.Current.BoundingRectangle
+        if (-not $rect.Contains($point)) { throw 'Edge oracle point outside button' }
+        @{
+            left = [int][Math]::Round($rect.Left)
+            top = [int][Math]::Round($rect.Top)
+            width = [int][Math]::Round($rect.Width)
+            height = [int][Math]::Round($rect.Height)
+            x = [int][Math]::Round($point.X, [MidpointRounding]::AwayFromZero)
+            y = [int][Math]::Round($point.Y, [MidpointRounding]::AwayFromZero)
+            title = "$token-clicks-0"
+        } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Directory 'oracle.json.tmp')
+        Move-Item -LiteralPath (Join-Path $Directory 'oracle.json.tmp') -Destination (Join-Path $Directory 'oracle.json') -Force
     }
     if ($Mode -eq 'edge-virtual') {
         # Independent read-only oracle over the isolated synthetic page only.

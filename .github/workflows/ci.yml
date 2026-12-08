@@ -78,6 +78,11 @@ jobs:
           cargo build -p clickless --no-default-features --features semantic-hints,test-fixture-target --locked
           if ($LASTEXITCODE -ne 0) { throw 'Semantic fixture build failed' }
           & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-interaction.ps1" -Executable "$env:GITHUB_WORKSPACE\target\debug\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence"
+      - name: Edge semantic hook interaction oracle
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-edge-interaction.ps1" -Executable "$env:GITHUB_WORKSPACE\target\debug\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence"
       - name: Retain Windows semantic interaction evidence
         if: runner.os == 'Windows' && always()
         uses: actions/upload-artifact@v4
