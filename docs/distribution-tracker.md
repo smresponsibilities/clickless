@@ -1,34 +1,36 @@
 # Distribution tracker
 
-Snapshot: 2026-12-04 IST. Refresh live state before taking action.
+Snapshot: 2026-12-08 IST. Historical research sections retain their original dates. Refresh live state before taking action.
 
 ## Already submitted — monitor, never duplicate
 
-| Repository | Submission | Snapshot |
-|---|---|---|
-| asimawdah/awesome-rust-apps | https://github.com/asimawdah/awesome-rust-apps/pull/3 | Open, mergeable |
-| jaywcjlove/awesome-rust-apps | https://github.com/jaywcjlove/awesome-rust-apps/pull/37 | Open, mergeable |
-| thechampagne/awesome-windows | https://github.com/thechampagne/awesome-windows/pull/206 | Open, mergeable |
-| Axorax/awesome-free-apps | https://github.com/Axorax/awesome-free-apps/pull/639 | Open, mergeable |
-| erikw/vim-keybindings-everywhere-the-ultimate-list | https://github.com/erikw/vim-keybindings-everywhere-the-ultimate-list/pull/116 | Open, mergeable |
-| lukeslp/awesome-accessibility | https://github.com/lukeslp/awesome-accessibility/issues/198 | Submitted |
-| Furthir/awesome-useful-projects | https://github.com/Furthir/awesome-useful-projects/issues/45 | Submitted |
+Verified 2026-12-08 IST through GitHub PR search: 10 external PRs, 3 merged, 7 open.
 
-No review comments or issue comments at snapshot. Do not ping maintainers merely to accelerate review.
+| Repository | Submission | Status |
+|---|---|---|
+| asimawdah/awesome-rust-apps | https://github.com/asimawdah/awesome-rust-apps/pull/3 | Open |
+| jaywcjlove/awesome-rust-apps | https://github.com/jaywcjlove/awesome-rust-apps/pull/37 | Merged Dec 5 |
+| thechampagne/awesome-windows | https://github.com/thechampagne/awesome-windows/pull/206 | Open |
+| Axorax/awesome-free-apps | https://github.com/Axorax/awesome-free-apps/pull/639 | Open |
+| erikw/vim-keybindings-everywhere-the-ultimate-list | https://github.com/erikw/vim-keybindings-everywhere-the-ultimate-list/pull/116 | Merged Dec 4 |
+| edo-zhou/awesome-gpui | https://github.com/edo-zhou/awesome-gpui/pull/12 | Merged Dec 7 |
+| zed-industries/awesome-gpui | https://github.com/zed-industries/awesome-gpui/pull/246 | Open |
+| opensource-observer/oss-directory | https://github.com/opensource-observer/oss-directory/pull/1850 | Open |
+| fithisux/awesome-windows-foss | https://github.com/fithisux/awesome-windows-foss/pull/34 | Open |
+| kritagyadubey/awesome-tools | https://github.com/kritagyadubey/awesome-tools/pull/132 | Open |
+
+Previously recorded suggestion issues: [awesome-accessibility #198](https://github.com/lukeslp/awesome-accessibility/issues/198), [awesome-useful-projects #45](https://github.com/Furthir/awesome-useful-projects/issues/45). Refresh issue state and review comments before acting. Do not ping maintainers merely to accelerate review.
 
 ## Directory queue — verify rules and fork access first
 
-| Priority | Target | Submission gate |
-|---|---|---|
-| 1 | https://github.com/zed-industries/awesome-gpui | projects.json, Apps / System Utilities; image optional; follow generation and validation instructions |
-| 2 | https://github.com/opensource-observer/oss-directory | Schema-valid project YAML, unique project name, verify artifact URLs and existing entries |
-| 3 | https://github.com/edo-zhou/awesome-gpui | GPUI applications; verify actual GPUI dependency/source and bilingual contribution format |
-| 4 | https://github.com/longbridge/gpui-kit-showcases | Real complete-window PNG screenshots, manifest and validation; do not fabricate media |
-| 5 | https://github.com/fithisux/awesome-windows-foss | Native Windows FOSS scope, SPDX labels, alphabetic order |
-| 6 | https://github.com/kritagyadubey/awesome-tools | Windows utilities; regenerate generated catalog and validate |
-| 7 | https://github.com/xlvisuals/awesome-windows | Check contribution format and active status |
+The five targets already submitted since Dec 4 are tracked above, not new leads.
 
-At snapshot no authorized forks for these seven were found. Ask for the correct upstream fork when necessary; never create a PR against the wrong fork network. No popularity threshold was found in the reviewed guidelines for the first, second, third, fifth, sixth and seventh targets; recheck before submission. Showcase requires real screenshots.
+| Target | Submission gate |
+|---|---|
+| https://github.com/longbridge/gpui-kit-showcases | Real complete-window PNG screenshots, manifest and validation; do not fabricate media |
+| https://github.com/xlvisuals/awesome-windows | Check contribution format, current activity, duplicate listings and eligibility |
+
+Verify current intake and authorized fork access before submitting. Do not reuse a historical eligibility result as current evidence.
 
 ## Additional GitHub distribution and contributor channels (2026-12-04)
 
@@ -57,18 +59,19 @@ Avoid Remade: no specific proprietary software reimplementation target demonstra
 
 Sources: [repository](https://github.com/smresponsibilities/clickless), [registry index](https://github.com/rust-lang/crates.io-index/blob/master/cl/ic/clickless), [releases](https://github.com/smresponsibilities/clickless/releases), [traffic dashboard (owner)](https://github.com/smresponsibilities/clickless/graphs/traffic). Record dated follow-up snapshots only when observed, keep unknown metrics null, and never treat source crate downloads as unique users or pending submissions as acceptance. Compare comparable intervals before claiming growth.
 
-## Release-dependent installation channels
+## Release-dependent installation channels — 2026-12-08
 
-Release PR https://github.com/smresponsibilities/clickless/pull/7 is open. Current head at snapshot: 91449587873e6b8973d7194f07517c896471621e. CI runs https://github.com/smresponsibilities/clickless/actions/runs/47206912560 and https://github.com/smresponsibilities/clickless/actions/runs/47206924513 were in progress. Prior main and old branch failures are not current-head failures. No public release assets observed. Do not use fabricated hashes, workflow artifact URLs or unpublished drafts as public package downloads.
+[PR #7](https://github.com/smresponsibilities/clickless/pull/7) merged at 2373e5564fe8e5003711e0194d09ea02f496e1b1; [CI run 48071941313](https://github.com/smresponsibilities/clickless/actions/runs/48071941313) passed all six jobs. Workspace version 0.1.3. Public publication is not implied by merging.
 
-- WinGet: verify actual public Windows ZIP, SHA-256, nested executable paths, manifest schema and installer behavior.
-- Personal Scoop bucket: test install/uninstall; upstream Extras requires separate eligibility and package request.
-- Personal Homebrew tap: real public source/app archive checksums; verify formula/cask and document ad-hoc signing.
-- Chocolatey: maintain own package source; upstream chocolatey-community repository generally does not accept new package sources.
-- Cargo: verify published versions and ordered workspace publication; do not assume workspace version equals registry version.
-- cargo-binstall: confirm supported archive layout and actual installation.
-- Nixpkgs, AUR, Flathub, Snapcraft: conditional, validate package and native input permissions; do not claim Wayland support from an X11 build.
-- Homebrew core/cask upstream: check current eligibility and signing requirements before opening submissions.
+[PR #11](https://github.com/smresponsibilities/clickless/pull/11) is open against main. [Prepublication run 48083983221](https://github.com/smresponsibilities/clickless/actions/runs/48083983221) verified actual Scoop install, native settings-window screenshot and uninstall; Linux Homebrew running and macOS queued at snapshot. [Windows evidence](https://github.com/smresponsibilities/clickless/actions/runs/48083983221/artifacts/16176729027). These are private runner-local recipe tests, not catalog acceptance or public package availability.
+
+- WinGet: native fixture preflight passed in #7; public stable installation and catalog acceptance outstanding.
+- Scoop and Homebrew: candidate generation, exact release checksums, ABI checks, package-manager and installed-desktop gates in #11. Destination probe and read-only update planner detect duplicate proposals and downgrades. Actual public release checks and package submission outstanding.
+- Cargo: verify registry version and publish dependency crates first; no automatic publication implied.
+- cargo-binstall, AUR, Nix, Chocolatey, Flathub and Snap: separate eligibility, packaging and native runtime gates. Do not claim Wayland support from an X11 build.
+- Never use private CI artifact URLs as public package downloads.
+
+Latest observed automated metrics from [run 48079295338](https://github.com/smresponsibilities/clickless/actions/runs/48079295338): 20 crate downloads, 0 GitHub binary release downloads. Raw counts include repeat/CI downloads; not unique users. Historical Dec 4 baseline above is retained for comparison.
 
 ## Other discovery routes
 
@@ -92,7 +95,7 @@ Scope: https://mouseless.click/ and https://github.com/cymian/mouseless (735 sta
 | ReaderFunded | https://readerfunded.com/site/mouseless.click | Assess scope/reader-funded model before any request; no evidence Clickless qualifies. |
 | Hacker News | https://news.ycombinator.com/item?id=48383667 ; https://news.ycombinator.com/item?id=42396336 | Demand evidence only: observed 601 points/248 comments and 271 points/120 comments respectively. Owner may independently consider a genuine Show HN after usable release; agents must not post/comment/vote. |
 | Reddit | https://www.reddit.com/r/ErgoMechKeyboards/comments/1q58yl6/mouseless_mouse_control_with_keyboard/ ; https://www.reddit.com/r/accessibility/comments/1pfubc0/if_computer_mouse_usage_is_an_issue_for_you_i/ ; https://www.reddit.com/r/MouselessApp/ | Read-only research of feature gaps and public community rules. No competitor-thread promotion, unsolicited contact or automated posts. |
-| Official download / releases | https://mouseless.click/docs/getting_started.html ; https://github.com/cymian/mouseless/releases | Competitor offers Windows installer/portable ZIP, macOS DMG, Linux Flatpak route. Clickless PR #7 first; verify own artifacts/native operation before claiming parity. |
+| Official download / releases | https://mouseless.click/docs/getting_started.html ; https://github.com/cymian/mouseless/releases | Competitor offers Windows installer/portable ZIP, macOS DMG, Linux Flatpak route. Verify own published packages and native operation before claiming parity. |
 
 Repeat competitor-link discovery across exact domain, canonical repository and known peers (warpd, mousemaster, keynav, Shortcat, Homerow, Scoot, Neru, Stochos). Prioritize independent directories with actual peer listing and explicit contribution rules. Deduplicate existing PRs/issues and downstream indexes. Do not solicit users in competitors' issue trackers or replace/remove competitor listings. Measure accepted listings and actual installs independently, not competitor traffic as Clickless adoption.
 
