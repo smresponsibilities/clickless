@@ -225,7 +225,7 @@ impl Runtime {
 
     fn show(&mut self, frame: &SemanticFrame) -> Result<(), String> {
         if self.overlay.is_none() {
-            self.overlay = Some(WindowsOverlay::new()?);
+            self.overlay = Some(WindowsOverlay::new_semantic()?);
         }
         let result = self.overlay.as_mut().unwrap().show_semantic(frame);
         if result.is_err() {
@@ -473,7 +473,7 @@ impl Runtime {
                 }
                 // Exactly one existing absolute pointer move. No click,
                 // invocation, inferred center, retry or automatic next mode.
-                out.move_abs(point.0, point.1)?;
+                out.move_abs_physical(point.0, point.1)?;
                 self.stop();
                 Ok(())
             }

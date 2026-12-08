@@ -104,9 +104,18 @@ unsafe impl Send for WindowsOverlay {}
 
 impl WindowsOverlay {
     pub fn new() -> Result<Self, String> {
+        Self::new_named("Clickless grid overlay")
+    }
+
+    #[cfg(feature = "semantic-hints")]
+    pub fn new_semantic() -> Result<Self, String> {
+        Self::new_named("Clickless semantic overlay")
+    }
+
+    fn new_named(title: &str) -> Result<Self, String> {
         register_class()?;
         let class_name = wide(CLASS_NAME);
-        let title = wide("Clickless grid overlay");
+        let title = wide(title);
         let hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_LAYERED
