@@ -625,8 +625,7 @@ impl ProbeSession {
                     break;
                 }
                 found += 1;
-                if self.fixture.is_none() && candidate.point_origin == PointOrigin::InferredCenter
-                {
+                if self.fixture.is_none() && candidate.point_origin == PointOrigin::InferredCenter {
                     if live_point_budget == 0 {
                         truncated = true;
                     } else {
