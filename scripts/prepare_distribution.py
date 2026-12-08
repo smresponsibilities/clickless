@@ -3,9 +3,10 @@
 import argparse
 import hashlib
 import json
+import os
+import subprocess
 import re
 import tarfile
-import urllib.error
 import zipfile
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
@@ -158,6 +159,15 @@ end
 
 
 def list_releases():
+    # Authenticated GitHub API calls avoid shared hosted-runner rate limits.
+    # Never attach the token to archive or crates.io requests.
+    if os.environ.get("GH_TOKEN"):
+        pages = json.loads(subprocess.check_output(
+            ["gh", "api", "--paginate", "--slurp", f"repos/{REPO}/releases?per_page=100"],
+            timeout=120))
+        if not isinstance(pages, list) or any(not isinstance(p, list) for p in pages):
+            raise ValueError("Invalid GitHub release pages")
+        return [r for page in pages for r in page]
     result = []
     for page in range(1, 101):
         batch = json.loads(read_url(f"{API}/releases?per_page=100&page={page}"))

@@ -41,6 +41,8 @@ jobs:
       - name: Test existing Windows manifest generator
         run: python scripts/test_prepare_winget.py
       - name: Generate from actual public release if available
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: python scripts/prepare_distribution.py --out distribution-out
       - name: Check Ruby syntax and manifest JSON
         run: |
@@ -65,6 +67,8 @@ jobs:
         with:
           python-version: '3.12'
       - run: python scripts/download_metrics.py
+        env:
+          GH_TOKEN: ${{ github.token }}
       - uses: actions/upload-artifact@v4
         with:
           name: clickless-download-metrics
