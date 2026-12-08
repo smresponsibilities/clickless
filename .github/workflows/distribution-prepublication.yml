@@ -8,6 +8,7 @@ on:
       - 'scripts/serve_prepublication.py'
       - 'scripts/prepare_distribution.py'
       - 'scripts/ci_package_linux_desktop.sh'
+      - 'scripts/install_ci_linux_desktop_deps.sh'
   workflow_dispatch:
     inputs:
       source_run:
@@ -39,7 +40,7 @@ jobs:
           - os: macos-latest
             archive: Clickless-macos.zip
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 40
     env:
       HOMEBREW_NO_AUTO_UPDATE: '1'
       HOMEBREW_NO_ANALYTICS: '1'
@@ -64,8 +65,7 @@ jobs:
       - name: Install Linux runtime and private desktop dependencies
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y xdotool x11-utils imagemagick openbox xcompmgr dbus-x11 python3-pil libgl1-mesa-dri mesa-vulkan-drivers xfce4-panel libglib2.0-bin python3-evdev acl xvfb xauth libasound2t64 libfontconfig1 libxkbcommon-x11-0 libxcb-shape0 libxcb-xfixes0 libxcb-render0 libxcb-randr0 libxcb-keysyms1 libegl1 libvulkan1
+          bash scripts/install_ci_linux_desktop_deps.sh
           test -x /home/linuxbrew/.linuxbrew/bin/brew
           echo /home/linuxbrew/.linuxbrew/bin >> "$GITHUB_PATH"
       - name: Install real archive via Homebrew and capture native evidence

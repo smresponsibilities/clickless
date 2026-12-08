@@ -11,6 +11,7 @@ on:
       - 'scripts/verify_distribution_bundle.py'
       - 'scripts/plan_distribution_update.py'
       - 'scripts/ci_package_linux_desktop.sh'
+      - 'scripts/install_ci_linux_desktop_deps.sh'
       - 'scripts/ci_virtual_keyboard.py'
       - 'scripts/capture_unix_desktop.py'
       - 'scripts/capture_windows_desktop.ps1'
@@ -46,6 +47,7 @@ jobs:
       - name: Check Linux package fixture script and host ELF audit
         run: |
           bash -n scripts/ci_package_linux_desktop.sh
+          bash -n scripts/install_ci_linux_desktop_deps.sh
           mkdir -p "$RUNNER_TEMP/abi-fixture"
           printf '#include <stdio.h>\nint main(void) { puts("ABI fixture"); return 0; }\n' > "$RUNNER_TEMP/abi-fixture/main.c"
           cc "$RUNNER_TEMP/abi-fixture/main.c" -o "$RUNNER_TEMP/abi-fixture/clickless"
@@ -237,8 +239,7 @@ jobs:
       - name: Install Linux runtime and private desktop prerequisites
         if: needs.candidates.outputs.version != '' && runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y xdotool x11-utils imagemagick openbox xcompmgr dbus-x11 python3-pil libgl1-mesa-dri mesa-vulkan-drivers xfce4-panel libglib2.0-bin python3-evdev acl xvfb xauth libasound2t64 libfontconfig1 libxkbcommon-x11-0 libxcb-shape0 libxcb-xfixes0 libxcb-render0 libxcb-randr0 libxcb-keysyms1 libegl1 libvulkan1
+          bash scripts/install_ci_linux_desktop_deps.sh
       - name: Install and launch the exact Homebrew package
         if: needs.candidates.outputs.version != ''
         env:
