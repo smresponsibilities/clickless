@@ -170,6 +170,28 @@ pub fn semantic_frame<'a>(
     })
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum SemanticStatus {
+    Scanning,
+    Empty,
+    Unavailable,
+}
+
+/// Status-only frames contain no selectable target.
+pub fn status_frame(
+    monitors: &[Rect],
+    status: SemanticStatus,
+) -> Result<SemanticFrame, &'static str> {
+    let mut frame = semantic_frame(std::iter::empty(), monitors, false)?;
+    frame.frame.cells[0].label = match status {
+        SemanticStatus::Scanning => "scanning / esc",
+        SemanticStatus::Empty => "no targets / esc",
+        SemanticStatus::Unavailable => "unavailable / esc",
+    }
+    .into();
+    Ok(frame)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

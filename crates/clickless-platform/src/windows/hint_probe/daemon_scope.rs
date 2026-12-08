@@ -7,8 +7,7 @@ use ::windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use clickless_core::grid::Rect;
 use clickless_core::hints::lifecycle::Scope;
 use clickless_core::hints::snapshot::{
-    CoordinateSpace, DiscoverySnapshot, PointOrigin, SelectionToken,
-    WindowIdentity as WorkerWindow,
+    CoordinateSpace, DiscoverySnapshot, PointOrigin, SelectionToken, WindowIdentity as WorkerWindow,
 };
 use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::System::StationsAndDesktops::{
@@ -83,6 +82,7 @@ impl DaemonWatch {
         let bounds = window_bounds(window)?;
         let displays = displays();
         if displays.is_empty()
+            || identity.pid == std::process::id()
             || identity.creation == 0
             || self.watch.revision()? != local_revision
             || unsafe { GetForegroundWindow() } != window
@@ -176,6 +176,22 @@ impl DaemonWatch {
 }
 
 impl DaemonScope {
+    pub fn controller_scope(&self, epoch: u64) -> Scope {
+        Scope {
+            worker_epoch: epoch,
+            window: WorkerWindow {
+                token: self.hwnd as u64,
+                process_id: self.identity.pid,
+                process_creation: self.identity.creation,
+                revision: self.local_revision,
+            },
+        }
+    }
+
+    pub fn monitor_rects(&self) -> Vec<Rect> {
+        self.displays.iter().map(|display| display.rect).collect()
+    }
+
     fn matches_worker(&self, window: WorkerWindow) -> bool {
         window.token == self.hwnd as u64
             && window.process_id == self.identity.pid

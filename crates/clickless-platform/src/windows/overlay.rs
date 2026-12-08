@@ -163,9 +163,7 @@ impl WindowsOverlay {
         let result = self.render(frame.frame());
         self.theme = previous;
         result?;
-        if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(self.hwnd) }
-            == 0
-        {
+        if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(self.hwnd) } == 0 {
             return Err("Semantic overlay did not become visible".into());
         }
         Ok(())
@@ -176,9 +174,7 @@ impl WindowsOverlay {
     #[cfg(feature = "semantic-hints")]
     pub fn hide_semantic(&mut self) -> Result<(), String> {
         self.hide()?;
-        if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(self.hwnd) }
-            != 0
-        {
+        if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(self.hwnd) } != 0 {
             return Err("Semantic overlay is still visible".into());
         }
         Ok(())

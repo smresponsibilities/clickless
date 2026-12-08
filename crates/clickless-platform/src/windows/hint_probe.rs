@@ -31,10 +31,10 @@ use clickless_core::hints::snapshot::{
 };
 use clickless_core::hints::{MAX_TARGETS, Target};
 use std::collections::{HashMap, HashSet};
+pub mod daemon_scope;
 #[cfg(feature = "test-fixture-target")]
 #[doc(hidden)]
 pub mod fixture_validation;
-pub mod daemon_scope;
 mod foreground;
 mod integrity;
 mod occlusion;
