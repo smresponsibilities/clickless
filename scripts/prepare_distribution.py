@@ -123,6 +123,19 @@ def validate_unix(path, mac, version=None):
                     raise ValueError(f"Missing executable: {name}")
 
 
+def audit_linux_archive(path, root):
+    from audit_linux_abi import inspect
+    root.mkdir()
+    with tarfile.open(path, "r:gz") as archive:
+        members = {normalized(m.name): m for m in archive.getmembers()}
+        for name in BIN:
+            member = members[name]
+            with archive.extractfile(member) as source:
+                target = root / name
+                target.write_bytes(source.read())
+            inspect(target)
+
+
 def render(version, hashes):
     if not STABLE.fullmatch("v" + version) or set(hashes) != set(NAMES):
         raise ValueError("Invalid package version or hash set")
@@ -213,6 +226,7 @@ def list_releases():
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--version")
+    p.add_argument("--audit-linux", action="store_true", help="Enforce Ubuntu 24.04 ELF ABI before generating candidates")
     p.add_argument("--out", type=Path, required=True)
     a = p.parse_args()
     if a.out.exists() or a.out.is_symlink():
@@ -245,6 +259,8 @@ def main():
                 verify_archive(path, sum_data.decode(), asset)
             else:
                 validate_unix(path, name == NAMES[2], version)
+                if name == NAMES[1] and a.audit_linux:
+                    audit_linux_archive(path, Path(tmp) / "elf-audit")
     files = render(version, sums)
     # Stage the complete bundle before making any candidates visible.
     a.out.parent.mkdir(parents=True, exist_ok=True)

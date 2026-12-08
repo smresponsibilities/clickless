@@ -12,6 +12,8 @@ from pathlib import Path
 import unittest
 import prepare_distribution as distribution
 from download_metrics import summarize
+from audit_linux_abi import inspect
+from verify_distribution_bundle import verify
 from prepare_distribution import assets, verify_bytes, parse_sums, render, normalized, validate_unix, NAMES, REPO
 
 class DistributionTests(unittest.TestCase):
@@ -124,6 +126,13 @@ class DistributionTests(unittest.TestCase):
             second = {p.relative_to(b): p.read_bytes() for p in b.rglob("*") if p.is_file()}
             self.assertEqual(first, second)
             self.assertEqual(len(first), 5)
+            verify(a, "0.1.3")
+            with self.assertRaises(ValueError):
+                verify(a, "0.1.4")
+            manifest = b / "scoop/bucket/clickless.json"
+            manifest.write_text("{}")
+            with self.assertRaises(ValueError):
+                verify(b, "0.1.3")
             proof = json.loads((a/"provenance.json").read_text())
             for name, digest in proof["candidate_sha256"].items():
                 self.assertEqual(hashlib.sha256((a/name).read_bytes()).hexdigest(), digest)
@@ -188,6 +197,32 @@ class DistributionTests(unittest.TestCase):
             self.run_fixture([old, new], {**old_blobs, **new_blobs},
                              out, "--version", "0.1.9")
             self.assertEqual((out/"version.txt").read_text().strip(), "0.1.9")
+
+    def test_linux_abi_ceiling(self):
+        import subprocess
+        text = ("Class: ELF64\nMachine: Advanced Micro Devices X86-64\n"
+                "[Requesting program interpreter: /lib64/ld-linux-x86-64.so.2]\n"
+                "Name: GLIBC_2.39\n")
+        with patch("audit_linux_abi.subprocess.run", return_value=subprocess.CompletedProcess([], 0, text, "")):
+            inspect(Path("fixture"))
+        for bad in (text.replace("2.39", "2.43"), text + "Name: GLIBC_PRIVATE\n",
+                    text + "(RUNPATH)\n"):
+            with patch("audit_linux_abi.subprocess.run", return_value=subprocess.CompletedProcess([], 0, bad, "")):
+                with self.assertRaises(ValueError):
+                    inspect(Path("fixture"))
+
+    def test_pipeline_abi_gate(self):
+        release, blobs = self.fixture()
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)/"out"
+            with patch("audit_linux_abi.inspect", side_effect=ValueError("incompatible glibc")) as check:
+                with self.assertRaisesRegex(ValueError, "incompatible glibc"):
+                    self.run_fixture([release], blobs, out, "--audit-linux")
+                check.assert_called_once()
+            self.assertFalse(out.exists())
+            with patch("audit_linux_abi.inspect") as check:
+                self.run_fixture([release], blobs, out, "--audit-linux")
+                self.assertEqual(check.call_count, 3)
 
     def test_metrics(self):
         release, _ = self.fixture()

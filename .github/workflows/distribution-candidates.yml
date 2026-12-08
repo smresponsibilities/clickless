@@ -7,6 +7,13 @@ on:
       - 'scripts/prepare_distribution.py'
       - 'scripts/test_prepare_distribution.py'
       - 'scripts/download_metrics.py'
+      - 'scripts/audit_linux_abi.py'
+      - 'scripts/verify_distribution_bundle.py'
+      - 'scripts/ci_package_linux_desktop.sh'
+      - 'scripts/ci_virtual_keyboard.py'
+      - 'scripts/capture_unix_desktop.py'
+      - 'scripts/capture_windows_desktop.ps1'
+      - 'scripts/with_ci_desktop.sh'
       - 'scripts/prepare_winget.py'
       - '.github/workflows/distribution-candidates.yml'
   release:
@@ -35,6 +42,8 @@ jobs:
         with:
           python-version: '3.12'
       - run: python scripts/test_prepare_distribution.py
+      - name: Check Linux package fixture script
+        run: bash -n scripts/ci_package_linux_desktop.sh
       - name: Validate synthetic package syntax (never publish)
         run: |
           PYTHONPATH=scripts python - <<'PY'
@@ -72,7 +81,7 @@ jobs:
         run: |
           args=()
           if [ -n "$REQUESTED" ]; then args+=(--version "${REQUESTED#v}"); fi
-          python scripts/prepare_distribution.py "${args[@]}" --out distribution-out
+          python scripts/prepare_distribution.py "${args[@]}" --audit-linux --out distribution-out
           if [ -f distribution-out/version.txt ]; then
             echo "version=$(cat distribution-out/version.txt)" >> "$GITHUB_OUTPUT"
           fi
@@ -81,7 +90,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           if [ -d distribution-out ]; then
-            python scripts/prepare_distribution.py --version "$(cat distribution-out/version.txt)" --out distribution-repeat
+            python scripts/prepare_distribution.py --version "$(cat distribution-out/version.txt)" --audit-linux --out distribution-repeat
             diff -r distribution-out distribution-repeat
           else
             echo "No public stable release; independent real-package repeat is not applicable."
@@ -207,13 +216,147 @@ jobs:
           print("Native Homebrew resolved the expected package version")
           PY
           if [ -n "$VERSION" ]; then
+            python scripts/verify_distribution_bundle.py verified "$VERSION"
             brew fetch "--$kind" "$package"
           else
             echo "Fixture metadata only; no synthetic package fetched or installed."
           fi
+      - name: Install and launch the exact Homebrew package
+        if: needs.candidates.outputs.version != ''
+        env:
+          VERSION: ${{ needs.candidates.outputs.version }}
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/brew-desktop"
+          mkdir -p "$evidence"
+          if [ "$(uname -s)" = Linux ]; then
+            kind=formula
+            package=clickless-ci/candidates/clickless-linux
+          else
+            kind=cask
+            package=clickless-ci/candidates/clickless
+          fi
+          trap 'brew uninstall "--$kind" "$package" || true' EXIT
+          brew install "--$kind" "$package"
+          if [ "$kind" = formula ]; then
+            brew test "$package"
+            bin="$(brew --prefix "$package")/bin"
+            for name in clickless clicklessctl clickless-settings; do
+              test -x "$bin/$name"
+              ldd "$bin/$name" > "$evidence/$name.ldd" 2>&1
+              if grep -q 'not found' "$evidence/$name.ldd"; then cat "$evidence/$name.ldd"; exit 1; fi
+            done
+            bash scripts/ci_package_linux_desktop.sh "$bin" "$evidence"
+          else
+            bin="/Applications/Clickless.app/Contents/MacOS"
+            codesign --verify --deep --strict /Applications/Clickless.app
+            for name in Clickless clicklessctl clickless-settings; do
+              test -x "$bin/$name"
+              lipo "$bin/$name" -verify_arch arm64 x86_64
+            done
+            python -m venv "$RUNNER_TEMP/brew-gui-venv"
+            "$RUNNER_TEMP/brew-gui-venv/bin/pip" install Pillow==12.0.0
+            "$RUNNER_TEMP/brew-gui-venv/bin/python" scripts/capture_unix_desktop.py --app clickless --bin-dir "$bin" --out "$evidence" --allow-unavailable-macos
+          fi
+          test "$("$bin/clicklessctl" --version)" = "clickless $VERSION"
+          brew uninstall "--$kind" "$package"
+          trap - EXIT
+          if [ "$kind" = cask ]; then test ! -e /Applications/Clickless.app; fi
+          for name in clickless clicklessctl clickless-settings; do
+            test ! -e "$(brew --prefix)/bin/$name"
+          done
+          python - "$evidence/desktop-evidence.json" <<'PY'
+          import json, sys
+          from pathlib import Path
+          report = json.loads(Path(sys.argv[1]).read_text())
+          if report["status"] != "passed":
+              raise SystemExit("Installed desktop not certified: " + str(report))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always() && needs.candidates.outputs.version != ''
+        with:
+          name: homebrew-installed-desktop-${{ runner.os }}
+          path: ${{ runner.temp }}/brew-desktop
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: homebrew-native-${{ runner.os }}
           path: ${{ runner.temp }}/brew-info.json
           if-no-files-found: warn
+
+  scoop-installed:
+    needs: candidates
+    if: needs.candidates.outputs.version != ''
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: distribution-candidates
+          path: verified
+      - name: Verify candidate provenance before installation
+        env:
+          VERSION: ${{ needs.candidates.outputs.version }}
+        run: python scripts/verify_distribution_bundle.py verified "$env:VERSION"
+      - name: Install official Windows App SDK runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path $env:RUNNER_TEMP 'WindowsAppRuntimeInstall-x64.exe'
+          Invoke-WebRequest 'https://aka.ms/windowsappsdk/2.0/latest/windowsappruntimeinstall-x64.exe' -OutFile $installer
+          $signature = Get-AuthenticodeSignature -LiteralPath $installer
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'Microsoft Corporation') { throw 'Invalid Windows App SDK installer signature' }
+          $p = Start-Process -FilePath $installer -ArgumentList '--quiet' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Windows App SDK install failed: $($p.ExitCode)" }
+      - name: Install, verify and remove Scoop package
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.candidates.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:SCOOP = Join-Path $env:RUNNER_TEMP 'clickless-scoop'
+          $evidence = Join-Path $env:RUNNER_TEMP 'scoop-desktop'
+          New-Item -ItemType Directory -Force -Path $evidence | Out-Null
+          $installer = Join-Path $env:RUNNER_TEMP 'scoop-install.ps1'
+          Invoke-WebRequest 'https://raw.githubusercontent.com/ScoopInstaller/Install/e983215f03f87e63e341337fe106fb5fc9c35bd1/install.ps1' -OutFile $installer
+          & $installer -ScoopDir $env:SCOOP -RunAsAdmin
+          if ($LASTEXITCODE -ne 0) { throw 'Scoop bootstrap failed' }
+          $root = Join-Path $env:SCOOP 'apps/scoop/current'
+          git -C $root rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Scoop revision unavailable' }
+          $scoop = Join-Path $root 'bin/scoop.ps1'
+          try {
+            & $scoop install (Resolve-Path verified/scoop/bucket/clickless.json).Path
+            if ($LASTEXITCODE -ne 0) { throw 'Scoop install failed' }
+            $installed = Join-Path $env:SCOOP "apps/clickless/$env:VERSION"
+            foreach ($name in @('clickless','clicklessctl','clickless-settings')) {
+              if (!(Test-Path -LiteralPath (Join-Path $installed "$name.exe") -PathType Leaf)) { throw "Missing installed $name" }
+              if (!(Test-Path -LiteralPath (Join-Path $env:SCOOP "shims/$name.exe") -PathType Leaf)) { throw "Missing Scoop shim $name" }
+            }
+            $actual = (& (Join-Path $installed 'clicklessctl.exe') --version | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0 -or $actual -ne "clickless $env:VERSION") { throw "Wrong installed version: $actual" }
+            & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/capture_windows_desktop.ps1 -App clickless -InstallDir $installed -OutputDir $evidence
+            if ($LASTEXITCODE -ne 0) { throw 'Installed Scoop desktop failed' }
+          } finally {
+            if (Test-Path (Join-Path $env:SCOOP 'apps/clickless/current')) {
+              & $scoop uninstall clickless
+              if ($LASTEXITCODE -ne 0) { throw 'Scoop uninstall failed' }
+            }
+          }
+          if (Test-Path (Join-Path $env:SCOOP 'apps/clickless/current')) { throw 'Scoop installation remains' }
+          foreach ($name in @('clickless','clicklessctl','clickless-settings')) {
+            if (Test-Path (Join-Path $env:SCOOP "shims/$name.exe")) { throw "Scoop shim remains: $name" }
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: scoop-installed-desktop
+          path: ${{ runner.temp }}/scoop-desktop
+          if-no-files-found: error
