@@ -25,6 +25,19 @@ jobs:
         with:
           python-version: '3.12'
       - run: python scripts/test_prepare_distribution.py
+      - name: Validate synthetic package syntax (never publish)
+        run: |
+          PYTHONPATH=scripts python - <<'PY'
+          import hashlib, pathlib
+          from prepare_distribution import render, NAMES
+          for name, content in render("0.0.0", {n: hashlib.sha256(n.encode()).hexdigest() for n in NAMES}).items():
+              p = pathlib.Path("/tmp/clickless-fixture") / name
+              p.parent.mkdir(parents=True, exist_ok=True)
+              p.write_text(content)
+          PY
+          ruby -c /tmp/clickless-fixture/homebrew/Casks/clickless.rb
+          ruby -c /tmp/clickless-fixture/homebrew/Formula/clickless-linux.rb
+          python -m json.tool /tmp/clickless-fixture/scoop/bucket/clickless.json >/dev/null
       - name: Test existing Windows manifest generator
         run: python scripts/test_prepare_winget.py
       - name: Generate from actual public release if available
@@ -41,3 +54,20 @@ jobs:
           name: distribution-candidates
           path: distribution-out
           if-no-files-found: ignore
+
+  download-metrics:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python scripts/download_metrics.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clickless-download-metrics
+          path: clickless-download-metrics.json
+          if-no-files-found: error
+          retention-days: 90

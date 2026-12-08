@@ -1,7 +1,12 @@
 import hashlib
 import json
+import io
+import tarfile
+import tempfile
+import zipfile
+from pathlib import Path
 import unittest
-from prepare_distribution import assets, verify_bytes, parse_sums, render, normalized, NAMES, REPO
+from prepare_distribution import assets, verify_bytes, parse_sums, render, normalized, validate_unix, NAMES, REPO
 
 class DistributionTests(unittest.TestCase):
     def setUp(self):
@@ -50,6 +55,32 @@ class DistributionTests(unittest.TestCase):
         for name in ("../test", "/test", "a\\b"):
             with self.assertRaises(ValueError):
                 normalized(name)
+
+    def test_archive_layout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            linux = Path(tmp) / "linux.tar.gz"
+            mac = Path(tmp) / "mac.zip"
+            with tarfile.open(linux, "w:gz") as tar:
+                for name in ("clickless", "clicklessctl", "clickless-settings"):
+                    item = tarfile.TarInfo("./" + name)
+                    item.mode = 0o755
+                    item.size = 1
+                    tar.addfile(item, io.BytesIO(b"x"))
+            validate_unix(linux, False)
+            with tarfile.open(linux, "w:gz") as tar:
+                item = tarfile.TarInfo("../escape")
+                tar.addfile(item)
+            with self.assertRaises(ValueError):
+                validate_unix(linux, False)
+            with zipfile.ZipFile(mac, "w") as z:
+                for name in ("Contents/Info.plist", "Contents/MacOS/Clickless",
+                             "Contents/MacOS/clicklessctl", "Contents/MacOS/clickless-settings"):
+                    z.writestr("Clickless.app/" + name, "fixture")
+            validate_unix(mac, True)
+            with zipfile.ZipFile(mac, "a") as z:
+                z.writestr("../escape", "fixture")
+            with self.assertRaises(ValueError):
+                validate_unix(mac, True)
 
 if __name__ == "__main__":
     unittest.main()
