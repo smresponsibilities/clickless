@@ -1,0 +1,18 @@
+# WinGet submission checklist
+
+Target package: `smresponsibilities.clickless`, display name Clickless.
+
+This is preparation, not an existing catalog entry. Do not claim WinGet installation works until the upstream PR is merged and the live catalog is tested.
+
+1. Merge the release engineering PR after native acceptance and security review. Publish a stable versioned release only after the release approval gate; never replace existing assets.
+2. Generate manifests with `python scripts/prepare_winget.py <version> --out winget-out` or the WinGet preflight workflow after publication. The generator requires a public non-prerelease tag, exact archive layout, AMD64 PE32+ binaries, and matching published SHA256SUMS and GitHub asset metadata.
+3. Review the dependencies. The candidate PE report confirms the VC++ Redistributable; the framework-dependent WinUI route warrants the Windows App Runtime 2 dependency. Verify the current dependency IDs and native UI path on a clean Windows machine; do not infer deployment success from a developer runner.
+4. Run `winget validate --manifest <generated-directory>` and locally install the manifest in Windows Sandbox or a disposable VM (Microsoft's manifest testing procedure). Verify all three aliases, real desktop UI, uninstall, and upgrade. Retain screenshots and logs; do not use expiring Actions artifacts as InstallerUrl.
+5. Check upstream for duplicate package IDs and open PRs. Branch from current microsoft/winget-pkgs master on the existing fork. Submit only the three generated manifest files with a concise, truthful description. Do not assert passing checks before they run.
+6. After approval and catalog propagation, verify `winget install --id smresponsibilities.clickless -e` and `winget install clickless` before updating installation docs.
+
+References:
+- https://github.com/microsoft/winget-pkgs/pull/487350 (accepted DIYPets submission and dependency correction)
+- https://learn.microsoft.com/en-us/windows/package-manager/package/repository
+- https://learn.microsoft.com/en-us/windows/apps/windows-app-sdk/deploy-unpackaged-apps
+- https://github.com/microsoft/winget-pkgs/pull/483906 (Windows App Runtime 2 package)

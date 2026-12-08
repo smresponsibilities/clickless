@@ -2,11 +2,7 @@
 $ErrorActionPreference = 'Stop'
 Push-Location (Split-Path $PSScriptRoot -Parent)
 try {
-    $packages = @(
-        'clickless-core', 'clickless-backend-api', 'clickless-config', 'clickless-ui',
-        'clickless-output-enigo', 'clickless-linux', 'clickless-macos',
-        'clickless-windows', 'clickless'
-    )
+    $packages = @('clickless-core', 'clickless-platform', 'clickless')
     $metadataJson = & cargo.exe metadata --no-deps --format-version 1
     if ($LASTEXITCODE -ne 0) { throw 'Cannot read package versions' }
     $metadata = $metadataJson | ConvertFrom-Json

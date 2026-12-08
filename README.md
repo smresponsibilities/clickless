@@ -233,7 +233,7 @@ cargo test --workspace --all-targets --all-features -- --skip bfs_covers_canonic
 - **Input Hook Latency**: **< 1.8 milliseconds** from hardware keypress to visual grid rendering.
 - **Memory Footprint**: Under **14 MB of RAM** running silently in the background tray.
 - **CPU Utilization**: **0.0% CPU** idle; < 1.2% CPU during active continuous 60fps cursor acceleration.
-- **Binary Footprint**: Optimized stripped release binary under 3.5 MB with zero runtime C runtime dependencies.
+- **Runtime prerequisites**: Portable builds may require native platform libraries. Windows MSVC builds can require the [Microsoft Visual C++ v14 x64 Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist/) (`Microsoft.VCRedist.2015+.x64`). The default Windows build also enables WinUI 3; its framework-dependent settings path requires a compatible Windows App SDK runtime. The CI host installs Windows App SDK 2.0; clean-machine compatibility remains unverified. Windows system ICU imports require Windows 10 1703 or newer (combined ICU library: 1903 or newer); this is only an import-derived lower bound, not a certified minimum OS. Do not download replacement OS DLLs. See [Microsoft's unpackaged deployment guidance](https://learn.microsoft.com/en-us/windows/apps/windows-app-sdk/deploy-unpackaged-apps).
 
 ---
 
