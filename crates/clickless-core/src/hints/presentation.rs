@@ -1,0 +1,217 @@
+//! Semantic badge presentation. Geometry only: never a pointer destination.
+use super::geometry::{intersection, place_badge};
+use super::{Hint, MAX_TARGETS};
+use crate::backend::overlay::frame_bounds;
+use crate::grid::{OverlayCell, OverlayFrame, Rect};
+
+const MAX_PIXELS: i64 = 16_777_216;
+const BADGE_SIZE: (i64, i64) = (64, 36);
+
+/// A label in the overflow list is not an actionable badge. The runtime
+/// must narrow the prefix until its target has a directly visible badge.
+#[derive(Debug)]
+pub struct SemanticFrame {
+    frame: OverlayFrame,
+    direct: Vec<u64>,
+    overflow: Vec<String>,
+}
+
+impl SemanticFrame {
+    pub fn frame(&self) -> &OverlayFrame {
+        &self.frame
+    }
+
+    pub fn directly_visible(&self, target_id: u64) -> bool {
+        self.direct.contains(&target_id)
+    }
+
+    pub fn overflow(&self) -> &[String] {
+        &self.overflow
+    }
+}
+
+fn valid_monitor(rect: Rect) -> bool {
+    rect.width > 0
+        && rect.height > 0
+        && i32::try_from(rect.x).is_ok()
+        && i32::try_from(rect.y).is_ok()
+        && rect
+            .x
+            .checked_add(rect.width)
+            .is_some_and(|x| i32::try_from(x).is_ok())
+        && rect
+            .y
+            .checked_add(rect.height)
+            .is_some_and(|y| i32::try_from(y).is_ok())
+}
+
+fn badges(
+    hints: &[&Hint],
+    monitors: &[Rect],
+    reserved: &[Rect],
+) -> (Vec<OverlayCell>, Vec<u64>, Vec<String>) {
+    let mut occupied = reserved.to_vec();
+    let mut cells = Vec::new();
+    let mut direct = Vec::new();
+    let mut overflow = Vec::new();
+    for hint in hints {
+        let badge = monitors
+            .iter()
+            .filter(|monitor| intersection(hint.target.bounds, **monitor) == Some(hint.target.bounds))
+            .find_map(|monitor| place_badge(hint.target.bounds, *monitor, BADGE_SIZE, &occupied));
+        if let Some(rect) = badge {
+            occupied.push(rect);
+            cells.push(OverlayCell {
+                rect,
+                label: hint.label.clone(),
+            });
+            direct.push(hint.target.id);
+        } else {
+            overflow.push(hint.label.clone());
+        }
+    }
+    (cells, direct, overflow)
+}
+
+/// Use the existing badge placement and rasterizer. A crowded presentation
+/// gets an explicit overflow strip, not stacked or silently dropped labels.
+/// No frame is returned if every visible label cannot be represented.
+pub fn semantic_frame<'a>(
+    hints: impl Iterator<Item = &'a Hint>,
+    monitors: &[Rect],
+    partial: bool,
+) -> Result<SemanticFrame, &'static str> {
+    if monitors.is_empty() || monitors.len() > 64 || !monitors.iter().copied().all(valid_monitor) {
+        return Err("Semantic display unavailable");
+    }
+    let hints: Vec<_> = hints.take(MAX_TARGETS + 1).collect();
+    if hints.len() > MAX_TARGETS
+        || hints.iter().any(|hint| {
+            hint.label.is_empty()
+                || hint.label.len() > 3
+                || !hint.label.bytes().all(|key| super::ALPHABET.contains(&key))
+                || !monitors.iter().any(|monitor| {
+                    intersection(hint.target.bounds, *monitor) == Some(hint.target.bounds)
+                })
+        })
+    {
+        return Err("Invalid semantic presentation");
+    }
+    let (mut cells, mut direct, mut overflow) = badges(&hints, monitors, &[]);
+    if !overflow.is_empty() || partial || hints.is_empty() {
+        // A stable status strip on a real monitor. Reserve it before badge
+        // placement so no text can cover a directly selectable badge.
+        let monitor = monitors[0];
+        let columns = (monitor.width / 64).min(12);
+        if columns < 5 || monitor.height < 72 {
+            return Err("Semantic display too small; use grid");
+        }
+        // Reserve enough space for the worst case (all hints overflow).
+        let rows = (hints.len() as i64 + columns - 1) / columns;
+        let height = 36 * (rows + 1);
+        if height > monitor.height / 2 {
+            return Err("Semantic display crowded; use grid");
+        }
+        let panel = Rect::new(monitor.x, monitor.y, columns * 64, height);
+        (cells, direct, overflow) = badges(&hints, monitors, &[panel]);
+        let status = if hints.is_empty() {
+            "no targets / esc"
+        } else if partial {
+            "partial / esc"
+        } else {
+            "crowded / esc"
+        };
+        cells.push(OverlayCell {
+            rect: Rect::new(panel.x, panel.y, panel.width, 36),
+            label: status.into(),
+        });
+        for (i, label) in overflow.iter().enumerate() {
+            let i = i as i64;
+            cells.push(OverlayCell {
+                rect: Rect::new(
+                    panel.x + (i % columns) * 64,
+                    panel.y + (i / columns + 1) * 36,
+                    64,
+                    36,
+                ),
+                label: label.clone(),
+            });
+        }
+    }
+    let frame = OverlayFrame {
+        level: 1,
+        cells,
+        highlight: None,
+        pointer: None,
+        help: None,
+    };
+    let bounds = frame_bounds(&frame).ok_or("Empty semantic presentation")?;
+    if bounds.width.checked_mul(bounds.height).is_none_or(|n| n > MAX_PIXELS) {
+        return Err("Semantic surface too large; use grid");
+    }
+    Ok(SemanticFrame {
+        frame,
+        direct,
+        overflow,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hints::{HintSession, Target};
+
+    #[test]
+    fn negative_monitor_origin_and_no_pointer_marker() {
+        let monitor = Rect::new(-1280, -200, 1280, 720);
+        let session = HintSession::new(
+            1,
+            vec![Target {
+                id: 42,
+                bounds: Rect::new(-1000, 10, 100, 30),
+            }],
+        )
+        .unwrap();
+        let presentation = semantic_frame(session.visible(), &[monitor], false).unwrap();
+        assert!(presentation.directly_visible(42));
+        assert!(presentation.overflow().is_empty());
+        assert!(presentation.frame().pointer.is_none());
+        assert_eq!(presentation.frame().cells[0].label, "a");
+        let rect = presentation.frame().cells[0].rect;
+        assert_eq!(intersection(rect, monitor), Some(rect));
+    }
+
+    #[test]
+    fn crowded_labels_are_explicit_and_not_directly_selectable() {
+        let monitor = Rect::new(0, 0, 1280, 720);
+        let targets = (0..24)
+            .map(|id| Target {
+                id,
+                bounds: Rect::new(500, 300, 20, 20),
+            })
+            .collect();
+        let session = HintSession::new(1, targets).unwrap();
+        let presentation = semantic_frame(session.visible(), &[monitor], false).unwrap();
+        assert!(!presentation.overflow().is_empty());
+        for hint in session.visible() {
+            assert_eq!(
+                presentation.directly_visible(hint.target.id),
+                !presentation.overflow().contains(&hint.label)
+            );
+        }
+        for (i, cell) in presentation.frame().cells.iter().enumerate() {
+            assert!(presentation.frame().cells[i + 1..]
+                .iter()
+                .all(|other| intersection(cell.rect, other.rect).is_none()));
+        }
+    }
+
+    #[test]
+    fn empty_partial_and_unusable_displays_have_explicit_outcomes() {
+        let monitor = Rect::new(0, 0, 1280, 720);
+        let empty = semantic_frame(std::iter::empty(), &[monitor], false).unwrap();
+        assert_eq!(empty.frame().cells[0].label, "no targets / esc");
+        assert!(semantic_frame(std::iter::empty(), &[], false).is_err());
+        assert!(semantic_frame(std::iter::empty(), &[Rect::new(0, 0, 20, 20)], false).is_err());
+    }
+}

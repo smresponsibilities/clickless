@@ -10,6 +10,7 @@ pub mod allocator;
 pub mod geometry;
 pub mod key_ownership;
 pub mod lifecycle;
+pub mod presentation;
 pub mod snapshot;
 pub mod wire;
 
