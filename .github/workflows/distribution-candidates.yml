@@ -14,11 +14,19 @@ on:
   schedule:
     - cron: '41 5 * * *'
   workflow_dispatch:
+    inputs:
+      version:
+        description: Public stable version without v (blank selects latest)
+        required: false
+        type: string
 permissions:
   contents: read
 jobs:
   candidates:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.generate.outputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -40,12 +48,34 @@ jobs:
           ruby -c /tmp/clickless-fixture/homebrew/Casks/clickless.rb
           ruby -c /tmp/clickless-fixture/homebrew/Formula/clickless-linux.rb
           python -m json.tool /tmp/clickless-fixture/scoop/bucket/clickless.json >/dev/null
+      - name: Validate Scoop manifest with pinned upstream schema
+        run: |
+          python -m pip install jsonschema==4.23.0
+          curl --fail --silent --show-error --location --retry 3 --max-time 60 https://raw.githubusercontent.com/ScoopInstaller/Scoop/fdd8f6a77e42e9650a53b0a6f033b92f263e6dc5/schema.json -o "$RUNNER_TEMP/scoop-schema.json"
+          python - "$RUNNER_TEMP/scoop-schema.json" /tmp/clickless-fixture/scoop/bucket/clickless.json <<'PY'
+          import json, sys
+          from pathlib import Path
+          from jsonschema import Draft7Validator
+          schema, manifest = [json.loads(Path(p).read_text()) for p in sys.argv[1:]]
+          Draft7Validator.check_schema(schema)
+          Draft7Validator(schema).validate(manifest)
+          print("Official Scoop manifest schema passed")
+          PY
       - name: Test existing Windows manifest generator
         run: python scripts/test_prepare_winget.py
-      - name: Generate from actual public release if available
+      - name: Generate from exact published release if available
+        id: generate
+        if: github.event_name != 'release' || !github.event.release.prerelease
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python scripts/prepare_distribution.py --out distribution-out
+          REQUESTED: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.version }}
+        run: |
+          args=()
+          if [ -n "$REQUESTED" ]; then args+=(--version "${REQUESTED#v}"); fi
+          python scripts/prepare_distribution.py "${args[@]}" --out distribution-out
+          if [ -f distribution-out/version.txt ]; then
+            echo "version=$(cat distribution-out/version.txt)" >> "$GITHUB_OUTPUT"
+          fi
       - name: Repeat public dry run and compare candidates
         env:
           GH_TOKEN: ${{ github.token }}
@@ -62,12 +92,14 @@ jobs:
             ruby -c distribution-out/homebrew/Casks/clickless.rb
             ruby -c distribution-out/homebrew/Formula/clickless-linux.rb
             python -m json.tool distribution-out/scoop/bucket/clickless.json >/dev/null
+            python -m jsonschema -i distribution-out/scoop/bucket/clickless.json "$RUNNER_TEMP/scoop-schema.json"
           fi
       - uses: actions/upload-artifact@v4
+        if: steps.generate.outputs.version != ''
         with:
           name: distribution-candidates
           path: distribution-out
-          if-no-files-found: ignore
+          if-no-files-found: error
 
   download-metrics:
     runs-on: ubuntu-24.04
@@ -87,3 +119,101 @@ jobs:
           path: clickless-download-metrics.json
           if-no-files-found: error
           retention-days: 90
+
+  homebrew-native:
+    name: Homebrew native definitions (${{ matrix.os }})
+    needs: candidates
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_ANALYTICS: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Locate native Homebrew
+        run: |
+          set -euo pipefail
+          if [ "$(uname -s)" = Linux ]; then
+            test -x /home/linuxbrew/.linuxbrew/bin/brew
+            echo /home/linuxbrew/.linuxbrew/bin >> "$GITHUB_PATH"
+          else
+            command -v brew
+          fi
+      - uses: actions/download-artifact@v4
+        if: needs.candidates.outputs.version != ''
+        with:
+          name: distribution-candidates
+          path: verified
+      - name: Load candidate definitions through native Homebrew
+        env:
+          VERSION: ${{ needs.candidates.outputs.version }}
+        run: |
+          set -euo pipefail
+          brew --version
+          root="$RUNNER_TEMP/clickless-local-tap"
+          mkdir -p "$root"
+          if [ -n "$VERSION" ]; then
+            cp -R verified/homebrew/. "$root/"
+          else
+            PYTHONPATH=scripts python - "$root" <<'PY'
+          import hashlib, sys
+          from pathlib import Path
+          from prepare_distribution import render, NAMES
+          root = Path(sys.argv[1])
+          for name, content in render("0.0.0", {n: hashlib.sha256(n.encode()).hexdigest() for n in NAMES}).items():
+              if name.startswith("homebrew/"):
+                  p = root / name.removeprefix("homebrew/")
+                  p.parent.mkdir(parents=True, exist_ok=True)
+                  p.write_text(content)
+          PY
+          fi
+          git -C "$root" init -q
+          git -C "$root" add .
+          git -C "$root" -c user.name=CI -c user.email=ci@example.invalid commit -qm "Local validation tap"
+          brew tap clickless-ci/candidates "$root"
+          if [ "$(uname -s)" = Linux ]; then
+            kind=formula
+            package=clickless-ci/candidates/clickless-linux
+          else
+            kind=cask
+            package=clickless-ci/candidates/clickless
+          fi
+          if brew help trust >/dev/null 2>&1; then
+            brew trust "--$kind" "$package"
+          fi
+          brew info "--$kind" --json=v2 "$package" > "$RUNNER_TEMP/brew-info.json"
+          python - "$RUNNER_TEMP/brew-info.json" "$kind" "${VERSION:-0.0.0}" <<'PY'
+          import json, sys
+          from pathlib import Path
+          info = json.loads(Path(sys.argv[1]).read_text())
+          if sys.argv[2] == "formula":
+              entries = info["formulae"]
+              assert len(entries) == 1
+              assert entries[0]["versions"]["stable"] == sys.argv[3]
+          else:
+              entries = info["casks"]
+              assert len(entries) == 1
+              assert entries[0]["version"] == sys.argv[3]
+          print("Native Homebrew resolved the expected package version")
+          PY
+          if [ -n "$VERSION" ]; then
+            brew fetch "--$kind" "$package"
+          else
+            echo "Fixture metadata only; no synthetic package fetched or installed."
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: homebrew-native-${{ runner.os }}
+          path: ${{ runner.temp }}/brew-info.json
+          if-no-files-found: warn

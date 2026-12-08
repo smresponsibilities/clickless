@@ -24,7 +24,7 @@ STABLE = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+\Z")
 
 
 def stable(release):
-    return (STABLE.fullmatch(release.get("tag_name", "")) and
+    return bool(STABLE.fullmatch(release.get("tag_name", "")) and
             release.get("draft") is False and release.get("prerelease") is False
             and release.get("published_at"))
 
@@ -148,6 +148,8 @@ def render(version, hashes):
   desc "Keyboard-driven pointer controller"
   homepage "{HOME}"
 
+  depends_on macos: ">= :big_sur"
+
   app "Clickless.app"
   binary "#{{appdir}}/Clickless.app/Contents/MacOS/Clickless", target: "clickless"
   binary "#{{appdir}}/Clickless.app/Contents/MacOS/clicklessctl"
@@ -174,7 +176,7 @@ end
   end
 
   test do
-    assert_match "clickless", shell_output("#{{bin}}/clicklessctl --version")
+    assert_match "clickless {version}", shell_output("#{{bin}}/clicklessctl --version")
   end
 
   def caveats

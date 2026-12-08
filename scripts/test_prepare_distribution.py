@@ -26,6 +26,8 @@ class DistributionTests(unittest.TestCase):
         self.assertIn(self.hashes[NAMES[1]], files["homebrew/Formula/clickless-linux.rb"])
         self.assertIn(self.hashes[NAMES[2]], files["homebrew/Casks/clickless.rb"])
         self.assertNotIn("xattr", files["homebrew/Casks/clickless.rb"])
+        self.assertIn('depends_on macos: ">= :big_sur"', files["homebrew/Casks/clickless.rb"])
+        self.assertIn("clickless 0.1.3", files["homebrew/Formula/clickless-linux.rb"])
 
     def test_bad_version_hash(self):
         for version in ("../1", "0.1.3-rc1"):
@@ -177,6 +179,15 @@ class DistributionTests(unittest.TestCase):
                 z.writestr(entry, "../../escape")
             with self.assertRaises(ValueError):
                 validate_unix(mac, True)
+
+    def test_explicit_release_not_latest(self):
+        old, old_blobs = self.fixture("0.1.9")
+        new, new_blobs = self.fixture("0.1.10")
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)/"out"
+            self.run_fixture([old, new], {**old_blobs, **new_blobs},
+                             out, "--version", "0.1.9")
+            self.assertEqual((out/"version.txt").read_text().strip(), "0.1.9")
 
     def test_metrics(self):
         release, _ = self.fixture()
