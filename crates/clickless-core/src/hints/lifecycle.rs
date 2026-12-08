@@ -384,13 +384,8 @@ mod tests {
         let mut c = Controller::default();
         for (start, verified) in [(0, false), (4, true)] {
             let r = c.begin(SCOPE, start, 10, 100).unwrap();
-            c.accept(
-                r,
-                SCOPE,
-                start + 1,
-                snapshot(r, SCOPE).with_truncated(true),
-            )
-            .unwrap();
+            c.accept(r, SCOPE, start + 1, snapshot(r, SCOPE).with_truncated(true))
+                .unwrap();
             assert!(c.snapshot().unwrap().truncated());
             assert!(matches!(
                 c.press('a', SCOPE, start + 2),
