@@ -68,6 +68,9 @@ jobs:
           fi
       - name: Check clickless-platform without default features
         run: cargo check -p clickless-platform --no-default-features
+      - name: Early Windows semantic compile gate
+        if: runner.os == 'Windows'
+        run: cargo check -p clickless-platform --no-default-features --features semantic-hints,test-fixture-target --locked
       - name: Check signing orchestration fixtures
         if: runner.os != 'Windows'
         shell: bash

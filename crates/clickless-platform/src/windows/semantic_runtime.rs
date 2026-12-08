@@ -173,6 +173,7 @@ pub(super) struct Runtime {
     retired: Option<JoinHandle<()>>,
     epoch: u64,
     status_until: Option<Instant>,
+    activation_stamp: Option<(usize, u64)>,
     #[cfg(feature = "test-fixture-target")]
     fixture_input: Option<(usize, usize)>,
 }
@@ -197,6 +198,7 @@ impl Runtime {
             retired: None,
             epoch: 0,
             status_until: None,
+            activation_stamp: None,
             #[cfg(feature = "test-fixture-target")]
             fixture_input,
         }))
@@ -221,12 +223,12 @@ impl Runtime {
             && !self.fixture_input.is_some_and(|(hwnd, nonce)| {
                 key.flags & 2 == 0
                     && key.dwExtraInfo == nonce
-                    && unsafe {
-                        windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow()
-                    } as usize
+                    && unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }
+                        as usize
                         == hwnd
             });
-        self.capture.key(
+        let was_active = self.capture.active;
+        let outcome = self.capture.key(
             HookKey {
                 id: PhysicalKeyId::from_windows(scan, key.flags & 1 != 0, key.vkCode),
                 vk: key.vkCode,
@@ -236,7 +238,16 @@ impl Runtime {
             allowed,
             self.session.is_none() && self.retired.is_none() && self.status_until.is_none(),
             modifiers,
-        )
+        );
+        if !was_active && self.capture.active {
+            // Record native foreground identity at key time, not after
+            // a later message-loop drain may have changed focus.
+            self.activation_stamp = self.watch.activation_stamp().ok();
+            if self.activation_stamp.is_none() {
+                self.capture.cancel();
+            }
+        }
+        outcome
     }
 
     pub(super) fn request_cancel(&mut self) {
@@ -285,6 +296,7 @@ impl Runtime {
         self.capture.cancel();
         self.capture.cancelled = false;
         self.controller.cancel();
+        self.activation_stamp = None;
         self.status_until = None;
         self.retire();
         let _ = self.hide();
@@ -302,6 +314,9 @@ impl Runtime {
     fn start(&mut self, clock: Instant) -> Result<(), String> {
         let started = Instant::now();
         let local = self.watch.capture()?;
+        if self.activation_stamp.take() != Some(local.activation_stamp()) {
+            return Err("Foreground changed since semantic activation".into());
+        }
         #[cfg(feature = "test-fixture-target")]
         if self
             .fixture_input
@@ -550,7 +565,12 @@ impl Runtime {
                 }
             }
         }
-        while let Some(intent) = self.capture.queue.pop_front() {
+        // Multiple key intents received before a presentation boundary
+        // cannot select a label from a not-yet-presented narrowed frame.
+        if self.capture.queue.len() > 1 {
+            return Err("Semantic input arrived before presentation".into());
+        }
+        if let Some(intent) = self.capture.queue.pop_front() {
             if intent == Intent::Activate {
                 self.start(clock)?;
             } else {

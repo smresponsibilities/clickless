@@ -780,6 +780,18 @@ impl ProbeSession {
         {
             return Err("Native element geometry, identity or visibility changed".into());
         }
+        if token.candidate.point_origin == PointOrigin::ProviderPoint {
+            // A live hit at the old point is not sufficient if the provider's
+            // actionable point has changed since discovery. Do not substitute
+            // a newly reported point: it was not the selected evidence.
+            let current = unsafe {
+                element.GetCurrentPropertyValueEx(UIA_ClickablePointPropertyId, true)
+            }
+            .map_err(|_| "Native clickable point unavailable")?;
+            if decode_point(&current) != Some((x, y)) {
+                return Err("Native clickable point changed".into());
+            }
+        }
         // Native HWND hit test also works for virtual DOM descendants whose
         // UIA CurrentNativeWindowHandle is zero.
         let hit_window = unsafe {

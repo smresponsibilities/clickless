@@ -64,6 +64,16 @@ impl DaemonWatch {
         })
     }
 
+    /// Bounded hook-time witness: no COM, process queries or IPC.
+    pub fn activation_stamp(&self) -> Result<(usize, u64), String> {
+        let revision = self.watch.revision()?;
+        let hwnd = unsafe { GetForegroundWindow() }.0 as usize;
+        if hwnd == 0 || self.watch.revision()? != revision {
+            return Err("Foreground activation unavailable".into());
+        }
+        Ok((hwnd, revision))
+    }
+
     /// Capture before requesting discovery, then independently recapture
     /// when a reply is received and immediately before output.
     pub fn capture(&self) -> Result<DaemonScope, String> {
@@ -183,6 +193,10 @@ impl DaemonWatch {
 }
 
 impl DaemonScope {
+    pub fn activation_stamp(&self) -> (usize, u64) {
+        (self.hwnd, self.local_revision)
+    }
+
     pub fn controller_scope(&self, epoch: u64) -> Scope {
         Scope {
             worker_epoch: epoch,
