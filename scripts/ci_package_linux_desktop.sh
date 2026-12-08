@@ -3,8 +3,6 @@
 set -euo pipefail
 bin="$(realpath "$1")"
 evidence="$(realpath "$2")"
-sudo apt-get update
-sudo apt-get install -y xdotool x11-utils imagemagick openbox xcompmgr dbus-x11 python3-pil libgl1-mesa-dri mesa-vulkan-drivers xfce4-panel libglib2.0-bin python3-evdev acl xvfb xauth libasound2t64 libfontconfig1 libxkbcommon-x11-0 libxcb-shape0 libxcb-xfixes0 libxcb-render0 libxcb-randr0 libxcb-keysyms1 libegl1 libvulkan1
 if [[ ! -c /dev/uinput ]]; then sudo modprobe uinput; fi
 test -c /dev/uinput
 fixture=$(mktemp -d)

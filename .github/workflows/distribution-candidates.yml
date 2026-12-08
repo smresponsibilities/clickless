@@ -42,8 +42,15 @@ jobs:
         with:
           python-version: '3.12'
       - run: python scripts/test_prepare_distribution.py
-      - name: Check Linux package fixture script
-        run: bash -n scripts/ci_package_linux_desktop.sh
+      - name: Check Linux package fixture script and host ELF audit
+        run: |
+          bash -n scripts/ci_package_linux_desktop.sh
+          mkdir -p "$RUNNER_TEMP/abi-fixture"
+          printf '#include <stdio.h>\nint main(void) { puts("ABI fixture"); return 0; }\n' > "$RUNNER_TEMP/abi-fixture/main.c"
+          cc "$RUNNER_TEMP/abi-fixture/main.c" -o "$RUNNER_TEMP/abi-fixture/clickless"
+          cp "$RUNNER_TEMP/abi-fixture/clickless" "$RUNNER_TEMP/abi-fixture/clicklessctl"
+          cp "$RUNNER_TEMP/abi-fixture/clickless" "$RUNNER_TEMP/abi-fixture/clickless-settings"
+          python scripts/audit_linux_abi.py "$RUNNER_TEMP/abi-fixture"/{clickless,clicklessctl,clickless-settings}
       - name: Validate synthetic package syntax (never publish)
         run: |
           PYTHONPATH=scripts python - <<'PY'
@@ -221,6 +228,11 @@ jobs:
           else
             echo "Fixture metadata only; no synthetic package fetched or installed."
           fi
+      - name: Install Linux runtime and private desktop prerequisites
+        if: needs.candidates.outputs.version != '' && runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xdotool x11-utils imagemagick openbox xcompmgr dbus-x11 python3-pil libgl1-mesa-dri mesa-vulkan-drivers xfce4-panel libglib2.0-bin python3-evdev acl xvfb xauth libasound2t64 libfontconfig1 libxkbcommon-x11-0 libxcb-shape0 libxcb-xfixes0 libxcb-render0 libxcb-randr0 libxcb-keysyms1 libegl1 libvulkan1
       - name: Install and launch the exact Homebrew package
         if: needs.candidates.outputs.version != ''
         env:
@@ -287,7 +299,6 @@ jobs:
 
   scoop-installed:
     needs: candidates
-    if: needs.candidates.outputs.version != ''
     runs-on: windows-latest
     timeout-minutes: 25
     steps:
@@ -298,14 +309,17 @@ jobs:
         with:
           python-version: '3.12'
       - uses: actions/download-artifact@v4
+        if: needs.candidates.outputs.version != ''
         with:
           name: distribution-candidates
           path: verified
       - name: Verify candidate provenance before installation
+        if: needs.candidates.outputs.version != ''
         env:
           VERSION: ${{ needs.candidates.outputs.version }}
         run: python scripts/verify_distribution_bundle.py verified "$env:VERSION"
       - name: Install official Windows App SDK runtime
+        if: needs.candidates.outputs.version != ''
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -315,23 +329,35 @@ jobs:
           if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'Microsoft Corporation') { throw 'Invalid Windows App SDK installer signature' }
           $p = Start-Process -FilePath $installer -ArgumentList '--quiet' -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Windows App SDK install failed: $($p.ExitCode)" }
-      - name: Install, verify and remove Scoop package
+      - name: Bootstrap Scoop in isolated runner directory
         shell: pwsh
-        env:
-          VERSION: ${{ needs.candidates.outputs.version }}
         run: |
           $ErrorActionPreference = 'Stop'
           $env:SCOOP = Join-Path $env:RUNNER_TEMP 'clickless-scoop'
-          $evidence = Join-Path $env:RUNNER_TEMP 'scoop-desktop'
-          New-Item -ItemType Directory -Force -Path $evidence | Out-Null
+          if (Test-Path $env:SCOOP) { throw 'Scoop test root must be fresh' }
           $installer = Join-Path $env:RUNNER_TEMP 'scoop-install.ps1'
           Invoke-WebRequest 'https://raw.githubusercontent.com/ScoopInstaller/Install/e983215f03f87e63e341337fe106fb5fc9c35bd1/install.ps1' -OutFile $installer
           & $installer -ScoopDir $env:SCOOP -RunAsAdmin
           if ($LASTEXITCODE -ne 0) { throw 'Scoop bootstrap failed' }
           $root = Join-Path $env:SCOOP 'apps/scoop/current'
-          git -C $root rev-parse HEAD
-          if ($LASTEXITCODE -ne 0) { throw 'Scoop revision unavailable' }
+          $revision = (git -C $root rev-parse HEAD | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $revision -notmatch '^[a-f0-9]{40}$') { throw 'Scoop revision unavailable' }
           $scoop = Join-Path $root 'bin/scoop.ps1'
+          & $scoop --version
+          if ($LASTEXITCODE -ne 0) { throw 'Native Scoop version probe failed' }
+          "SCOOP=$env:SCOOP" >> $env:GITHUB_ENV
+          "CLICKLESS_SCOOP_SCRIPT=$scoop" >> $env:GITHUB_ENV
+          "Scoop bootstrap verified at $revision" | Tee-Object -FilePath "$env:RUNNER_TEMP/scoop-bootstrap.txt"
+      - name: Install, verify and remove Scoop package
+        if: needs.candidates.outputs.version != ''
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.candidates.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $scoop = $env:CLICKLESS_SCOOP_SCRIPT
+          $evidence = Join-Path $env:RUNNER_TEMP 'scoop-desktop'
+          New-Item -ItemType Directory -Force -Path $evidence | Out-Null
           try {
             & $scoop install (Resolve-Path verified/scoop/bucket/clickless.json).Path
             if ($LASTEXITCODE -ne 0) { throw 'Scoop install failed' }
@@ -355,7 +381,12 @@ jobs:
             if (Test-Path (Join-Path $env:SCOOP "shims/$name.exe")) { throw "Scoop shim remains: $name" }
           }
       - uses: actions/upload-artifact@v4
-        if: always()
+        with:
+          name: scoop-bootstrap
+          path: ${{ runner.temp }}/scoop-bootstrap.txt
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always() && needs.candidates.outputs.version != ''
         with:
           name: scoop-installed-desktop
           path: ${{ runner.temp }}/scoop-desktop
