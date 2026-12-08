@@ -1,0 +1,43 @@
+name: Distribution candidates
+on:
+  push:
+    branches: [ci/distribution-candidates]
+  pull_request:
+    paths:
+      - 'scripts/prepare_distribution.py'
+      - 'scripts/test_prepare_distribution.py'
+      - '.github/workflows/distribution-candidates.yml'
+  release:
+    types: [published]
+  schedule:
+    - cron: '41 5 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  candidates:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python scripts/test_prepare_distribution.py
+      - name: Test existing Windows manifest generator
+        run: python scripts/test_prepare_winget.py
+      - name: Generate from actual public release if available
+        run: python scripts/prepare_distribution.py --out distribution-out
+      - name: Check Ruby syntax and manifest JSON
+        run: |
+          if [ -d distribution-out ]; then
+            ruby -c distribution-out/homebrew/Casks/clickless.rb
+            ruby -c distribution-out/homebrew/Formula/clickless-linux.rb
+            python -m json.tool distribution-out/scoop/bucket/clickless.json >/dev/null
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: distribution-candidates
+          path: distribution-out
+          if-no-files-found: ignore

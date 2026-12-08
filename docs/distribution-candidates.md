@@ -1,0 +1,18 @@
+# Distribution candidates
+
+These are package candidates, not published packages. The release owner must first publish a stable GitHub release. The existing WinGet preflight stays independent.
+
+`python scripts/prepare_distribution.py --out distribution-out` selects the highest public stable version and verifies the three archives against GitHub asset digests, sizes and the published SHA256SUMS. It rejects draft/prerelease assets, missing assets, unsafe paths and mismatched hashes. No candidate is emitted until every archive passes. An absent release is an explicit no-op.
+
+| Channel | Destination after independent installation validation |
+|---|---|
+| Scoop x64 | smresponsibilities/scoop-bucket: bucket/clickless.json |
+| Homebrew macOS universal | smresponsibilities/homebrew-tap: Casks/clickless.rb |
+| Homebrew Linux x64 | smresponsibilities/homebrew-tap: Formula/clickless-linux.rb |
+| WinGet | Existing preflight; microsoft/winget-pkgs after real install validation |
+| Cargo | Existing scripts/publish.ps1; owner-controlled publication in dependency order |
+| cargo-binstall | Check actual binary layout and registry metadata after publication |
+
+The generated macOS cask does not remove quarantine or bypass OS security. The Linux formula is for experimental X11 only; compatibility, permissions and libraries must be checked. The Scoop manifest identifies prerequisites; these are not silently installed. The generator is intentionally read-only; no package repository writes or automatic public submissions. Verify install, launch, version, uninstall and upgrade on target systems, using the existing desktop capture scripts and actual installed binaries. Treat inaccessible macOS capture as unavailable. AUR/Nix/Chocolatey/Flathub/Snap are later candidates, not current supported channels.
+
+The workflow runs fixture tests and regenerates verified candidates on a release, daily, or manual request. Fixture tests do not constitute native installation certification. No placeholder manifest is published.
