@@ -20,7 +20,7 @@ API = "https://api.github.com/repos/" + REPO
 NAMES = ("Clickless-windows-x64.zip", "Clickless-linux-x64.tar.gz", "Clickless-macos.zip")
 BIN = ("clickless", "clicklessctl", "clickless-settings")
 HOME = "https://shivammahajan.com/clickless/"
-STABLE = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+\Z")
+STABLE = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z")
 
 
 def stable(release):

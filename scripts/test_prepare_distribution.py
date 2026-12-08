@@ -33,7 +33,7 @@ class DistributionTests(unittest.TestCase):
         self.assertIn("clickless 0.1.3", files["homebrew/Formula/clickless-linux.rb"])
 
     def test_bad_version_hash(self):
-        for version in ("../1", "0.1.3-rc1"):
+        for version in ("../1", "0.1.3-rc1", "0.01.3"):
             with self.assertRaises(ValueError):
                 render(version, self.hashes)
         with self.assertRaises(ValueError):
@@ -257,6 +257,21 @@ class DistributionTests(unittest.TestCase):
             self.assertEqual(decide(path, previous, candidate, "0.1.10"), "update")
             with self.assertRaises(ValueError):
                 decide(path, candidate, previous, "0.1.9")
+
+    def test_consumer_rechecks_public_metadata(self):
+        release, blobs = self.fixture()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)/"candidate"
+            self.run_fixture([release], blobs, root)
+            with patch("verify_distribution_bundle.list_releases", return_value=[release]):
+                verify(root, "0.1.3", public=True)
+            release["assets"][0]["digest"] = "sha256:" + "f"*64
+            with patch("verify_distribution_bundle.list_releases", return_value=[release]):
+                with self.assertRaisesRegex(ValueError, "metadata changed"):
+                    verify(root, "0.1.3", public=True)
+            (root/"homebrew/Casks/unexpected.rb").write_text("# unexpected")
+            with self.assertRaisesRegex(ValueError, "Unexpected files"):
+                verify(root, "0.1.3")
 
     def test_metrics(self):
         release, _ = self.fixture()

@@ -171,6 +171,12 @@ jobs:
         with:
           name: distribution-candidates
           path: verified
+      - name: Verify public candidate before loading any Ruby definition
+        if: needs.candidates.outputs.version != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.candidates.outputs.version }}
+        run: python scripts/verify_distribution_bundle.py verified "$VERSION" --public
       - name: Load candidate definitions through native Homebrew
         env:
           VERSION: ${{ needs.candidates.outputs.version }}
@@ -224,7 +230,6 @@ jobs:
           print("Native Homebrew resolved the expected package version")
           PY
           if [ -n "$VERSION" ]; then
-            python scripts/verify_distribution_bundle.py verified "$VERSION"
             brew fetch "--$kind" "$package"
           else
             echo "Fixture metadata only; no synthetic package fetched or installed."
@@ -314,11 +319,12 @@ jobs:
         with:
           name: distribution-candidates
           path: verified
-      - name: Verify candidate provenance before installation
+      - name: Verify public candidate provenance before installation
         if: needs.candidates.outputs.version != ''
         env:
+          GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.candidates.outputs.version }}
-        run: python scripts/verify_distribution_bundle.py verified "$env:VERSION"
+        run: python scripts/verify_distribution_bundle.py verified "$env:VERSION" --public
       - name: Install official Windows App SDK runtime
         if: needs.candidates.outputs.version != ''
         shell: pwsh
@@ -418,4 +424,24 @@ jobs:
         with:
           name: package-update-plan
           path: package-update-plan.json
+          if-no-files-found: error
+
+  destination-probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check actual destination API before release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/plan_distribution_update.py --probe --out destination-probe.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: destination-probe
+          path: destination-probe.json
           if-no-files-found: error
