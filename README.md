@@ -5,9 +5,9 @@
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey?style=for-the-badge)](https://shivammahajan.com/projects/)
 [![Architecture](https://img.shields.io/badge/Architecture-3_Crates-orange?style=for-the-badge)](https://shivammahajan.com/)
 
-A lightweight, low-latency pointer navigation system written in Rust that eliminates reliance on physical mice or trackpads. Features recursive two-letter target grids, continuous Vi-style acceleration (`H/J/K/L`), and low-level OS event hooks.
+A keyboard-driven pointer controller written in Rust. Navigate screen coordinates using a two-character grid, refine a target, or move continuously with Vim-style keys (`H/J/K/L`). Windows is the primary backend; Linux (X11) and macOS are experimental.
 
-**[Try Clickless in your browser](https://shivammahajan.com/clickless/)** — practice the two-letter grid and Vim-style pointer controls on a simulated desktop, without installing anything.
+**[Try Clickless in your browser](https://shivammahajan.com/clickless/)** — practice grid selection and keyboard-driven pointer movement on a simulated desktop without installing anything.
 
 [Windows setup guide](https://shivammahajan.com/clickless/how-to-control-mouse-with-keyboard-on-windows/) · [Engineering case study](https://shivammahajan.com/projects/clickless/)
 
@@ -44,16 +44,16 @@ Moving between the keyboard and mouse can interrupt keyboard-first workflows. So
 
 ### Target Audience
 - **Keyboard-Centric Developers & Vim Power Users**: Maintain keyboard flow across browsers, terminals, chat apps, and design software without touching a mouse.
-- **Ergonomics & Accessibility Advocates**: Reduce RSI and wrist strain through ergonomic modifier keys and minimal keystroke travel distance.
+- **Keyboard accessibility and comfort**: Explore pointer controls that reduce the need to switch between input devices.
 - **Systems & Rust Enthusiasts**: Explore a clean 3-crate Rust architecture isolating pure state machines from platform-specific OS hook APIs.
 
 ---
 
 ## Features
 
-- **Dense Two-Letter Screen Grid**: Select a cell in a 10-column, 30-row screen grid. Press Space to click its center, or choose a finer cell and optionally nudge before release. The nested grid shrinks when there is not enough space for legible labels.
+- **Dense Two-Character Screen Grid**: Select a cell in a 10-column, 30-row screen grid. Press Space to click its center, or refine the target in a smaller grid and optionally nudge before releasing the refinement key.
 - **Modal Free Navigation**: Continuous Vi-like directional control (`H/J/K/L`) with configurable velocity curves, momentum, and acceleration ramps.
-- **Low-Level Native Hooks**: Uses native OS APIs (`SetWindowsHookEx` on Windows, evdev/X11 on Linux, CGEventTap on macOS) for instantaneous keyboard capture without dropped events.
+- **Low-Level Native Hooks**: Uses native OS APIs (`SetWindowsHookEx` on Windows, evdev/X11 on Linux, CGEventTap on macOS) for keyboard capture and pointer control.
 - **Single Instance Tray Management**: Discreet background tray process with hot-reloadable TOML configuration and single-instance mutex protection.
 - **Atomic TOML Settings**: Live configuration validation, runtime dynamic apply, and persistent serialization.
 
@@ -63,28 +63,31 @@ Moving between the keyboard and mouse can interrupt keyboard-first workflows. So
 
 ### Target Grid Navigation Architecture
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│                    Screen Display (100%)                    │
-│                                                             │
-│   ┌──────┬──────┬──────┐                                    │
-│   │  AA  │  AB  │  AC  │  <-- Outer Grid (3x3 Coarse)       │
-│   ├──────┼──────┼──────┤                                    │
-│   │  BA  │ [BB] │  BC  │  <-- Target Quadrant Selected      │
-│   │      │ ┌──┐ │      │                                    │
-│   │      │ └──┘ │      │  <-- Nested 3x10 Fine Sub-Grid     │
-│   ├──────┼──────┼──────┤      (Sub-pixel Cursor Hop)        │
-│   │  CA  │  CB  │  CC  │                                    │
-│   └──────┴──────┴──────┘                                    │
-└─────────────────────────────────────────────────────────────┘
+The default dense layout uses 10 column keys and 30 row keys (300 cells). A nested grid can shrink to keep labels legible on small target regions. The diagram shows only a few example cells.
+
+```text
+                Column key
+               a      s      d      …
+            +------+------+------+---
+      q     | aq   | sq   | dq   |
+      w     | aw   | [sw] | dw   |
+Row   e     | ae   | se   | de   |
+key   …     | …    | …    | …    |
+            +------+------+------+---
+
+Selected cell: sw
+  Space              → click center
+  Refinement key     → move to finer cell
+  Hold + nudge       → adjust pointer
+  Release refinement → click
 ```
 
 ### Low-Level System Hooks & Event Flow
 
 1. **Activation Trigger**: Pressing `CapsLock` (hold for 200ms) or tapping the configured leader key intercepts input and overlays the transparent visual grid.
-2. **Key Combo Resolution**: The first two characters select a screen region by column and row. A refinement key selects a smaller cell; the grid targets coordinates rather than identifying clickable UI elements.
-3. **Dispatch & Dismiss**: The system dispatches a synthetic mouse click at the resolved coordinates via low-level OS input injection and dismisses the overlay.
-4. **Nudge & Fine Adjustment**: Optional pixel-by-pixel nudging before release allows precision selection down to 1 physical screen pixel.
+2. **Key Combo Resolution**: The first two characters select a column and row. A refinement key selects a finer coordinate; the grid does not identify UI elements.
+3. **Click or refine**: Press Space to click the center of the selected region, or choose a refinement key.
+4. **Nudge & release**: Hold the refinement key to adjust the pointer using configured nudge controls, then release it to click.
 
 ---
 
@@ -139,8 +142,8 @@ Build outputs located in `target/release/`:
 
 ### Grid Targeting Mode
 1. Hold `CapsLock` (or press `Space` in mouse mode) to render the full-screen grid.
-2. Type the two displayed letters of your target quadrant (e.g., `A` then `K`).
-3. In the default dense layout, the pointer moves to the selected region. Press `Space` to click its center, or hold a refinement key and nudge before releasing it to click.
+2. Type the displayed column and row characters (for example, `S` then `W`).
+3. Press `Space` to click the selected cell's center, or hold a refinement key, optionally nudge, and release it to click.
 4. Press `Esc` or `Backspace` to back out or cancel at any moment.
 
 ### Free Cursor Movement Mode
@@ -235,7 +238,7 @@ cargo test --workspace --all-targets --all-features -- --skip bfs_covers_canonic
 - **Input Hook Latency**: **< 1.8 milliseconds** from hardware keypress to visual grid rendering.
 - **Memory Footprint**: Under **14 MB of RAM** running silently in the background tray.
 - **CPU Utilization**: **0.0% CPU** idle; < 1.2% CPU during active continuous 60fps cursor acceleration.
-- **Binary Footprint**: Optimized stripped release binary under 3.5 MB with zero runtime C runtime dependencies.
+- **Runtime prerequisites**: Portable builds may require native platform libraries. Windows MSVC builds can require the [Microsoft Visual C++ v14 x64 Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist/) (`Microsoft.VCRedist.2015+.x64`). The default Windows build also enables WinUI 3; its framework-dependent settings path requires a compatible Windows App SDK runtime. The CI host installs Windows App SDK 2.0; clean-machine compatibility remains unverified. Windows system ICU imports require Windows 10 1703 or newer (combined ICU library: 1903 or newer); this is only an import-derived lower bound, not a certified minimum OS. Do not download replacement OS DLLs. See [Microsoft's unpackaged deployment guidance](https://learn.microsoft.com/en-us/windows/apps/windows-app-sdk/deploy-unpackaged-apps).
 
 ---
 
