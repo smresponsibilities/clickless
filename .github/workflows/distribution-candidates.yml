@@ -6,6 +6,8 @@ on:
     paths:
       - 'scripts/prepare_distribution.py'
       - 'scripts/test_prepare_distribution.py'
+      - 'scripts/download_metrics.py'
+      - 'scripts/prepare_winget.py'
       - '.github/workflows/distribution-candidates.yml'
   release:
     types: [published]
@@ -44,6 +46,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python scripts/prepare_distribution.py --out distribution-out
+      - name: Repeat public dry run and compare candidates
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -d distribution-out ]; then
+            python scripts/prepare_distribution.py --version "$(cat distribution-out/version.txt)" --out distribution-repeat
+            diff -r distribution-out distribution-repeat
+          else
+            echo "No public stable release; independent real-package repeat is not applicable."
+          fi
       - name: Check Ruby syntax and manifest JSON
         run: |
           if [ -d distribution-out ]; then

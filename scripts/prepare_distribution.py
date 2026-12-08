@@ -4,6 +4,8 @@ import argparse
 import hashlib
 import json
 import os
+import plistlib
+import stat
 import subprocess
 import re
 import tarfile
@@ -68,18 +70,39 @@ def normalized(name):
     return p.as_posix()
 
 
-def validate_unix(path, mac):
+def validate_unix(path, mac, version=None):
     if mac:
         with zipfile.ZipFile(path) as z:
-            names = [normalized(n) for n in z.namelist()]
-            if len(names) != len(set(names)) or z.testzip() is not None:
-                raise ValueError("Duplicate or corrupt macOS ZIP")
-            required = {"Clickless.app/Contents/Info.plist",
+            members = {}
+            for entry in z.infolist():
+                name = normalized(entry.filename)
+                mode = entry.external_attr >> 16
+                kind = stat.S_IFMT(mode)
+                if (name.casefold() in members or
+                        kind not in (0, stat.S_IFREG, stat.S_IFDIR)):
+                    raise ValueError("Unsafe or duplicate macOS ZIP member")
+                if not (name == "Clickless.app" or name.startswith("Clickless.app/")
+                        or name == "__MACOSX" or name.startswith("__MACOSX/")):
+                    raise ValueError("Unexpected macOS ZIP root")
+                members[name.casefold()] = entry
+            if z.testzip() is not None:
+                raise ValueError("Corrupt macOS ZIP")
+            required = ("Clickless.app/Contents/Info.plist",
                         "Clickless.app/Contents/MacOS/Clickless",
                         "Clickless.app/Contents/MacOS/clicklessctl",
-                        "Clickless.app/Contents/MacOS/clickless-settings"}
-            if not required <= set(names):
-                raise ValueError("Incomplete macOS bundle")
+                        "Clickless.app/Contents/MacOS/clickless-settings")
+            for name in required:
+                entry = members.get(name.casefold())
+                if (not entry or entry.filename != name or entry.is_dir()
+                        or entry.file_size == 0):
+                    raise ValueError(f"Missing bundle file: {name}")
+                if "/MacOS/" in name and not (entry.external_attr >> 16) & 0o111:
+                    raise ValueError(f"Non-executable bundle file: {name}")
+            info = plistlib.loads(z.read(required[0]))
+            if (info.get("CFBundleExecutable") != "Clickless"
+                    or info.get("CFBundleIdentifier") != "org.smresponsibilities.clickless"
+                    or (version is not None and info.get("CFBundleShortVersionString") != version)):
+                raise ValueError("Unexpected bundle metadata")
     else:
         with tarfile.open(path, "r:gz") as t:
             members = {}
@@ -88,9 +111,15 @@ def validate_unix(path, mac):
                 if name in members or not (member.isfile() or member.isdir()):
                     raise ValueError("Unsafe or duplicate Linux tar member")
                 members[name] = member
+            for name in ("README.md", "LICENSE-MIT", "LICENSE-APACHE", "clickless.desktop"):
+                member = members.get(name)
+                if not member or not member.isfile() or not member.size:
+                    raise ValueError(f"Missing Linux package file: {name}")
+            if not any(n.startswith("icons/hicolor/") and n.endswith("/apps/clickless.png") and v.isfile() for n, v in members.items()):
+                raise ValueError("Missing Linux desktop icon")
             for name in BIN:
                 member = members.get(name)
-                if not member or not member.isfile() or not member.mode & 0o111:
+                if not member or not member.isfile() or not member.mode & 0o111 or not member.size:
                     raise ValueError(f"Missing executable: {name}")
 
 
@@ -184,6 +213,8 @@ def main():
     p.add_argument("--version")
     p.add_argument("--out", type=Path, required=True)
     a = p.parse_args()
+    if a.out.exists() or a.out.is_symlink():
+        p.error("Output directory already exists; refuse stale candidates")
     releases = [r for r in list_releases() if stable(r)]
     if a.version:
         if not STABLE.fullmatch("v" + a.version):
@@ -211,14 +242,27 @@ def main():
             if name == NAMES[0]:
                 verify_archive(path, sum_data.decode(), asset)
             else:
-                validate_unix(path, name == NAMES[2])
+                validate_unix(path, name == NAMES[2], version)
     files = render(version, sums)
-    a.out.mkdir(parents=True, exist_ok=False)
-    for name, content in files.items():
-        path = a.out / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
-    (a.out / "version.txt").write_text(version + "\n")
+    # Stage the complete bundle before making any candidates visible.
+    a.out.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=a.out.parent) as stage:
+        root = Path(stage) / "candidates"
+        root.mkdir()
+        for name, content in files.items():
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8", newline="\n")
+        (root / "version.txt").write_text(version + "\n", encoding="utf-8")
+        evidence = {"version": version, "tag": release["tag_name"],
+                    "assets": {n: {"sha256": sums[n], "size": selected[n]["size"],
+                                   "url": selected[n]["browser_download_url"]} for n in NAMES},
+                    "candidate_sha256": {n: hashlib.sha256((root / n).read_bytes()).hexdigest()
+                                         for n in sorted(files)}}
+        (root / "provenance.json").write_text(json.dumps(evidence, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        if a.out.exists() or a.out.is_symlink():
+            raise ValueError("Output appeared during preparation")
+        root.rename(a.out)
     print(f"Prepared {len(files)} verified candidates for {version}; not published")
 
 
