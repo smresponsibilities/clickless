@@ -575,8 +575,25 @@ impl ProbeSession {
                     .map_err(|_| "Cannot configure UIA cached property")?;
             }
         }
-        let root = unsafe { automation.ElementFromHandleBuildCache(window, &cache) }
-            .map_err(|_| "Cannot resolve foreground accessibility root")?;
+        let root = match unsafe { automation.ElementFromHandleBuildCache(window, &cache) } {
+            Ok(root) => root,
+            Err(first) => {
+                // Some UIA providers fail the combined cache request during
+                // initialization. Resolve the same HWND, then build its cache;
+                // never use a different window or extend the deadline.
+                self.guard(window, started, revision)?;
+                let element = unsafe { automation.ElementFromHandle(window) }.map_err(|error| {
+                    format!(
+                        "Cannot resolve foreground accessibility root ({:#x}, {:#x})",
+                        first.code().0,
+                        error.code().0
+                    )
+                })?;
+                self.guard(window, started, revision)?;
+                unsafe { element.BuildUpdatedCache(&cache) }
+                    .map_err(|_| "Cannot cache foreground accessibility root")?
+            }
+        };
         unsafe {
             cache
                 .SetTreeScope(TreeScope_Children)

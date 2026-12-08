@@ -208,6 +208,47 @@ function Has-DenseFrame([bool]$narrowed) {
                 (Test-DoubleGlyph $bmp $denseControls[9] 'ls'))
     } finally { $bmp.Dispose() }
 }
+# Do not initialize a UIA client on the fixture's UI thread. UIA
+# documentation warns that same-process queries on the UI thread can
+# stall message dispatch. Query the synthetic control in a separate
+# process while continuously pumping the WinForms provider thread.
+function Get-IndependentPoint($control) {
+    $queryFile = Join-Path $fixtureDir 'query-point.ps1'
+    $resultFile = Join-Path $fixtureDir 'query-point.json'
+    Remove-Item -LiteralPath $resultFile -Force -ErrorAction SilentlyContinue
+    @'
+param([long]$Hwnd, [long]$Root, [string]$Result)
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase
+$rootElement = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$Root)
+if ($null -eq $rootElement) { throw 'Independent UIA root missing' }
+$element = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$Hwnd)
+$point = New-Object Windows.Point
+if (-not $element.TryGetClickablePoint([ref]$point)) {
+    throw 'Independent UIA point unavailable'
+}
+@{ x = $point.X; y = $point.Y } | ConvertTo-Json | Set-Content -LiteralPath $Result
+'@ | Set-Content -LiteralPath $queryFile -Encoding UTF8
+    $client = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList @(
+        '-NoProfile', '-NonInteractive', '-Mta', '-File', ('"' + $queryFile + '"'),
+        '-Hwnd', $control.Handle.ToInt64(), '-Root', $form.Handle.ToInt64(),
+        '-Result', ('"' + $resultFile + '"')
+    ) -WindowStyle Hidden -PassThru
+    try {
+        Until 'independent out-of-process UIA point' 10000 { $client.HasExited }
+        if ($client.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $resultFile)) {
+            throw "Independent UIA client failed: $($client.ExitCode)"
+        }
+        Assert-Foreground
+        $point = Get-Content -LiteralPath $resultFile -Raw | ConvertFrom-Json
+        return (New-Object Drawing.Point(
+            ([int][Math]::Round($point.x, [MidpointRounding]::AwayFromZero)),
+            ([int][Math]::Round($point.y, [MidpointRounding]::AwayFromZero))))
+    } finally {
+        if (-not $client.HasExited) { Stop-Process -Id $client.Id -Force }
+        $client.Dispose()
+    }
+}
 function Save-Fixture([string]$name) {
     $image = Capture-Fixture
     try { $image.Save((Join-Path $Evidence $name), [Drawing.Imaging.ImageFormat]::Png) }
@@ -233,14 +274,9 @@ try {
     $center = $button.PointToScreen((New-Object Drawing.Point(100, 40)))
     # Independently query the fixture control before enabling the hook's
     # selection path. A provider point need not equal a geometric center.
-    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase
-    $element = [System.Windows.Automation.AutomationElement]::FromHandle($button.Handle)
-    $reported = New-Object Windows.Point
-    if (-not $element.TryGetClickablePoint([ref]$reported)) {
-        throw 'Independent UIA oracle: native button has no clickable point'
-    }
-    $expectedX = [int][Math]::Round($reported.X, [MidpointRounding]::AwayFromZero)
-    $expectedY = [int][Math]::Round($reported.Y, [MidpointRounding]::AwayFromZero)
+    $reported = Get-IndependentPoint $button
+    $expectedX = $reported.X
+    $expectedY = $reported.Y
     $topLeft = $button.PointToScreen([Drawing.Point]::Empty)
     $buttonRect = New-Object Drawing.Rectangle($topLeft.X, $topLeft.Y, $button.Width, $button.Height)
     if (-not $buttonRect.Contains($expectedX, $expectedY)) {
@@ -318,13 +354,9 @@ try {
     }
     Pump 800
     $denseTarget = $denseControls[9]
-    $element = [System.Windows.Automation.AutomationElement]::FromHandle($denseTarget.Handle)
-    $reported = New-Object Windows.Point
-    if (-not $element.TryGetClickablePoint([ref]$reported)) {
-        throw 'Dense oracle: last native button has no clickable point'
-    }
-    $denseX = [int][Math]::Round($reported.X, [MidpointRounding]::AwayFromZero)
-    $denseY = [int][Math]::Round($reported.Y, [MidpointRounding]::AwayFromZero)
+    $reported = Get-IndependentPoint $denseTarget
+    $denseX = $reported.X
+    $denseY = $reported.Y
     $topLeft = $denseTarget.PointToScreen([Drawing.Point]::Empty)
     $denseRect = New-Object Drawing.Rectangle($topLeft.X, $topLeft.Y, $denseTarget.Width, $denseTarget.Height)
     if (-not $denseRect.Contains($denseX, $denseY)) { throw 'Dense oracle point outside native control' }

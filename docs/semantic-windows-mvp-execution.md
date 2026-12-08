@@ -41,3 +41,5 @@ The separately built fixture executable accepts marked OS synthetic keys only wi
 ### Dense native interaction extension
 
 The single-control oracle passed on `378ea6e` (CI 48162599508, artifact 16219985603). The next fixture phase creates ten independent WinForms buttons; it checks all ten opaque badges and the two-character `la`/`ls` glyphs on actual screen pixels. The `l` prefix must hide eight badges, Backspace restore all ten, and selecting `ls` must move to the independently queried last control with zero clicks. Screenshots are retained for each state. Certification remains pending until this extension runs successfully. Edge end-to-end and physical mixed-DPI coverage are still outstanding.
+
+CI 48163995307 failed before the dense phase: foreground root resolution failed in the previously passing single-control case. The oracle's independent UIA client is now isolated in an MTA subprocess, with the provider UI thread continuing to pump messages. Root discovery has a same-HWND, deadline-guarded fallback from combined cache lookup to separate element/cache lookup. These are targeted repairs, not proof of dense or browser success.
