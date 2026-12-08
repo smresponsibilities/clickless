@@ -1,0 +1,68 @@
+name: Ubuntu deb package candidate
+on:
+  pull_request:
+    paths:
+      - 'scripts/build_ubuntu_deb.py'
+      - '.github/workflows/ubuntu-deb.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ubuntu-deb-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  package:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install dependency scanner and target libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dpkg-dev binutils desktop-file-utils libasound2t64 libfontconfig1 libwayland-client0 libxkbcommon0 libxkbcommon-x11-0 libxcb1 libxcb-shape0 libxcb-xfixes0 libxcb-render0 libxcb-randr0 libxcb-keysyms1 libegl1 libvulkan1 libgl1 libgl1-mesa-dri mesa-vulkan-drivers
+      - name: Build from exact successful source CI artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/build_ubuntu_deb.py --out deb-out
+      - name: Clean Ubuntu container installs declared dependencies only
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD/deb-out:/packages:ro" ubuntu:24.04 bash -euc '
+            apt-get update
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends /packages/*.deb
+            for n in clickless clicklessctl clickless-settings; do
+              test -x "/usr/bin/$n"
+              ldd "/usr/bin/$n" > /tmp/libs
+              cat /tmp/libs
+              if grep -q "not found" /tmp/libs; then exit 1; fi
+            done
+            clicklessctl --version
+            apt-get purge -y clickless
+            for n in clickless clicklessctl clickless-settings; do test ! -e "/usr/bin/$n"; done
+          '
+      - name: Native install, desktop screenshot and removal
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/deb-desktop"
+          mkdir -p "$evidence"
+          sudo apt-get install -y xvfb xauth xdotool x11-utils imagemagick openbox xcompmgr dbus-x11 python3-pil xfce4-panel libglib2.0-bin python3-evdev acl
+          sudo apt-get install -y ./deb-out/*.deb
+          trap 'sudo apt-get purge -y clickless || true' EXIT
+          for f in /usr/share/applications/clickless*.desktop; do desktop-file-validate "$f"; done
+          bash scripts/ci_package_linux_desktop.sh /usr/bin "$evidence"
+          sudo apt-get purge -y clickless
+          trap - EXIT
+          for n in clickless clicklessctl clickless-settings; do test ! -e "/usr/bin/$n"; done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ubuntu-deb-candidate-and-evidence
+          path: |
+            deb-out/
+            ${{ runner.temp }}/deb-desktop/
+          if-no-files-found: warn

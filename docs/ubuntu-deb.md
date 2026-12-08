@@ -1,0 +1,5 @@
+# Ubuntu 24.04 amd64 package candidate
+
+This draft tests a native .deb without publishing or claiming Debian archive/PPA acceptance. Source artifact: successful CI run 48071941313, commit db5c5d728f9da056509489a9d14bc6f70bba01ea, artifact 16173977269. The script verifies GitHub metadata, outer digest, inner archive checksum when present, source ancestry and unchanged runtime inputs. It packages all three native executables, preserves release assets, derives dependencies with dpkg-shlibdeps, installs in a clean Ubuntu 24.04 container, then installs and captures real GUI evidence in a private runner desktop and purges the package. No input permissions, service or autostart changes. Ubuntu 24.04 only; Debian versions and additional CPU architectures require separate validation.
+
+The candidate is an Actions artifact, not a public release asset. Before publishing, regenerate from the exact new release candidate with reviewed source identity. No package upload, tag, PPA or external submission is authorized by this draft.
