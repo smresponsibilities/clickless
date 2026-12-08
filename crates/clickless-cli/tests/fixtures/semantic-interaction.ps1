@@ -344,6 +344,91 @@ try {
         exact_last_target_cursor = $true
         click_count = $script:clicks
     } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'dense-result.json')
+
+    # Reuse the independently located single control. Every negative
+    # scenario starts with a proven visible label, not just an HWND.
+    foreach ($control in $denseControls[1..9]) { $form.Controls.Remove($control); $control.Dispose() }
+    $button.SetBounds(120, 70, 200, 80)
+    $start = $form.PointToScreen((New-Object Drawing.Point(5, 5)))
+    if (-not [SemanticOracle]::SetCursorPos($start.X, $start.Y)) { throw 'Cannot set abort start cursor' }
+    Pump 800
+    [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+    Until 'abort fixture visible label before target move' 2000 { Has-Label }
+    Save-Fixture 'abort-before-target-move.png'
+    # Change child geometry without changing the foreground root or its
+    # outer bounds. Only selected-target revalidation can reject this.
+    $button.SetBounds(135, 125, 200, 80)
+    Pump 100
+    [SemanticOracle]::Key($form.Handle, 0x41, $nonce)
+    Pump 800
+    Assert-Cursor $start.X $start.Y
+    Until 'stale target status expires' 3000 {
+        -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+    }
+    Save-Fixture 'abort-stale-target.png'
+    $button.SetBounds(120, 70, 200, 80)
+    Pump 800
+    [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+    Until 'visible label after stale target rejection' 2000 { Has-Label }
+    $other = New-Object Windows.Forms.Form
+    $other.Text = 'Synthetic focus-loss fixture'
+    $other.ClientSize = New-Object Drawing.Size(180, 100)
+    $other.StartPosition = [Windows.Forms.FormStartPosition]::CenterScreen
+    $other.ShowInTaskbar = $false
+    try {
+        $other.Show()
+        $other.Activate()
+        [void][SemanticOracle]::SetForegroundWindow($other.Handle)
+        Until 'second synthetic window has foreground' 2000 {
+            [SemanticOracle]::GetForegroundWindow() -eq $other.Handle
+        }
+        # Never send a selection key to the unrelated window.
+        Until 'focus loss retires old semantic overlay' 3500 {
+            -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+        }
+        Assert-Cursor $start.X $start.Y
+    } finally { $other.Close(); $other.Dispose() }
+    $form.Activate()
+    [void][SemanticOracle]::SetForegroundWindow($form.Handle)
+    Until 'original fixture regained foreground' 2000 {
+        [SemanticOracle]::GetForegroundWindow() -eq $form.Handle
+    }
+    # A previously valid label must not authorize a selection on return.
+    [SemanticOracle]::Key($form.Handle, 0x41, $nonce)
+    Pump 300
+    Assert-Cursor $start.X $start.Y
+    Save-Fixture 'abort-focus-loss.png'
+    [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+    Until 'visible label before idle expiry' 2000 { Has-Label }
+    Until 'idle session expires without input' 14000 {
+        -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+    }
+    [SemanticOracle]::Key($form.Handle, 0x41, $nonce)
+    Pump 300
+    Assert-Cursor $start.X $start.Y
+    Save-Fixture 'abort-idle-expired.png'
+    # Prove the same daemon can still complete a fresh transaction.
+    Pump 800
+    $reported = Get-IndependentPoint $button
+    [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+    Until 'visible label after all abort cases' 2000 { Has-Label }
+    [SemanticOracle]::Key($form.Handle, 0x41, $nonce)
+    Until 'fresh selection recovers after aborts' 1500 {
+        $point = [SemanticOracle]::Cursor()
+        $point.X -eq $reported.X -and $point.Y -eq $reported.Y
+    }
+    Assert-Cursor $reported.X $reported.Y
+    Assert-Foreground
+    Save-Fixture 'abort-recovered.png'
+    @{
+        stale_child_geometry_rejected = $true
+        focus_loss_cancelled = $true
+        stale_key_after_focus_return_rejected = $true
+        idle_expired = $true
+        stale_key_after_idle_rejected = $true
+        fresh_transaction_recovered = $true
+        click_count = $script:clicks
+    } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'abort-result.json')
 } catch {
     @{
         error = $_.Exception.Message
