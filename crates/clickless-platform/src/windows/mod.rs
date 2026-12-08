@@ -31,6 +31,8 @@ pub(crate) mod winui_windows;
 
 #[cfg(feature = "semantic-hints")]
 pub mod hint_probe;
+#[cfg(all(windows, feature = "semantic-hints"))]
+mod semantic_runtime;
 
 use clickless_core::backend::{Button, Dir, NullOverlay, OutputBackend, OverlayBackend};
 use clickless_core::config::Config;
@@ -604,6 +606,8 @@ pub fn run_event_loop<O: OutputBackend + Send + 'static>(
         error: Option<String>,
         quit_requested: bool,
         settings_request_tx: mpsc::Sender<Config>,
+        #[cfg(feature = "semantic-hints")]
+        semantic: Option<semantic_runtime::Runtime>,
     }
 
     impl WindowsHookState {
@@ -611,6 +615,7 @@ pub fn run_event_loop<O: OutputBackend + Send + 'static>(
         /// uses the same path the tray uses, so the two cannot disagree.
         fn on_home_action(&mut self, action: crate::home_window::HomeAction) {
             use crate::home_window::HomeAction;
+            self.cancel_semantic();
             match action {
                 HomeAction::StartPractice => {
                     if let Some(window) = self.practice_window.as_ref() {
@@ -649,7 +654,15 @@ pub fn run_event_loop<O: OutputBackend + Send + 'static>(
     }
 
     impl WindowsHookState {
+        fn cancel_semantic(&mut self) {
+            #[cfg(feature = "semantic-hints")]
+            if let Some(runtime) = self.semantic.as_mut() {
+                runtime.request_cancel();
+            }
+        }
+
         fn on_open_settings(&mut self, seed: Config) {
+            self.cancel_semantic();
             if self
                 .settings_window
                 .as_ref()
@@ -683,6 +696,10 @@ pub fn run_event_loop<O: OutputBackend + Send + 'static>(
 
         /// Best-effort cleanup shared by Quit and error shutdown.
         fn release_and_hide(&mut self) {
+            #[cfg(feature = "semantic-hints")]
+            if let Some(runtime) = self.semantic.as_mut() {
+                runtime.stop();
+            }
             self.hook.release_capture();
         }
     }
@@ -696,16 +713,35 @@ pub fn run_event_loop<O: OutputBackend + Send + 'static>(
             let state_ptr = HOOK_PTR.load(Ordering::SeqCst);
             if !state_ptr.is_null() {
                 let state = unsafe { &mut *state_ptr };
-                if state
+                let settings_focused = state
                     .settings_window
                     .as_ref()
-                    .is_some_and(|window| window.has_focus())
-                {
-                    return unsafe { CallNextHookEx(null_mut(), n_code, w_param, l_param) };
-                }
+                    .is_some_and(|window| window.has_focus());
                 let kbd = unsafe { *(l_param as *const KBDLLHOOKSTRUCT) };
                 let is_down = w_param as u32 == WM_KEYDOWN || w_param as u32 == WM_SYSKEYDOWN;
                 let is_up = w_param as u32 == WM_KEYUP || w_param as u32 == WM_SYSKEYUP;
+                #[cfg(feature = "semantic-hints")]
+                if (is_down || is_up)
+                    && let Some(runtime) = state.semantic.as_mut()
+                {
+                    let allowed = !settings_focused
+                        && state.error.is_none()
+                        && !state.hook.sm().is_paused()
+                        && !state.hook.sm().is_leader_armed()
+                        && state.hook.sm().layer() == clickless_core::Layer::Initial
+                        && !state.home_window.as_ref().is_some_and(|w| w.has_focus())
+                        && !state.practice_window.as_ref().is_some_and(|w| w.has_focus());
+                    if let Some(consumed) = runtime.key(kbd, is_down, allowed) {
+                        return if consumed {
+                            1
+                        } else {
+                            unsafe { CallNextHookEx(null_mut(), n_code, w_param, l_param) }
+                        };
+                    }
+                }
+                if settings_focused {
+                    return unsafe { CallNextHookEx(null_mut(), n_code, w_param, l_param) };
+                }
                 if (is_down || is_up) && state.error.is_none() {
                     let now_ms = state.start_time.elapsed().as_millis() as u64;
                     match state.hook.process_key(kbd.vkCode, is_down, now_ms) {
@@ -768,6 +804,14 @@ pub fn run_event_loop<O: OutputBackend + Send + 'static>(
         error: None,
         quit_requested: false,
         settings_request_tx,
+        #[cfg(feature = "semantic-hints")]
+        semantic: match semantic_runtime::Runtime::from_env() {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                crate::gui_error::log_event(&format!("semantic mode unavailable: {error}"));
+                None
+            }
+        },
     };
     HOOK_PTR.store(&mut state as *mut _, Ordering::SeqCst);
 
@@ -820,6 +864,10 @@ pub fn run_event_loop<O: OutputBackend + Send + 'static>(
             while let Some(request) = window.next_request() {
                 match request {
                     crate::settings_process::Request::Apply(config) => {
+                        #[cfg(feature = "semantic-hints")]
+                        if let Some(runtime) = state.semantic.as_mut() {
+                            runtime.request_cancel();
+                        }
                         let result = state.hook.apply_config(*config);
                         if result.is_ok()
                             && let Some(home) = state.home_window.as_ref()
@@ -836,6 +884,7 @@ pub fn run_event_loop<O: OutputBackend + Send + 'static>(
             }
         }
         if let Some(leader) = crate::practice_dialog::take_completed_leader() {
+            state.cancel_semantic();
             let mut config = state.hook.current_config();
             config.settings.leader = leader;
             config.practice_completed_version = crate::practice::PRACTICE_VERSION;
@@ -906,6 +955,9 @@ pub fn run_event_loop<O: OutputBackend + Send + 'static>(
         if let Some(tray) = tray.as_mut() {
             while let Ok(event) = crate::tray::menu_events().try_recv() {
                 let command = tray.resolve(&event.id);
+                if command.is_some() {
+                    state.cancel_semantic();
+                }
                 match command {
                     Some(crate::tray::MenuCommand::ShowGrid) => {
                         if let Err(e) = state.hook.show_grid(true) {
@@ -958,6 +1010,7 @@ pub fn run_event_loop<O: OutputBackend + Send + 'static>(
         if last_display_check.elapsed().as_secs() >= 1 {
             let next = crate::display::displays();
             if crate::display::layout_changed(&displays, &next) {
+                state.cancel_semantic();
                 let mut cursor = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
                 unsafe {
                     windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut cursor);
@@ -981,6 +1034,17 @@ pub fn run_event_loop<O: OutputBackend + Send + 'static>(
                 }
                 last_tick = now;
             }
+        }
+        #[cfg(feature = "semantic-hints")]
+        if let Some(runtime) = state.semantic.as_mut() {
+            let allowed = !settings_focused
+                && !practice_focused
+                && !home_focused
+                && state.error.is_none()
+                && !state.hook.sm().is_paused()
+                && !state.hook.sm().is_leader_armed()
+                && state.hook.sm().layer() == clickless_core::Layer::Initial;
+            runtime.pump(state.start_time, allowed, &mut state.hook.out);
         }
         // Present queued overlay frames between message drains; the keyboard
         // callback and periodic poll only record the intent.

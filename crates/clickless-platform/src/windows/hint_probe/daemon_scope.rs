@@ -14,6 +14,7 @@ use windows_sys::Win32::System::StationsAndDesktops::{
     GetThreadDesktop, GetUserObjectInformationW, UOI_IO,
 };
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GetAncestor, IsIconic, IsWindowVisible, WindowFromPoint,
 };
@@ -28,6 +29,7 @@ pub struct DaemonScope {
     hwnd: usize,
     identity: WindowIdentity,
     local_revision: u64,
+    keyboard_layout: usize,
     bounds: Rect,
     displays: Vec<Display>,
 }
@@ -75,6 +77,10 @@ impl DaemonWatch {
             return Err("Foreground window unavailable".into());
         }
         let identity = WindowIdentity::capture(window)?;
+        let keyboard_layout = unsafe { GetKeyboardLayout(identity.thread) } as usize;
+        if keyboard_layout == 0 || keyboard_layout & 0x3ff != 9 {
+            return Err("Semantic hints currently require an English keyboard layout".into());
+        }
         if !input_desktop(unsafe { GetCurrentThreadId() }) || !input_desktop(identity.thread) {
             return Err("Input desktop changed or unavailable".into());
         }
@@ -94,6 +100,7 @@ impl DaemonWatch {
             hwnd: window.0 as usize,
             identity,
             local_revision,
+            keyboard_layout,
             bounds,
             displays,
         })
@@ -215,6 +222,7 @@ mod tests {
                 root: 100,
             },
             local_revision: 99,
+            keyboard_layout: 0x409,
             bounds: Rect::new(0, 0, 100, 100),
             displays: vec![],
         };

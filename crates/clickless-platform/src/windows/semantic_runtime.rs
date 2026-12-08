@@ -1,0 +1,569 @@
+//! Opt-in move-only semantic runtime. The hook records bounded key intent;
+//! worker IPC and layered-window presentation happen outside the callback.
+use super::hint_probe::daemon_scope::{DaemonScope, DaemonWatch};
+use super::hint_probe::transport::Worker;
+use super::overlay::WindowsOverlay;
+use clickless_core::backend::OutputBackend;
+use clickless_core::hints::Outcome;
+use clickless_core::hints::key_ownership::{KeyOwnership, Owner, PhysicalKeyId};
+use clickless_core::hints::lifecycle::{Controller, Request, Scope};
+use clickless_core::hints::presentation::{SemanticFrame, SemanticStatus, semantic_frame, status_frame};
+use clickless_core::hints::snapshot::{DiscoverySnapshot, PointOrigin, SelectionToken};
+use std::collections::VecDeque;
+use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+use windows_sys::Win32::UI::WindowsAndMessaging::KBDLLHOOKSTRUCT;
+
+const ACTIVATION: u32 = 0x77; // F8, only with explicit opt-in.
+const ESC: u32 = 0x1b;
+const BACKSPACE: u32 = 0x08;
+const QUEUE_CAP: usize = 16;
+const IPC_BUDGET: Duration = Duration::from_millis(500);
+const SESSION_BUDGET: Duration = Duration::from_secs(20);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Intent {
+    Activate,
+    Letter(char),
+    Backspace,
+}
+
+fn label(vk: u32) -> Option<char> {
+    let key = char::from_u32(vk)?.to_ascii_lowercase();
+    "asdfghjkl".contains(key).then_some(key)
+}
+
+struct HookKey {
+    id: PhysicalKeyId,
+    vk: u32,
+    down: bool,
+    injected: bool,
+}
+
+struct Capture {
+    owners: KeyOwnership,
+    queue: VecDeque<Intent>,
+    active: bool,
+    ready: bool,
+    cancelled: bool,
+}
+
+impl Capture {
+    fn new() -> Self {
+        Self {
+            owners: KeyOwnership::default(),
+            queue: VecDeque::with_capacity(QUEUE_CAP),
+            active: false,
+            ready: false,
+            cancelled: false,
+        }
+    }
+
+    fn cancel(&mut self) {
+        if self.active {
+            self.cancelled = true;
+        }
+        self.active = false;
+        self.ready = false;
+        self.queue.clear();
+    }
+
+    fn key(
+        &mut self,
+        key: HookKey,
+        allowed: bool,
+        can_start: bool,
+        modifiers_held: bool,
+    ) -> Option<bool> {
+        if key.injected {
+            if self.active {
+                self.cancel();
+                return Some(false);
+            }
+            return None;
+        }
+        if !allowed {
+            self.cancel();
+        }
+        if !key.down {
+            return (self.owners.up(key.id) == Owner::Captured).then_some(true);
+        }
+        let activation = allowed
+            && can_start
+            && !self.active
+            && !self.cancelled
+            && key.vk == ACTIVATION
+            && self.owners.is_empty()
+            && !modifiers_held;
+        let semantic_key = self.active
+            && (matches!(key.vk, ACTIVATION | ESC | BACKSPACE) || label(key.vk).is_some());
+        let owner = if activation || semantic_key {
+            Owner::Captured
+        } else {
+            Owner::Passthrough
+        };
+        let decision = self.owners.down(key.id, owner);
+        if decision.owner == Owner::Passthrough {
+            if decision.fresh && self.active {
+                self.cancel();
+            }
+            return None;
+        }
+        if !decision.fresh {
+            return Some(true);
+        }
+        if activation {
+            self.active = true;
+            self.queue.push_back(Intent::Activate);
+        } else if matches!(key.vk, ESC | ACTIVATION) || !self.ready || self.queue.len() >= QUEUE_CAP {
+            self.cancel();
+        } else {
+            let intent = if key.vk == BACKSPACE {
+                Intent::Backspace
+            } else if let Some(letter) = label(key.vk) {
+                Intent::Letter(letter)
+            } else {
+                self.cancel();
+                return Some(true);
+            };
+            self.queue.push_back(intent);
+        }
+        Some(true)
+    }
+}
+
+struct Verify {
+    token: SelectionToken,
+    until: Instant,
+}
+
+enum Reply {
+    Discovered(Result<DiscoverySnapshot, String>),
+    Verified(Result<SelectionToken, String>),
+}
+
+struct Session {
+    local: DaemonScope,
+    request: Request,
+    scope: Option<Scope>,
+    presentation: Option<SemanticFrame>,
+    commands: SyncSender<Verify>,
+    replies: Receiver<Reply>,
+    thread: JoinHandle<()>,
+    expires: Instant,
+    last_check: Instant,
+    verify_until: Option<Instant>,
+}
+
+pub(super) struct Runtime {
+    capture: Capture,
+    controller: Controller,
+    watch: DaemonWatch,
+    overlay: Option<WindowsOverlay>,
+    session: Option<Session>,
+    retired: Option<JoinHandle<()>>,
+    epoch: u64,
+    status_until: Option<Instant>,
+}
+
+impl Runtime {
+    pub(super) fn from_env() -> Result<Option<Self>, String> {
+        let Some(value) = std::env::var_os("CLICKLESS_SEMANTIC_HOTKEY") else {
+            return Ok(None);
+        };
+        if value.to_str() != Some("F8") || super::scancode::vk_to_logical(ACTIVATION).is_some() {
+            return Err("Unsupported semantic activation key".into());
+        }
+        super::hint_probe::verify_startup_dpi()?;
+        Ok(Some(Self {
+            capture: Capture::new(),
+            controller: Controller::default(),
+            watch: DaemonWatch::start()?,
+            overlay: None,
+            session: None,
+            retired: None,
+            epoch: 0,
+            status_until: None,
+        }))
+    }
+
+    pub(super) fn key(&mut self, key: KBDLLHOOKSTRUCT, down: bool, allowed: bool) -> Option<bool> {
+        let Ok(scan) = u16::try_from(key.scanCode) else {
+            self.capture.cancel();
+            return Some(false);
+        };
+        let modifiers = down
+            && key.vkCode == ACTIVATION
+            && [0x10, 0x11, 0x12, 0x5b, 0x5c]
+                .iter()
+                .any(|vk| unsafe { GetAsyncKeyState(*vk) } < 0);
+        self.capture.key(
+            HookKey {
+                id: PhysicalKeyId::from_windows(scan, key.flags & 1 != 0, key.vkCode),
+                vk: key.vkCode,
+                down,
+                injected: key.flags & 0x10 != 0,
+            },
+            allowed,
+            self.session.is_none() && self.retired.is_none() && self.status_until.is_none(),
+            modifiers,
+        )
+    }
+
+    pub(super) fn request_cancel(&mut self) {
+        self.capture.cancel();
+    }
+
+    fn show(&mut self, frame: &SemanticFrame) -> Result<(), String> {
+        if self.overlay.is_none() {
+            self.overlay = Some(WindowsOverlay::new()?);
+        }
+        let result = self.overlay.as_mut().unwrap().show_semantic(frame);
+        if result.is_err() {
+            self.overlay = None;
+        }
+        result
+    }
+
+    fn hide(&mut self) -> Result<(), String> {
+        if let Some(overlay) = self.overlay.as_mut() {
+            let result = overlay.hide_semantic();
+            if result.is_err() {
+                self.overlay = None;
+            }
+            result?;
+        }
+        Ok(())
+    }
+
+    fn retire(&mut self) {
+        if let Some(session) = self.session.take() {
+            // Dropping channels cancels the generation; the thread owns the
+            // authenticated job and has bounded IPC/idle deadlines.
+            self.retired = Some(session.thread);
+        }
+    }
+
+    fn reap(&mut self) {
+        if self.retired.as_ref().is_some_and(JoinHandle::is_finished)
+            && let Some(thread) = self.retired.take()
+        {
+            let _ = thread.join();
+        }
+    }
+
+    pub(super) fn stop(&mut self) {
+        self.capture.cancel();
+        self.capture.cancelled = false;
+        self.controller.cancel();
+        self.status_until = None;
+        self.retire();
+        let _ = self.hide();
+    }
+
+    fn status(&mut self, status: SemanticStatus) -> Result<(), String> {
+        let frame = status_frame(&crate::display::monitor_rects(), status)?;
+        self.show(&frame)?;
+        self.capture.active = true;
+        self.capture.ready = false;
+        self.status_until = Some(Instant::now() + Duration::from_secs(2));
+        Ok(())
+    }
+
+    fn start(&mut self, clock: Instant) -> Result<(), String> {
+        let started = Instant::now();
+        let local = self.watch.capture()?;
+        self.epoch = self.epoch.checked_add(1).ok_or("Worker epoch exhausted")?;
+        let request = self
+            .controller
+            .begin(local.controller_scope(self.epoch), millis(clock), 500, 10_000)
+            .map_err(|_| "Cannot begin semantic generation")?;
+        let pending = status_frame(&local.monitor_rects(), SemanticStatus::Scanning)?;
+        self.show(&pending)?;
+        let executable = std::env::current_exe().map_err(|_| "Worker executable unavailable")?;
+        let (commands, command_rx) = sync_channel::<Verify>(1);
+        let (reply_tx, replies) = sync_channel(1);
+        let epoch = self.epoch;
+        let generation = request.generation();
+        let until = started + IPC_BUDGET;
+        let thread = thread::Builder::new()
+            .name("clickless-semantic-session".into())
+            .spawn(move || {
+                let discovery = (|| {
+                    let mut worker = Worker::spawn(&executable, epoch, until)?;
+                    let snapshot = worker.discover(generation, until)?;
+                    Ok::<_, String>((worker, snapshot))
+                })();
+                let (mut worker, snapshot) = match discovery {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        let _ = reply_tx.send(Reply::Discovered(Err(error)));
+                        return;
+                    }
+                };
+                if reply_tx.send(Reply::Discovered(Ok(snapshot))).is_err() {
+                    return;
+                }
+                if let Ok(verify) = command_rx.recv_timeout(SESSION_BUDGET) {
+                    let result = worker.verify(verify.token, verify.until);
+                    let _ = reply_tx.send(Reply::Verified(result));
+                }
+            })
+            .map_err(|_| "Cannot start semantic supervisor")?;
+        self.session = Some(Session {
+            local,
+            request,
+            scope: None,
+            presentation: None,
+            commands,
+            replies,
+            thread,
+            expires: started + SESSION_BUDGET,
+            last_check: started,
+            verify_until: None,
+        });
+        Ok(())
+    }
+
+    fn redraw(&mut self) -> Result<(), String> {
+        let snapshot = self.controller.snapshot().ok_or("No active semantic snapshot")?;
+        let monitors: Vec<_> = snapshot.monitors().iter().map(|m| m.bounds).collect();
+        let frame = semantic_frame(self.controller.visible(), &monitors, snapshot.truncated())?;
+        self.show(&frame)?;
+        self.session.as_mut().ok_or("No semantic session")?.presentation = Some(frame);
+        self.capture.ready = true;
+        Ok(())
+    }
+
+    fn handle_key(&mut self, intent: Intent, clock: Instant) -> Result<(), String> {
+        let session = self.session.as_mut().ok_or("No semantic session")?;
+        let scope = session.scope.ok_or("Semantic labels are not ready")?;
+        self.watch.still_current(&session.local)?;
+        let now = millis(clock);
+        let outcome = match intent {
+            Intent::Letter(key) => self.controller.press(key, scope, now),
+            Intent::Backspace => self.controller.backspace(scope, now),
+            Intent::Activate => return Err("Unexpected semantic activation".into()),
+        };
+        match outcome {
+            Outcome::Pending | Outcome::NoMatch => self.redraw(),
+            Outcome::Selected { target, .. } => {
+                if !session.presentation.as_ref().is_some_and(|p| p.directly_visible(target.id))
+                    || !self.capture.queue.is_empty()
+                {
+                    return Err("Semantic label not independently visible; narrow or use grid".into());
+                }
+                let token = self.controller.selection().ok_or("Selection token missing")?;
+                self.capture.ready = false;
+                // Synchronous native presentation acknowledgment precedes
+                // the verification request. A failed hide never dispatches.
+                self.hide()?;
+                let session = self.session.as_mut().ok_or("No semantic session")?;
+                session.presentation = None;
+                let until = Instant::now() + IPC_BUDGET;
+                session.verify_until = Some(until);
+                session
+                    .commands
+                    .try_send(Verify { token, until })
+                    .map_err(|_| "Semantic verification unavailable".into())
+            }
+            Outcome::Closed => Err("Semantic selection expired".into()),
+        }
+    }
+
+    fn handle_reply(
+        &mut self,
+        reply: Reply,
+        clock: Instant,
+        out: &mut impl OutputBackend,
+    ) -> Result<(), String> {
+        let session = self.session.as_mut().ok_or("No semantic session")?;
+        match reply {
+            Reply::Discovered(result) => {
+                let snapshot = result?;
+                let scope = self.watch.correlate(
+                    &session.local,
+                    &snapshot,
+                    self.epoch,
+                    session.request.generation(),
+                )?;
+                let candidates: Vec<_> = snapshot
+                    .candidates()
+                    .iter()
+                    .copied()
+                    .filter(|c| c.point_origin == PointOrigin::ProviderPoint)
+                    .collect();
+                if candidates.is_empty() {
+                    self.stop();
+                    return self.status(SemanticStatus::Empty);
+                }
+                let partial = snapshot.truncated() || candidates.len() != snapshot.candidates().len();
+                let snapshot = DiscoverySnapshot::new(
+                    snapshot.worker_epoch(),
+                    snapshot.generation(),
+                    snapshot.window(),
+                    snapshot.coordinate_space(),
+                    snapshot.monitors().to_vec(),
+                    candidates,
+                )
+                .map_err(|_| "Invalid provider-point snapshot")?
+                .with_truncated(partial);
+                self.controller
+                    .accept_correlated(
+                        session.request,
+                        session.local.controller_scope(self.epoch),
+                        scope,
+                        millis(clock),
+                        snapshot,
+                    )
+                    .map_err(|_| "Semantic discovery expired or stale")?;
+                session.scope = Some(scope);
+                self.redraw()
+            }
+            Reply::Verified(result) => {
+                let observed = result?;
+                let scope = session.scope.ok_or("Semantic scope missing")?;
+                let until = session.verify_until.ok_or("Unexpected semantic verification")?;
+                if Instant::now() >= until || self.capture.ready || !self.capture.queue.is_empty() {
+                    return Err("Semantic verification expired or interrupted".into());
+                }
+                let requested = self.controller.selection().ok_or("Selection token missing")?;
+                let token = self
+                    .controller
+                    .take_verified(requested, scope, millis(clock), Some(observed))
+                    .ok_or("Semantic verification did not match")?;
+                let point = self.watch.checked_point(&session.local, token)?;
+                if Instant::now() >= until {
+                    return Err("Semantic point expired before output".into());
+                }
+                // Exactly one existing absolute pointer move. No click,
+                // invocation, inferred center, retry or automatic next mode.
+                out.move_abs(point.0, point.1)?;
+                self.stop();
+                Ok(())
+            }
+        }
+    }
+
+    fn pump_inner(
+        &mut self,
+        clock: Instant,
+        allowed: bool,
+        out: &mut impl OutputBackend,
+    ) -> Result<(), String> {
+        self.reap();
+        if !allowed {
+            self.capture.cancel();
+        }
+        if self.capture.cancelled {
+            self.stop();
+            return Ok(());
+        }
+        if let Some(until) = self.status_until {
+            if Instant::now() >= until {
+                self.stop();
+            }
+            return Ok(());
+        }
+        if !self.capture.active {
+            return Ok(());
+        }
+        if let Some(session) = self.session.as_mut() {
+            if Instant::now() >= session.expires
+                || session.verify_until.is_some_and(|until| Instant::now() >= until)
+            {
+                return Err("Semantic session expired".into());
+            }
+            if session.last_check.elapsed() >= Duration::from_millis(100) {
+                self.watch.still_current(&session.local)?;
+                session.last_check = Instant::now();
+            }
+            if let Some(scope) = session.scope {
+                self.controller.invalidate_if_changed(scope, millis(clock));
+                if self.controller.snapshot().is_none() && self.controller.selection().is_none() {
+                    return Err("Semantic session expired".into());
+                }
+            }
+        }
+        while let Some(intent) = self.capture.queue.pop_front() {
+            if intent == Intent::Activate {
+                self.start(clock)?;
+            } else {
+                self.handle_key(intent, clock)?;
+            }
+        }
+        let reply = self.session.as_ref().map(|session| session.replies.try_recv());
+        match reply {
+            Some(Ok(reply)) => self.handle_reply(reply, clock, out),
+            Some(Err(TryRecvError::Disconnected)) => Err("Semantic worker disconnected".into()),
+            _ => Ok(()),
+        }
+    }
+
+    pub(super) fn pump(
+        &mut self,
+        clock: Instant,
+        allowed: bool,
+        out: &mut impl OutputBackend,
+    ) {
+        if let Err(error) = self.pump_inner(clock, allowed, out) {
+            self.stop();
+            crate::gui_error::log_event(&format!("semantic session cancelled: {error}"));
+            if allowed {
+                let _ = self.status(SemanticStatus::Unavailable);
+            }
+        }
+    }
+}
+
+fn millis(clock: Instant) -> u64 {
+    clock.elapsed().as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(vk: u32, down: bool, injected: bool) -> HookKey {
+        HookKey {
+            id: PhysicalKeyId::from_windows(0, false, vk),
+            vk,
+            down,
+            injected,
+        }
+    }
+
+    #[test]
+    fn activation_repeat_cancel_and_release_are_balanced() {
+        let mut capture = Capture::new();
+        assert_eq!(capture.key(key(ACTIVATION, true, false), true, true, false), Some(true));
+        assert_eq!(capture.key(key(ACTIVATION, true, false), true, true, false), Some(true));
+        assert_eq!(capture.queue.len(), 1);
+        assert_eq!(capture.key(key(ESC, true, false), true, false, false), Some(true));
+        assert!(capture.cancelled);
+        assert_eq!(capture.key(key(ACTIVATION, false, false), false, false, false), Some(true));
+        assert_eq!(capture.key(key(ESC, false, false), false, false, false), Some(true));
+        assert!(capture.owners.is_empty());
+    }
+
+    #[test]
+    fn injected_or_modified_activation_does_not_start() {
+        let mut capture = Capture::new();
+        assert_eq!(capture.key(key(ACTIVATION, true, true), true, true, false), None);
+        assert_eq!(capture.key(key(ACTIVATION, true, false), true, true, true), None);
+        assert!(!capture.active);
+    }
+
+    #[test]
+    fn typing_before_presentation_cancels_instead_of_selecting() {
+        let mut capture = Capture::new();
+        capture.key(key(ACTIVATION, true, false), true, true, false);
+        capture.key(key(ACTIVATION, false, false), true, true, false);
+        assert_eq!(capture.key(key(0x41, true, false), true, false, false), Some(true));
+        assert!(capture.cancelled);
+        assert!(capture.queue.is_empty());
+        assert_eq!(capture.key(key(0x41, false, false), false, false, false), Some(true));
+    }
+}
