@@ -784,10 +784,9 @@ impl ProbeSession {
             // A live hit at the old point is not sufficient if the provider's
             // actionable point has changed since discovery. Do not substitute
             // a newly reported point: it was not the selected evidence.
-            let current = unsafe {
-                element.GetCurrentPropertyValueEx(UIA_ClickablePointPropertyId, true)
-            }
-            .map_err(|_| "Native clickable point unavailable")?;
+            let current =
+                unsafe { element.GetCurrentPropertyValueEx(UIA_ClickablePointPropertyId, true) }
+                    .map_err(|_| "Native clickable point unavailable")?;
             if decode_point(&current) != Some((x, y)) {
                 return Err("Native clickable point changed".into());
             }
