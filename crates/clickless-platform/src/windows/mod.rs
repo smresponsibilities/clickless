@@ -730,7 +730,10 @@ pub fn run_event_loop<O: OutputBackend + Send + 'static>(
                         && !state.hook.sm().is_leader_armed()
                         && state.hook.sm().layer() == clickless_core::Layer::Initial
                         && !state.home_window.as_ref().is_some_and(|w| w.has_focus())
-                        && !state.practice_window.as_ref().is_some_and(|w| w.has_focus());
+                        && !state
+                            .practice_window
+                            .as_ref()
+                            .is_some_and(|w| w.has_focus());
                     if let Some(consumed) = runtime.key(kbd, is_down, allowed) {
                         return if consumed {
                             1

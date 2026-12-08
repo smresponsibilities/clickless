@@ -7,7 +7,9 @@ use clickless_core::backend::OutputBackend;
 use clickless_core::hints::Outcome;
 use clickless_core::hints::key_ownership::{KeyOwnership, Owner, PhysicalKeyId};
 use clickless_core::hints::lifecycle::{Controller, Request, Scope};
-use clickless_core::hints::presentation::{SemanticFrame, SemanticStatus, semantic_frame, status_frame};
+use clickless_core::hints::presentation::{
+    SemanticFrame, SemanticStatus, semantic_frame, status_frame,
+};
 use clickless_core::hints::snapshot::{DiscoverySnapshot, PointOrigin, SelectionToken};
 use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
@@ -31,6 +33,9 @@ enum Intent {
 }
 
 fn label(vk: u32) -> Option<char> {
+    if !(0x41..=0x5a).contains(&vk) {
+        return None;
+    }
     let key = char::from_u32(vk)?.to_ascii_lowercase();
     "asdfghjkl".contains(key).then_some(key)
 }
@@ -117,7 +122,8 @@ impl Capture {
         if activation {
             self.active = true;
             self.queue.push_back(Intent::Activate);
-        } else if matches!(key.vk, ESC | ACTIVATION) || !self.ready || self.queue.len() >= QUEUE_CAP {
+        } else if matches!(key.vk, ESC | ACTIVATION) || !self.ready || self.queue.len() >= QUEUE_CAP
+        {
             self.cancel();
         } else {
             let intent = if key.vk == BACKSPACE {
@@ -153,6 +159,7 @@ struct Session {
     replies: Receiver<Reply>,
     thread: JoinHandle<()>,
     expires: Instant,
+    discovery_until: Instant,
     last_check: Instant,
     verify_until: Option<Instant>,
 }
@@ -278,7 +285,12 @@ impl Runtime {
         self.epoch = self.epoch.checked_add(1).ok_or("Worker epoch exhausted")?;
         let request = self
             .controller
-            .begin(local.controller_scope(self.epoch), millis(clock), 500, 10_000)
+            .begin(
+                local.controller_scope(self.epoch),
+                millis(clock),
+                500,
+                10_000,
+            )
             .map_err(|_| "Cannot begin semantic generation")?;
         let pending = status_frame(&local.monitor_rects(), SemanticStatus::Scanning)?;
         self.show(&pending)?;
@@ -321,6 +333,7 @@ impl Runtime {
             replies,
             thread,
             expires: started + SESSION_BUDGET,
+            discovery_until: until,
             last_check: started,
             verify_until: None,
         });
@@ -328,11 +341,17 @@ impl Runtime {
     }
 
     fn redraw(&mut self) -> Result<(), String> {
-        let snapshot = self.controller.snapshot().ok_or("No active semantic snapshot")?;
+        let snapshot = self
+            .controller
+            .snapshot()
+            .ok_or("No active semantic snapshot")?;
         let monitors: Vec<_> = snapshot.monitors().iter().map(|m| m.bounds).collect();
         let frame = semantic_frame(self.controller.visible(), &monitors, snapshot.truncated())?;
         self.show(&frame)?;
-        self.session.as_mut().ok_or("No semantic session")?.presentation = Some(frame);
+        self.session
+            .as_mut()
+            .ok_or("No semantic session")?
+            .presentation = Some(frame);
         self.capture.ready = true;
         Ok(())
     }
@@ -350,12 +369,20 @@ impl Runtime {
         match outcome {
             Outcome::Pending | Outcome::NoMatch => self.redraw(),
             Outcome::Selected { target, .. } => {
-                if !session.presentation.as_ref().is_some_and(|p| p.directly_visible(target.id))
+                if !session
+                    .presentation
+                    .as_ref()
+                    .is_some_and(|p| p.directly_visible(target.id))
                     || !self.capture.queue.is_empty()
                 {
-                    return Err("Semantic label not independently visible; narrow or use grid".into());
+                    return Err(
+                        "Semantic label not independently visible; narrow or use grid".into(),
+                    );
                 }
-                let token = self.controller.selection().ok_or("Selection token missing")?;
+                let token = self
+                    .controller
+                    .selection()
+                    .ok_or("Selection token missing")?;
                 self.capture.ready = false;
                 // Synchronous native presentation acknowledgment precedes
                 // the verification request. A failed hide never dispatches.
@@ -399,7 +426,8 @@ impl Runtime {
                     self.stop();
                     return self.status(SemanticStatus::Empty);
                 }
-                let partial = snapshot.truncated() || candidates.len() != snapshot.candidates().len();
+                let partial =
+                    snapshot.truncated() || candidates.len() != snapshot.candidates().len();
                 let snapshot = DiscoverySnapshot::new(
                     snapshot.worker_epoch(),
                     snapshot.generation(),
@@ -425,11 +453,16 @@ impl Runtime {
             Reply::Verified(result) => {
                 let observed = result?;
                 let scope = session.scope.ok_or("Semantic scope missing")?;
-                let until = session.verify_until.ok_or("Unexpected semantic verification")?;
+                let until = session
+                    .verify_until
+                    .ok_or("Unexpected semantic verification")?;
                 if Instant::now() >= until || self.capture.ready || !self.capture.queue.is_empty() {
                     return Err("Semantic verification expired or interrupted".into());
                 }
-                let requested = self.controller.selection().ok_or("Selection token missing")?;
+                let requested = self
+                    .controller
+                    .selection()
+                    .ok_or("Selection token missing")?;
                 let token = self
                     .controller
                     .take_verified(requested, scope, millis(clock), Some(observed))
@@ -472,7 +505,10 @@ impl Runtime {
         }
         if let Some(session) = self.session.as_mut() {
             if Instant::now() >= session.expires
-                || session.verify_until.is_some_and(|until| Instant::now() >= until)
+                || (session.scope.is_none() && Instant::now() >= session.discovery_until)
+                || session
+                    .verify_until
+                    .is_some_and(|until| Instant::now() >= until)
             {
                 return Err("Semantic session expired".into());
             }
@@ -494,7 +530,10 @@ impl Runtime {
                 self.handle_key(intent, clock)?;
             }
         }
-        let reply = self.session.as_ref().map(|session| session.replies.try_recv());
+        let reply = self
+            .session
+            .as_ref()
+            .map(|session| session.replies.try_recv());
         match reply {
             Some(Ok(reply)) => self.handle_reply(reply, clock, out),
             Some(Err(TryRecvError::Disconnected)) => Err("Semantic worker disconnected".into()),
@@ -502,12 +541,7 @@ impl Runtime {
         }
     }
 
-    pub(super) fn pump(
-        &mut self,
-        clock: Instant,
-        allowed: bool,
-        out: &mut impl OutputBackend,
-    ) {
+    pub(super) fn pump(&mut self, clock: Instant, allowed: bool, out: &mut impl OutputBackend) {
         if let Err(error) = self.pump_inner(clock, allowed, out) {
             self.stop();
             crate::gui_error::log_event(&format!("semantic session cancelled: {error}"));
@@ -538,21 +572,51 @@ mod tests {
     #[test]
     fn activation_repeat_cancel_and_release_are_balanced() {
         let mut capture = Capture::new();
-        assert_eq!(capture.key(key(ACTIVATION, true, false), true, true, false), Some(true));
-        assert_eq!(capture.key(key(ACTIVATION, true, false), true, true, false), Some(true));
+        assert_eq!(
+            capture.key(key(ACTIVATION, true, false), true, true, false),
+            Some(true)
+        );
+        assert_eq!(
+            capture.key(key(ACTIVATION, true, false), true, true, false),
+            Some(true)
+        );
         assert_eq!(capture.queue.len(), 1);
-        assert_eq!(capture.key(key(ESC, true, false), true, false, false), Some(true));
+        assert_eq!(
+            capture.key(key(ESC, true, false), true, false, false),
+            Some(true)
+        );
         assert!(capture.cancelled);
-        assert_eq!(capture.key(key(ACTIVATION, false, false), false, false, false), Some(true));
-        assert_eq!(capture.key(key(ESC, false, false), false, false, false), Some(true));
+        assert_eq!(
+            capture.key(key(ACTIVATION, false, false), false, false, false),
+            Some(true)
+        );
+        assert_eq!(
+            capture.key(key(ESC, false, false), false, false, false),
+            Some(true)
+        );
         assert!(capture.owners.is_empty());
+    }
+
+    #[test]
+    fn labels_accept_only_letter_virtual_keys() {
+        assert_eq!(label(0x41), Some('a'));
+        assert_eq!(label(0x4c), Some('l'));
+        for vk in 0x60..=0x6f {
+            assert_eq!(label(vk), None);
+        }
     }
 
     #[test]
     fn injected_or_modified_activation_does_not_start() {
         let mut capture = Capture::new();
-        assert_eq!(capture.key(key(ACTIVATION, true, true), true, true, false), None);
-        assert_eq!(capture.key(key(ACTIVATION, true, false), true, true, true), None);
+        assert_eq!(
+            capture.key(key(ACTIVATION, true, true), true, true, false),
+            None
+        );
+        assert_eq!(
+            capture.key(key(ACTIVATION, true, false), true, true, true),
+            None
+        );
         assert!(!capture.active);
     }
 
@@ -561,9 +625,15 @@ mod tests {
         let mut capture = Capture::new();
         capture.key(key(ACTIVATION, true, false), true, true, false);
         capture.key(key(ACTIVATION, false, false), true, true, false);
-        assert_eq!(capture.key(key(0x41, true, false), true, false, false), Some(true));
+        assert_eq!(
+            capture.key(key(0x41, true, false), true, false, false),
+            Some(true)
+        );
         assert!(capture.cancelled);
         assert!(capture.queue.is_empty());
-        assert_eq!(capture.key(key(0x41, false, false), false, false, false), Some(true));
+        assert_eq!(
+            capture.key(key(0x41, false, false), false, false, false),
+            Some(true)
+        );
     }
 }

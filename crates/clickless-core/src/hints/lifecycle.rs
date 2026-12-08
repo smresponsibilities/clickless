@@ -345,10 +345,7 @@ mod tests {
         let request = c.begin(SCOPE, 0, 10, 100).unwrap();
         c.accept_correlated(request, SCOPE, worker, 1, snapshot(request, worker))
             .unwrap();
-        assert!(matches!(
-            c.press('a', worker, 2),
-            Outcome::Selected { .. }
-        ));
+        assert!(matches!(c.press('a', worker, 2), Outcome::Selected { .. }));
         assert_eq!(c.selection().unwrap().window, worker.window);
         let request = c.begin(SCOPE, 3, 10, 100).unwrap();
         let changed = Scope {
