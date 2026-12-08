@@ -9,6 +9,7 @@ on:
       - 'scripts/download_metrics.py'
       - 'scripts/audit_linux_abi.py'
       - 'scripts/verify_distribution_bundle.py'
+      - 'scripts/plan_distribution_update.py'
       - 'scripts/ci_package_linux_desktop.sh'
       - 'scripts/ci_virtual_keyboard.py'
       - 'scripts/capture_unix_desktop.py'
@@ -390,4 +391,31 @@ jobs:
         with:
           name: scoop-installed-desktop
           path: ${{ runner.temp }}/scoop-desktop
+          if-no-files-found: error
+
+  package-update-plan:
+    needs: [candidates, homebrew-native, scoop-installed]
+    if: needs.candidates.outputs.version != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: distribution-candidates
+          path: verified
+      - name: Read destination package repositories and check duplicate submissions
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.candidates.outputs.version }}
+        run: python scripts/plan_distribution_update.py verified "$VERSION" --out package-update-plan.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-update-plan
+          path: package-update-plan.json
           if-no-files-found: error

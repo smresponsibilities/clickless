@@ -14,6 +14,7 @@ import prepare_distribution as distribution
 from download_metrics import summarize
 from audit_linux_abi import inspect
 from verify_distribution_bundle import verify
+from plan_distribution_update import decide, plan_target, version_key, TARGETS
 from prepare_distribution import assets, verify_bytes, parse_sums, render, normalized, validate_unix, NAMES, REPO
 
 class DistributionTests(unittest.TestCase):
@@ -223,6 +224,39 @@ class DistributionTests(unittest.TestCase):
             with patch("audit_linux_abi.inspect") as check:
                 self.run_fixture([release], blobs, out, "--audit-linux")
                 self.assertEqual(check.call_count, 3)
+
+    def test_promotion_guards(self):
+        mapping = TARGETS["smresponsibilities/scoop-bucket"]
+        path, source = next(iter(mapping.items()))
+        proposed = render("0.1.10", self.hashes)[source].encode()
+        old = render("0.1.9", self.hashes)[source].encode()
+        newer = render("0.2.0", self.hashes)[source].encode()
+        self.assertEqual(decide(path, None, proposed, "0.1.10"), "add")
+        self.assertEqual(decide(path, old, proposed, "0.1.10"), "update")
+        self.assertEqual(decide(path, proposed, proposed, "0.1.10"), "unchanged")
+        for bad in (newer, proposed + b"\n", b"{}"):
+            with self.assertRaises((ValueError, KeyError)):
+                decide(path, bad, proposed, "0.1.10")
+        with self.assertRaises(ValueError):
+            version_key("0.01.3")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / source).parent.mkdir(parents=True)
+            (root / source).write_bytes(proposed)
+            self.assertEqual(plan_target(mapping, {}, root, "0.1.10", [], False)["state"],
+                             "ready-for-owner-review")
+            self.assertEqual(plan_target(mapping, {}, root, "0.1.10", [{"number": 1}], False)["state"],
+                             "existing-pr-review")
+            self.assertEqual(plan_target(mapping, {}, root, "0.1.10", [], True)["state"],
+                             "existing-branch-review")
+            self.assertEqual(plan_target(mapping, {path: proposed}, root, "0.1.10", [], False)["state"],
+                             "unchanged")
+        for path, source in TARGETS["smresponsibilities/homebrew-tap"].items():
+            previous = render("0.1.9", self.hashes)[source].encode()
+            candidate = render("0.1.10", self.hashes)[source].encode()
+            self.assertEqual(decide(path, previous, candidate, "0.1.10"), "update")
+            with self.assertRaises(ValueError):
+                decide(path, candidate, previous, "0.1.9")
 
     def test_metrics(self):
         release, _ = self.fixture()
