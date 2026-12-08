@@ -181,6 +181,22 @@ try {
     Pump 700
     $start = $form.PointToScreen((New-Object Drawing.Point(30, 35)))
     $center = $button.PointToScreen((New-Object Drawing.Point(100, 40)))
+    # Independently query the fixture control before enabling the hook's
+    # selection path. A provider point need not equal a geometric center.
+    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase
+    $element = [System.Windows.Automation.AutomationElement]::FromHandle($button.Handle)
+    $reported = New-Object Windows.Point
+    if (-not $element.TryGetClickablePoint([ref]$reported)) {
+        throw 'Independent UIA oracle: native button has no clickable point'
+    }
+    $expectedX = [int][Math]::Round($reported.X, [MidpointRounding]::AwayFromZero)
+    $expectedY = [int][Math]::Round($reported.Y, [MidpointRounding]::AwayFromZero)
+    $topLeft = $button.PointToScreen([Drawing.Point]::Empty)
+    $buttonRect = New-Object Drawing.Rectangle($topLeft.X, $topLeft.Y, $button.Width, $button.Height)
+    if (-not $buttonRect.Contains($expectedX, $expectedY)) {
+        throw 'Independent UIA point outside actual native button'
+    }
+    Write-Host "Independent UIA point within WinForms control: $expectedX,$expectedY (center $($center.X),$($center.Y))"
     if (-not [SemanticOracle]::SetCursorPos($start.X, $start.Y)) { throw 'Cannot set fixture start cursor' }
     Assert-Cursor $start.X $start.Y
 
@@ -215,13 +231,13 @@ try {
     [SemanticOracle]::Key($form.Handle, 0x41, $nonce)
     Until 'cursor reaches independently located button' 1500 {
         $point = [SemanticOracle]::Cursor()
-        $point.X -eq $center.X -and $point.Y -eq $center.Y
+        $point.X -eq $expectedX -and $point.Y -eq $expectedY
     }
     $moveMs = $selection.ElapsedMilliseconds
     Assert-Foreground
     if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) { throw 'Overlay remains visible after movement' }
     Pump 250
-    Assert-Cursor $center.X $center.Y
+    Assert-Cursor $expectedX $expectedY
     $image = Capture-Fixture
     try { $image.Save((Join-Path $Evidence 'native-after-move.png'), [Drawing.Imaging.ImageFormat]::Png) }
     finally { $image.Dispose() }
@@ -229,7 +245,7 @@ try {
         activation_to_visible_ms = $visibleMs
         selection_to_move_ms = $moveMs
         sample_count = 1
-        cursor_matches_independent_button_center = $true
+        cursor_matches_independent_uia_point_inside_native_button = $true
         foreground_unchanged = $true
         click_count = $script:clicks
         escape_cancelled_without_move = $true

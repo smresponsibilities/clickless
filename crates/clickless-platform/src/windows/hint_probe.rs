@@ -246,6 +246,20 @@ fn decode_point(value: &VARIANT) -> Option<(i64, i64)> {
     Some((coords[0].round() as i64, coords[1].round() as i64))
 }
 
+// Some native controls omit the cached ClickablePoint property even when
+// UIA can return an actionable point through its dedicated live API.
+// A TRUE result is UIA evidence, not a locally inferred rectangle center.
+fn live_clickable_point(element: &IUIAutomationElement) -> Option<(i64, i64)> {
+    let mut point = POINT::default();
+    if !unsafe { element.GetClickablePoint(&mut point) }
+        .ok()?
+        .as_bool()
+    {
+        return None;
+    }
+    Some((i64::from(point.x), i64::from(point.y)))
+}
+
 // A bounded cache read avoids one GetRuntimeId RPC per discovered element.
 fn runtime_id(array: *const SAFEARRAY) -> Option<Vec<i32>> {
     if array.is_null()
@@ -350,10 +364,10 @@ fn candidate(
         if bounds.width <= 0 || bounds.height <= 0 {
             return None;
         }
-        let value = element
+        let provider_point = element
             .GetCachedPropertyValueEx(UIA_ClickablePointPropertyId, true)
-            .ok()?;
-        let provider_point = decode_point(&value)
+            .ok()
+            .and_then(|value| decode_point(&value))
             .filter(|&(x, y)| visible_bounds(bounds, window, monitors, (x, y)).is_some());
         let ((x, y), point_origin) = match provider_point {
             Some(point) => (point, PointOrigin::ProviderPoint),
@@ -575,6 +589,9 @@ impl ProbeSession {
         let mut points = HashMap::new();
         let mut retained = HashMap::new();
         let mut found = 0;
+        // Cap optional live point RPCs independently of the node limit.
+        // The existing cumulative supervisor deadline remains unchanged.
+        let mut live_point_budget = 64;
         let mut truncated = false;
         while let Some((element, depth, ancestors)) = stack.pop() {
             self.guard(window, started, revision)?;
@@ -595,7 +612,7 @@ impl ProbeSession {
             ]
             .contains(&role);
             let is_password = status.unwrap_or(text_bearing);
-            if let Some(candidate) = candidate(
+            if let Some(mut candidate) = candidate(
                 &element,
                 bounds,
                 &monitors,
@@ -608,6 +625,23 @@ impl ProbeSession {
                     break;
                 }
                 found += 1;
+                if self.fixture.is_none() && candidate.point_origin == PointOrigin::InferredCenter
+                {
+                    if live_point_budget == 0 {
+                        truncated = true;
+                    } else {
+                        live_point_budget -= 1;
+                        self.guard(window, started, revision)?;
+                        if let Some((x, y)) = live_clickable_point(&element)
+                            && candidate.target.bounds.contains(x, y)
+                            && !occluders.iter().any(|rect| rect.contains(x, y))
+                        {
+                            candidate.point = (x, y);
+                            candidate.point_origin = PointOrigin::ProviderPoint;
+                        }
+                        self.guard(window, started, revision)?;
+                    }
+                }
                 if let Some(runtime_id) = cached_runtime_id(&element) {
                     retained.insert(
                         candidate.target.id,
@@ -786,8 +820,10 @@ impl ProbeSession {
             // a newly reported point: it was not the selected evidence.
             let current =
                 unsafe { element.GetCurrentPropertyValueEx(UIA_ClickablePointPropertyId, true) }
-                    .map_err(|_| "Native clickable point unavailable")?;
-            if decode_point(&current) != Some((x, y)) {
+                    .ok()
+                    .and_then(|value| decode_point(&value))
+                    .or_else(|| live_clickable_point(element));
+            if current != Some((x, y)) {
                 return Err("Native clickable point changed".into());
             }
         }

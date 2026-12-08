@@ -472,14 +472,6 @@ impl Runtime {
                     .copied()
                     .filter(|c| c.point_origin == PointOrigin::ProviderPoint)
                     .collect();
-                if candidates.is_empty() {
-                    #[cfg(feature = "test-fixture-target")]
-                    if self.fixture_input.is_some() {
-                        crate::gui_error::log_event("semantic fixture: no provider points");
-                    }
-                    self.stop();
-                    return self.status(SemanticStatus::Empty);
-                }
                 #[cfg(feature = "test-fixture-target")]
                 if self.fixture_input.is_some() {
                     crate::gui_error::log_event(&format!(
@@ -487,6 +479,10 @@ impl Runtime {
                         candidates.len(),
                         snapshot.candidates().len()
                     ));
+                }
+                if candidates.is_empty() {
+                    self.stop();
+                    return self.status(SemanticStatus::Empty);
                 }
                 let partial =
                     snapshot.truncated() || candidates.len() != snapshot.candidates().len();
