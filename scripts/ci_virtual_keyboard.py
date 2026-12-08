@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 
-from evdev import UInput, ecodes
+from evdev import InputDevice, UInput, ecodes
 
 NAME = "Clickless CI fixture keyboard"
 UINPUT = "/dev/uinput"
@@ -31,7 +31,8 @@ def main():
     try:
         subprocess.run(["setfacl", "-m", f"u:{user}:rw", UINPUT], check=True)
         with UInput({ecodes.EV_KEY: [ecodes.KEY_CAPSLOCK, ecodes.KEY_A]},
-                    name=NAME, bustype=ecodes.BUS_VIRTUAL, devnode=UINPUT) as keyboard:
+                    name=NAME, bustype=ecodes.BUS_VIRTUAL, devnode=UINPUT,
+                    max_effects=0) as keyboard:
             device = None
             for _ in range(100):
                 for entry in Path("/sys/class/input").glob("event*"):
@@ -51,6 +52,15 @@ def main():
             path = Path("/dev/input", device)
             if not path.is_char_device():
                 raise RuntimeError("Fixture is not a character device")
+            # Inspect the kernel's actual capabilities, not just our requested mask.
+            with InputDevice(str(path)) as device_info:
+                capabilities = device_info.capabilities()
+                print(f"Kernel event types: {sorted(capabilities)}", flush=True)
+                allowed = {ecodes.EV_SYN, ecodes.EV_KEY, ecodes.EV_MSC,
+                           ecodes.EV_REL, ecodes.EV_SW, ecodes.EV_LED, ecodes.EV_REP}
+                unexpected = set(capabilities) - allowed
+                if unexpected:
+                    raise RuntimeError(f"Unexpected fixture event types: {sorted(unexpected)}")
             subprocess.run(["setfacl", "-m", f"u:{user}:rw", str(path)], check=True)
             (ready / "device.tmp").write_text(str(path) + "\n")
             (ready / "device.tmp").replace(ready / "device")
