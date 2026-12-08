@@ -23,11 +23,17 @@ fn prepared_worker_remains_read_only_and_replies_to_ping() {
     let until = Instant::now() + Duration::from_secs(5);
     let mut worker = Worker::spawn(executable, 1, until).expect("authenticated worker");
     let started = Instant::now();
-    worker.prepare(until).expect("prepare COM without discovery");
+    worker
+        .prepare(until)
+        .expect("prepare COM without discovery");
     let prepare_ms = started.elapsed().as_millis();
     worker.prepare(until).expect("idempotent preparation");
-    worker.ping(until).expect("ordinary empty ping remains supported");
-    worker.shutdown(until).expect("bounded prepared worker shutdown");
+    worker
+        .ping(until)
+        .expect("ordinary empty ping remains supported");
+    worker
+        .shutdown(until)
+        .expect("bounded prepared worker shutdown");
     eprintln!("windows-latest CI runner: provider_prepare_ms={prepare_ms}");
 }
 
