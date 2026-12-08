@@ -163,6 +163,56 @@ function Has-Label {
         $bmp.Dispose()
     }
 }
+# Use independent WinForms geometry and actual composited pixels, never
+# the worker's target ids, candidate list or renderer's internal frame.
+function Test-BadgePanel($bitmap, $control) {
+    $pixel = $bitmap.GetPixel($control.Left + 3, $control.Top + 3)
+    return ([Math]::Abs([int]$pixel.R - 24) -le 3 -and
+            [Math]::Abs([int]$pixel.G - 28) -le 3 -and
+            [Math]::Abs([int]$pixel.B - 38) -le 3)
+}
+function Test-DoubleGlyph($bitmap, $control, [string]$code) {
+    $glyphs = @{
+        l = @(12, 4, 4, 4, 4, 14, 0)
+        a = @(0, 14, 1, 15, 17, 15, 0)
+        s = @(0, 15, 16, 14, 1, 30, 0)
+    }
+    for ($letter = 0; $letter -lt 2; $letter++) {
+        $rows = $glyphs[[string]$code[$letter]]
+        for ($row = 0; $row -lt 7; $row++) {
+            for ($col = 0; $col -lt 5; $col++) {
+                $pixel = $bitmap.GetPixel(
+                    ($control.Left + 17 + 18 * $letter + 3 * $col),
+                    ($control.Top + 9 + 3 * $row))
+                $lit = $pixel.R -gt 220 -and $pixel.G -gt 220 -and $pixel.B -gt 220
+                $dark = $pixel.R -lt 65 -and $pixel.G -lt 65 -and $pixel.B -lt 65
+                $expected = ($rows[$row] -band (1 -shl (4 - $col))) -ne 0
+                if (($expected -and -not $lit) -or (-not $expected -and -not $dark)) {
+                    return $false
+                }
+            }
+        }
+    }
+    return $true
+}
+function Has-DenseFrame([bool]$narrowed) {
+    Assert-Foreground
+    if (-not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) { return $false }
+    $bmp = Capture-Fixture
+    try {
+        for ($i = 0; $i -lt 10; $i++) {
+            $expected = (-not $narrowed) -or $i -ge 8
+            if ((Test-BadgePanel $bmp $denseControls[$i]) -ne $expected) { return $false }
+        }
+        return ((Test-DoubleGlyph $bmp $denseControls[8] 'la') -and
+                (Test-DoubleGlyph $bmp $denseControls[9] 'ls'))
+    } finally { $bmp.Dispose() }
+}
+function Save-Fixture([string]$name) {
+    $image = Capture-Fixture
+    try { $image.Save((Join-Path $Evidence $name), [Drawing.Imaging.ImageFormat]::Png) }
+    finally { $image.Dispose() }
+}
 try {
     $form.Show()
     Pump 100
@@ -251,6 +301,67 @@ try {
         escape_cancelled_without_move = $true
         unmarked_injected_activation_rejected = $true
     } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'native-result.json')
+
+    # Ten separate real native controls force two-character labels. Their
+    # locations are spaced to avoid overlap, so missing pixels cannot be
+    # explained by a collision. Keep the same foreground HWND and daemon.
+    $denseControls = @($button)
+    for ($i = 1; $i -lt 10; $i++) {
+        $control = New-Object Windows.Forms.Button
+        $control.Text = "Target $i"
+        $control.Add_Click({ $script:clicks++ })
+        $form.Controls.Add($control)
+        $denseControls += $control
+    }
+    for ($i = 0; $i -lt 10; $i++) {
+        $denseControls[$i].SetBounds((20 + 100 * ($i % 4)), (25 + 65 * [Math]::Floor($i / 4)), 78, 44)
+    }
+    Pump 800
+    $denseTarget = $denseControls[9]
+    $element = [System.Windows.Automation.AutomationElement]::FromHandle($denseTarget.Handle)
+    $reported = New-Object Windows.Point
+    if (-not $element.TryGetClickablePoint([ref]$reported)) {
+        throw 'Dense oracle: last native button has no clickable point'
+    }
+    $denseX = [int][Math]::Round($reported.X, [MidpointRounding]::AwayFromZero)
+    $denseY = [int][Math]::Round($reported.Y, [MidpointRounding]::AwayFromZero)
+    $topLeft = $denseTarget.PointToScreen([Drawing.Point]::Empty)
+    $denseRect = New-Object Drawing.Rectangle($topLeft.X, $topLeft.Y, $denseTarget.Width, $denseTarget.Height)
+    if (-not $denseRect.Contains($denseX, $denseY)) { throw 'Dense oracle point outside native control' }
+    $start = $form.PointToScreen((New-Object Drawing.Point(5, 5)))
+    if (-not [SemanticOracle]::SetCursorPos($start.X, $start.Y)) { throw 'Cannot set dense start cursor' }
+    [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+    Until 'ten actual dense badges including la and ls' 2000 { Has-DenseFrame $false }
+    Assert-Cursor $start.X $start.Y
+    Save-Fixture 'dense-all-labels.png'
+    [SemanticOracle]::Key($form.Handle, 0x4c, $nonce)
+    Until 'prefix l hides eight unrelated badges' 1000 { Has-DenseFrame $true }
+    Assert-Cursor $start.X $start.Y
+    Save-Fixture 'dense-prefix-l.png'
+    [SemanticOracle]::Key($form.Handle, 0x08, $nonce)
+    Until 'backspace restores all ten stable badges' 1000 { Has-DenseFrame $false }
+    Assert-Cursor $start.X $start.Y
+    Save-Fixture 'dense-backspace.png'
+    [SemanticOracle]::Key($form.Handle, 0x4c, $nonce)
+    Until 'prefix l restored' 1000 { Has-DenseFrame $true }
+    [SemanticOracle]::Key($form.Handle, 0x53, $nonce)
+    Until 'ls moves cursor to independently located last button' 1500 {
+        $point = [SemanticOracle]::Cursor()
+        $point.X -eq $denseX -and $point.Y -eq $denseY
+    }
+    Assert-Foreground
+    if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) { throw 'Dense overlay remains visible after movement' }
+    Pump 250
+    Assert-Cursor $denseX $denseY
+    Save-Fixture 'dense-after-move.png'
+    @{
+        native_controls = 10
+        actual_glyphs = @('la', 'ls')
+        prefix_narrowing = $true
+        backspace_restored = $true
+        exact_last_target_cursor = $true
+        click_count = $script:clicks
+    } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'dense-result.json')
 } catch {
     @{
         error = $_.Exception.Message
