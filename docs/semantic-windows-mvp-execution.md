@@ -51,3 +51,7 @@ CI 48165927697 on bb24784 passed single-control and ten-control real hook/pixel/
 ### Native abort certification extension
 
 CI 48167627927 on b6c85c5 passed both native WinForms cases and Edge move-only E2E; screenshot artifact 16220531717. The next fixture phase exercises actual child movement without a root change, focus loss to a second synthetic HWND, stale keys on return, idle expiry and same-daemon successful recovery. Every abort starts from independently verified visible labels and requires unchanged OS cursor and zero clicks. No synthetic input is directed to the second window. These new abort tests require CI; no pass is claimed before execution.
+
+### Cold initialization reliability repair
+
+CI 48168920576 failed before the new abort phase: the previously passing first activation exceeded the 500 ms cumulative deadline. Keep the deadline; no test retry or relaxed acceptance. The opt-in runtime now prepares one authenticated worker and its COM provider on an idle supervisor thread, without scanning or retaining any desktop element until explicit activation. Preparation has a separate 2 s bounded startup budget; idle workers expire after 60 s, retirement is bounded, and discovery/verification each retain 500 ms. The transport's explicit prepare request uses the existing authenticated Ping frame with a fixed payload; ordinary empty Ping remains unchanged. Provider failures remain allowlisted. New code is not certified until CI passes.

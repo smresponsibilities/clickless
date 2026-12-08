@@ -140,6 +140,18 @@ impl Capture {
     }
 }
 
+struct Discover {
+    generation: u64,
+    until: Instant,
+}
+
+struct WarmWorker {
+    discover: SyncSender<Discover>,
+    commands: SyncSender<Verify>,
+    replies: Receiver<Reply>,
+    thread: JoinHandle<()>,
+}
+
 struct Verify {
     token: SelectionToken,
     until: Instant,
@@ -171,6 +183,8 @@ pub(super) struct Runtime {
     overlay: Option<WindowsOverlay>,
     session: Option<Session>,
     retired: Option<JoinHandle<()>>,
+    warm: Option<WarmWorker>,
+    warm_retry_at: Instant,
     epoch: u64,
     status_until: Option<Instant>,
     activation_stamp: Option<(usize, u64)>,
@@ -196,6 +210,8 @@ impl Runtime {
             overlay: None,
             session: None,
             retired: None,
+            warm: None,
+            warm_retry_at: Instant::now(),
             epoch: 0,
             status_until: None,
             activation_stamp: None,
@@ -285,6 +301,12 @@ impl Runtime {
     }
 
     fn reap(&mut self) {
+        if self.warm.as_ref().is_some_and(|w| w.thread.is_finished())
+            && let Some(warm) = self.warm.take()
+        {
+            let _ = warm.thread.join();
+            self.warm_retry_at = Instant::now() + IPC_BUDGET;
+        }
         if self.retired.as_ref().is_some_and(JoinHandle::is_finished)
             && let Some(thread) = self.retired.take()
         {
@@ -299,6 +321,9 @@ impl Runtime {
         self.activation_stamp = None;
         self.status_until = None;
         self.retire();
+        if let Some(warm) = self.warm.take() {
+            self.retired = Some(warm.thread);
+        }
         let _ = self.hide();
     }
 
@@ -308,6 +333,67 @@ impl Runtime {
         self.capture.active = true;
         self.capture.ready = false;
         self.status_until = Some(Instant::now() + Duration::from_secs(2));
+        Ok(())
+    }
+
+    // Keep at most one authenticated, idle worker. Warming does not scan
+    // the desktop, and may never dispatch an action. Startup has its own
+    // bounded preparation budget; discovery and verification still have
+    // the original 500 ms action deadlines.
+    fn warm_worker(&mut self) -> Result<(), String> {
+        if self.warm.is_some() || self.session.is_some() || self.retired.is_some() {
+            return Ok(());
+        }
+        if Instant::now() < self.warm_retry_at {
+            return Ok(());
+        }
+        self.epoch = self.epoch.checked_add(1).ok_or("Worker epoch exhausted")?;
+        let epoch = self.epoch;
+        let executable = std::env::current_exe().map_err(|_| "Worker executable unavailable")?;
+        let (discover, discover_rx) = sync_channel::<Discover>(1);
+        let (commands, command_rx) = sync_channel::<Verify>(1);
+        let (reply_tx, replies) = sync_channel(1);
+        let thread = thread::Builder::new()
+            .name("clickless-semantic-session".into())
+            .spawn(move || {
+                let preparation = (|| {
+                    let until = Instant::now() + Duration::from_secs(2);
+                    let mut worker = Worker::spawn(&executable, epoch, until)?;
+                    worker.prepare(until)?;
+                    Ok::<_, String>(worker)
+                })();
+                let Ok(discovery) = discover_rx.recv_timeout(Duration::from_secs(60)) else {
+                    return;
+                };
+                let result = preparation.and_then(|mut worker| {
+                    if Instant::now() >= discovery.until {
+                        return Err("Semantic discovery expired".into());
+                    }
+                    let snapshot = worker.discover(discovery.generation, discovery.until)?;
+                    Ok((worker, snapshot))
+                });
+                let (mut worker, snapshot) = match result {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        let _ = reply_tx.send(Reply::Discovered(Err(error)));
+                        return;
+                    }
+                };
+                if reply_tx.send(Reply::Discovered(Ok(snapshot))).is_err() {
+                    return;
+                }
+                if let Ok(verify) = command_rx.recv_timeout(SESSION_BUDGET) {
+                    let result = worker.verify(verify.token, verify.until);
+                    let _ = reply_tx.send(Reply::Verified(result));
+                }
+            })
+            .map_err(|_| "Cannot start semantic supervisor")?;
+        self.warm = Some(WarmWorker {
+            discover,
+            commands,
+            replies,
+            thread,
+        });
         Ok(())
     }
 
@@ -324,7 +410,10 @@ impl Runtime {
         {
             return Err("Fixture foreground scope changed".into());
         }
-        self.epoch = self.epoch.checked_add(1).ok_or("Worker epoch exhausted")?;
+        self.warm_worker()?;
+        if self.warm.is_none() {
+            return Err("Semantic worker unavailable".into());
+        }
         let request = self
             .controller
             .begin(
@@ -340,36 +429,17 @@ impl Runtime {
         }
         let pending = status_frame(&local.monitor_rects(), SemanticStatus::Scanning)?;
         self.show(&pending)?;
-        let executable = std::env::current_exe().map_err(|_| "Worker executable unavailable")?;
-        let (commands, command_rx) = sync_channel::<Verify>(1);
-        let (reply_tx, replies) = sync_channel(1);
-        let epoch = self.epoch;
-        let generation = request.generation();
         let until = started + IPC_BUDGET;
-        let thread = thread::Builder::new()
-            .name("clickless-semantic-session".into())
-            .spawn(move || {
-                let discovery = (|| {
-                    let mut worker = Worker::spawn(&executable, epoch, until)?;
-                    let snapshot = worker.discover(generation, until)?;
-                    Ok::<_, String>((worker, snapshot))
-                })();
-                let (mut worker, snapshot) = match discovery {
-                    Ok(pair) => pair,
-                    Err(error) => {
-                        let _ = reply_tx.send(Reply::Discovered(Err(error)));
-                        return;
-                    }
-                };
-                if reply_tx.send(Reply::Discovered(Ok(snapshot))).is_err() {
-                    return;
-                }
-                if let Ok(verify) = command_rx.recv_timeout(SESSION_BUDGET) {
-                    let result = worker.verify(verify.token, verify.until);
-                    let _ = reply_tx.send(Reply::Verified(result));
-                }
-            })
-            .map_err(|_| "Cannot start semantic supervisor")?;
+        let WarmWorker {
+            discover,
+            commands,
+            replies,
+            thread,
+        } = self.warm.take().ok_or("Semantic worker unavailable")?;
+        let sent = discover.try_send(Discover {
+            generation: request.generation(),
+            until,
+        });
         self.session = Some(Session {
             local,
             request,
@@ -383,7 +453,7 @@ impl Runtime {
             last_check: started,
             verify_until: None,
         });
-        Ok(())
+        sent.map_err(|_| "Semantic discovery unavailable".into())
     }
 
     fn redraw(&mut self) -> Result<(), String> {
@@ -547,6 +617,14 @@ impl Runtime {
         self.reap();
         if !allowed {
             self.capture.cancel();
+            if self.warm.is_some() {
+                self.stop();
+            }
+        } else if self.session.is_none()
+            && self.status_until.is_none()
+            && !self.capture.active
+        {
+            self.warm_worker()?;
         }
         if self.capture.cancelled {
             self.stop();
