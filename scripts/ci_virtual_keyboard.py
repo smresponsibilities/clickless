@@ -2,6 +2,7 @@
 """Private CI-only kernel keyboard; never select or grant access to host keyboards."""
 import os
 from pathlib import Path
+from contextlib import closing
 import pwd
 import re
 import signal
@@ -53,7 +54,7 @@ def main():
             if not path.is_char_device():
                 raise RuntimeError("Fixture is not a character device")
             # Inspect the kernel's actual capabilities, not just our requested mask.
-            with InputDevice(str(path)) as device_info:
+            with closing(InputDevice(str(path))) as device_info:
                 capabilities = device_info.capabilities()
                 print(f"Kernel event types: {sorted(capabilities)}", flush=True)
                 allowed = {ecodes.EV_SYN, ecodes.EV_KEY, ecodes.EV_MSC,
