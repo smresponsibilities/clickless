@@ -172,6 +172,15 @@ try {
                 # The independent raw walker must start at a passive child,
                 # not at the link itself, before the worker's verify counts.
                 $hit = $ae::FromPoint([System.Windows.Point]::new($x, $y))
+                if (-not $hit -or $hit.Current.ControlType -notin @($types::Text, $types::Image)) {
+                    throw 'Fixture link point did not hit a passive Text or Image leaf'
+                }
+                $leafId = $hit.GetRuntimeId()
+                $parentId = $node.GetRuntimeId()
+                if (-not $leafId -or -not $parentId -or
+                    (($leafId -join ',') -eq ($parentId -join ','))) {
+                    throw 'Fixture leaf runtime identity is not distinct from the link'
+                }
                 $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
                 $hops = 0
                 while ($hit -and -not $hit.Equals($node) -and $hops -lt 8) {

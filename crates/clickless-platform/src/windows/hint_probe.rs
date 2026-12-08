@@ -54,6 +54,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 const MAX_NODES: usize = 2048;
+const MAX_PROVIDER_CHILDREN: usize = 20_000;
 const MAX_DEPTH: usize = 40;
 const BUDGET: Duration = Duration::from_secs(5);
 
@@ -375,6 +376,19 @@ fn candidate(
     }
 }
 
+// UIA has already materialized the direct-child array at this point.
+// Limit local traversal separately from pathological provider fanout.
+fn bounded_child_count(count: usize, remaining: usize, depth: usize) -> Result<usize, String> {
+    if count > MAX_PROVIDER_CHILDREN {
+        return Err("UIA traversal limit reached; discarded scan.".into());
+    }
+    Ok(if depth >= MAX_DEPTH {
+        0
+    } else {
+        count.min(remaining)
+    })
+}
+
 struct RetainedCandidate {
     candidate: Candidate,
     element: IUIAutomationElement,
@@ -560,6 +574,7 @@ impl ProbeSession {
         let mut points = HashMap::new();
         let mut retained = HashMap::new();
         let mut found = 0;
+        let mut truncated = false;
         while let Some((element, depth, ancestors)) = stack.pop() {
             self.guard(window, started, revision)?;
             if visited >= MAX_NODES || depth > MAX_DEPTH {
@@ -588,7 +603,8 @@ impl ProbeSession {
                 is_password,
             ) {
                 if found >= MAX_TARGETS {
-                    return Err("Hint capacity reached; discarded scan.".into());
+                    truncated = true;
+                    break;
                 }
                 found += 1;
                 if let Some(runtime_id) = cached_runtime_id(&element) {
@@ -611,7 +627,7 @@ impl ProbeSession {
                 continue;
             }
             // UIA does not offer a provider-side maximum child count.
-            // Reject excess fanout before materializing local stack entries;
+            // Cap normal fanout before materializing local stack entries;
             // the existing supervisor deadline bounds blocked provider calls.
             let parent = unsafe { element.BuildUpdatedCache(&cache) }
                 .map_err(|_| "UIA tree traversal failed")?;
@@ -625,12 +641,12 @@ impl ProbeSession {
                 unsafe { children.Length() }.map_err(|_| "UIA tree traversal failed")?,
             )
             .map_err(|_| "UIA tree traversal failed")?;
-            if count > MAX_NODES - visited - stack.len() || (count > 0 && depth >= MAX_DEPTH) {
-                return Err("UIA traversal limit reached; discarded scan.".into());
-            }
+            let remaining = MAX_NODES - visited - stack.len();
+            let accepted = bounded_child_count(count, remaining, depth)?;
+            truncated |= accepted < count;
             let mut path = ancestors;
             path.push(visited as u64);
-            for index in (0..count).rev() {
+            for index in (0..accepted).rev() {
                 self.guard(window, started, revision)?;
                 let child = unsafe { children.GetElement(index as i32) }
                     .map_err(|_| "UIA tree traversal failed")?;
@@ -674,7 +690,8 @@ impl ProbeSession {
                 .collect(),
             candidates,
         )
-        .map_err(|_| "Invalid native discovery snapshot")?;
+        .map_err(|_| "Invalid native discovery snapshot")?
+        .with_truncated(truncated);
         self.retained = Some(RetainedGeneration {
             epoch,
             generation,
@@ -822,6 +839,15 @@ pub fn inspect() -> Result<ProbeStats, String> {
 #[cfg(test)]
 mod walker_boundary_tests {
     use super::*;
+
+    #[test]
+    fn normal_fanout_truncates_but_pathological_fanout_fails() {
+        assert_eq!(bounded_child_count(729, 100, 1).unwrap(), 100);
+        assert_eq!(bounded_child_count(729, 729, 1).unwrap(), 729);
+        assert_eq!(bounded_child_count(1, 0, 1).unwrap(), 0);
+        assert_eq!(bounded_child_count(1, 1, MAX_DEPTH).unwrap(), 0);
+        assert!(bounded_child_count(MAX_PROVIDER_CHILDREN + 1, 1, 1).is_err());
+    }
 
     #[test]
     fn null_interface_ends_branch_but_real_hresult_fails_closed() {

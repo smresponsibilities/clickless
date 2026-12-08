@@ -89,6 +89,7 @@ pub struct DiscoverySnapshot {
     space: CoordinateSpace,
     monitors: Vec<Monitor>,
     candidates: Vec<Candidate>,
+    truncated: bool,
 }
 
 impl DiscoverySnapshot {
@@ -135,7 +136,18 @@ impl DiscoverySnapshot {
             space,
             monitors,
             candidates,
+            truncated: false,
         })
+    }
+
+    /// A partial discovery is never proof that omitted targets are absent.
+    pub fn with_truncated(mut self, truncated: bool) -> Self {
+        self.truncated = truncated;
+        self
+    }
+
+    pub fn truncated(&self) -> bool {
+        self.truncated
     }
 
     pub fn worker_epoch(&self) -> u64 {

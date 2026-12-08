@@ -140,7 +140,7 @@ pub fn encode_snapshot(snapshot: &DiscoverySnapshot) -> Vec<u8> {
         CoordinateSpace::QuartzLogicalPoints => 2,
         CoordinateSpace::X11RootPixels => 3,
     };
-    out.extend_from_slice(&[space, 0, 0, 0]);
+    out.extend_from_slice(&[space, u8::from(snapshot.truncated()), 0, 0]);
     out.extend_from_slice(&(snapshot.monitors().len() as u32).to_le_bytes());
     out.extend_from_slice(&(snapshot.candidates().len() as u32).to_le_bytes());
     for monitor in snapshot.monitors() {
@@ -161,10 +161,14 @@ pub fn decode_snapshot(payload: &[u8]) -> Result<DiscoverySnapshot, FrameError> 
     let epoch = r.u64()?;
     let generation = r.u64()?;
     let window = r.window()?;
-    let space = match r.take::<4>()? {
-        [1, 0, 0, 0] => CoordinateSpace::WindowsPhysicalPixels,
-        [2, 0, 0, 0] => CoordinateSpace::QuartzLogicalPoints,
-        [3, 0, 0, 0] => CoordinateSpace::X11RootPixels,
+    let [space, truncated, reserved_a, reserved_b] = r.take::<4>()?;
+    if truncated > 1 || reserved_a != 0 || reserved_b != 0 {
+        return Err(FrameError::BadFlags);
+    }
+    let space = match space {
+        1 => CoordinateSpace::WindowsPhysicalPixels,
+        2 => CoordinateSpace::QuartzLogicalPoints,
+        3 => CoordinateSpace::X11RootPixels,
         _ => return Err(FrameError::BadFlags),
     };
     let monitors = r.u32()? as usize;
@@ -194,6 +198,7 @@ pub fn decode_snapshot(payload: &[u8]) -> Result<DiscoverySnapshot, FrameError> 
         display_records,
         target_records,
     )
+    .map(|snapshot| snapshot.with_truncated(truncated != 0))
     .map_err(|_| FrameError::BadIdentity)
 }
 
@@ -273,6 +278,20 @@ mod tests {
         };
         assert_eq!(decode_token(&encode_token(token)).unwrap(), token);
         assert!(!bytes.windows(13).any(|part| part == b"FakeSecret#99"));
+    }
+
+    #[test]
+    fn partial_snapshot_flag_roundtrip_and_reserved_flags_rejected() {
+        let complete = snapshot(1);
+        assert!(!complete.truncated());
+        let partial = complete.with_truncated(true);
+        let mut bytes = encode_snapshot(&partial);
+        assert_eq!(decode_snapshot(&bytes).unwrap(), partial);
+        bytes[45] = 2;
+        assert_eq!(decode_snapshot(&bytes), Err(FrameError::BadFlags));
+        bytes[45] = 1;
+        bytes[46] = 1;
+        assert_eq!(decode_snapshot(&bytes), Err(FrameError::BadFlags));
     }
 
     #[test]

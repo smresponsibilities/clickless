@@ -5,7 +5,7 @@ pub mod payload;
 pub const HEADER_LEN: usize = 32;
 pub const MAX_PAYLOAD: usize = 256 * 1024;
 const MAGIC: u32 = u32::from_le_bytes(*b"CLAH");
-const VERSION: u16 = 1;
+const VERSION: u16 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u16)]
@@ -158,7 +158,7 @@ mod tests {
             .unwrap();
         for (index, value, error) in [
             (0, 0, FrameError::BadMagic),
-            (4, 2, FrameError::BadVersion),
+            (4, 1, FrameError::BadVersion),
             (6, 255, FrameError::BadKind),
             (8, 1, FrameError::BadFlags),
             (10, 1, FrameError::BadFlags),
@@ -172,6 +172,14 @@ mod tests {
         let mut bytes = good;
         bytes[28..32].copy_from_slice(&((MAX_PAYLOAD + 1) as u32).to_le_bytes());
         assert_eq!(Header::decode(&bytes), Err(FrameError::Oversize));
+    }
+
+    #[test]
+    fn version_two_handshake_rejects_version_one() {
+        let mut frame = Header::new(Kind::Ping, 1, 1, 0).unwrap().encode().unwrap();
+        assert_eq!(&frame[4..6], &2_u16.to_le_bytes());
+        frame[4..6].copy_from_slice(&1_u16.to_le_bytes());
+        assert_eq!(Header::decode(&frame), Err(FrameError::BadVersion));
     }
 
     #[test]

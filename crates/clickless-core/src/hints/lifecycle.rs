@@ -380,6 +380,30 @@ mod tests {
     }
 
     #[test]
+    fn partial_snapshot_remains_selectable_but_requires_matching_verification() {
+        let mut c = Controller::default();
+        for (start, verified) in [(0, false), (4, true)] {
+            let r = c.begin(SCOPE, start, 10, 100).unwrap();
+            c.accept(
+                r,
+                SCOPE,
+                start + 1,
+                snapshot(r, SCOPE).with_truncated(true),
+            )
+            .unwrap();
+            assert!(c.snapshot().unwrap().truncated());
+            assert!(matches!(
+                c.press('a', SCOPE, start + 2),
+                Outcome::Selected { .. }
+            ));
+            let token = c.selection().unwrap();
+            let expected = verified.then_some(token);
+            assert_eq!(c.take_verified(token, SCOPE, start + 3, expected), expected);
+            assert_eq!(c.selection(), None);
+        }
+    }
+
+    #[test]
     fn old_validation_does_not_consume_new_selection() {
         let mut c = Controller::default();
         let old = select(&mut c, 0);

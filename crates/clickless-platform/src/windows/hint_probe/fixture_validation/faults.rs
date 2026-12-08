@@ -15,9 +15,8 @@ use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingl
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetWindowRect, MSG, MWMO_INPUTAVAILABLE,
     MoveWindow, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, QS_ALLINPUT, RegisterClassW,
-    SW_SHOWNOACTIVATE, ShowWindow, TranslateMessage, WM_GETOBJECT,
-    WNDCLASSW, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP,
-    WS_VISIBLE,
+    SW_SHOWNOACTIVATE, ShowWindow, TranslateMessage, WM_GETOBJECT, WNDCLASSW, WS_CHILD,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
 };
 
 static ARM: AtomicBool = AtomicBool::new(false);
@@ -197,7 +196,9 @@ fn owner(
             Err(mpsc::TryRecvError::Empty) => {
                 // Wake immediately for synchronous UIA window messages.
                 // Keep the two-millisecond command-channel polling bound.
-                unsafe { MsgWaitForMultipleObjectsEx(0, null(), 2, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
+                unsafe {
+                    MsgWaitForMultipleObjectsEx(0, null(), 2, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+                };
             }
         }
     }
