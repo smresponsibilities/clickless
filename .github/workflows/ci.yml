@@ -71,6 +71,23 @@ jobs:
       - name: Early Windows semantic compile gate
         if: runner.os == 'Windows'
         run: cargo check -p clickless-platform --no-default-features --features semantic-hints,test-fixture-target --locked
+      - name: Windows semantic hook interaction oracle
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          cargo build -p clickless --no-default-features --features semantic-hints,test-fixture-target --locked
+          if ($LASTEXITCODE -ne 0) { throw 'Semantic fixture build failed' }
+          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-interaction.ps1" -Executable "$env:GITHUB_WORKSPACE\target\debug\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence"
+      - name: Retain Windows semantic interaction evidence
+        if: runner.os == 'Windows' && always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-semantic-interaction
+          path: ${{ runner.temp }}/semantic-evidence
+          if-no-files-found: warn
+      - name: Windows semantic build without fixture input
+        if: runner.os == 'Windows'
+        run: cargo test -p clickless --no-default-features --features semantic-hints --locked --test semantic_worker packaged_gui_worker_authenticates_and_replies_twice
       - name: Check signing orchestration fixtures
         if: runner.os != 'Windows'
         shell: bash
@@ -139,23 +156,6 @@ jobs:
           ruby -c "$GITHUB_WORKSPACE/packaging/homebrew-tap/Formula/clickless.rb"
       - name: Test
         run: cargo test --workspace --all-targets --all-features --no-fail-fast -- --show-output
-      - name: Windows semantic hook interaction oracle
-        if: runner.os == 'Windows'
-        shell: powershell
-        run: |
-          cargo build -p clickless --features semantic-hints,test-fixture-target --locked
-          if ($LASTEXITCODE -ne 0) { throw 'Semantic fixture build failed' }
-          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-interaction.ps1" -Executable "$env:GITHUB_WORKSPACE\target\debug\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence"
-      - name: Retain Windows semantic interaction evidence
-        if: runner.os == 'Windows' && always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-semantic-interaction
-          path: ${{ runner.temp }}/semantic-evidence
-          if-no-files-found: warn
-      - name: Windows semantic build without fixture input
-        if: runner.os == 'Windows'
-        run: cargo test -p clickless --features semantic-hints --locked --test semantic_worker packaged_gui_worker_authenticates_and_replies_twice
       - name: Linux X11 overlay smoke test
         if: runner.os == 'Linux'
         run: xvfb-run -a cargo test -p clickless-platform t03_x11_smoke_maps_and_unmaps_grid --locked -- --ignored

@@ -19,10 +19,24 @@ public static class SemanticOracle {
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string cls, string title);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
     [DllImport("user32.dll")] private static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+    [DllImport("user32.dll")] private static extern uint MapVirtualKey(uint code, uint mapType);
+    [DllImport("user32.dll")] private static extern IntPtr GetDC(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern int ReleaseDC(IntPtr hwnd, IntPtr dc);
+    [DllImport("gdi32.dll")] private static extern bool BitBlt(IntPtr dest, int x, int y, int w, int h, IntPtr src, int sx, int sy, uint rop);
+    public static void Capture(IntPtr dest, int x, int y, int w, int h) {
+        IntPtr screen = GetDC(IntPtr.Zero);
+        if (screen == IntPtr.Zero) throw new InvalidOperationException("Screen DC unavailable");
+        try {
+            // SRCCOPY | CAPTUREBLT includes the actual layered overlay.
+            if (!BitBlt(dest, 0, 0, w, h, screen, x, y, 0x40CC0020u))
+                throw new InvalidOperationException("Layered screen capture failed");
+        } finally { ReleaseDC(IntPtr.Zero, screen); }
+    }
     public static void Key(IntPtr hwnd, byte vk, uint nonce) {
         if (GetForegroundWindow() != hwnd) throw new InvalidOperationException("Fixture is not foreground");
-        keybd_event(vk, 0, 0, new UIntPtr(nonce));
-        keybd_event(vk, 0, 2, new UIntPtr(nonce));
+        byte scan = (byte)MapVirtualKey(vk, 0);
+        keybd_event(vk, scan, 0, new UIntPtr(nonce));
+        keybd_event(vk, scan, 2, new UIntPtr(nonce));
     }
     public static POINT Cursor() {
         POINT p;
@@ -68,6 +82,12 @@ $before = [SemanticOracle]::Cursor()
 $oldHotkey = $env:CLICKLESS_SEMANTIC_HOTKEY
 $oldFixture = $env:CLICKLESS_SEMANTIC_TEST_INPUT
 $oldUi = $env:CLICKLESS_SETTINGS_UI
+$oldLocal = $env:LOCALAPPDATA
+$oldDialog = $env:CLICKLESS_NO_DIALOG
+$isolatedLocal = Join-Path $fixtureDir 'local'
+New-Item -ItemType Directory -Path $isolatedLocal -Force | Out-Null
+$script:overlayObserved = $false
+$script:labelPolls = 0
 $labelTitle = 'Clickless semantic overlay'
 function Pump([int]$milliseconds) {
     [Windows.Forms.Application]::DoEvents()
@@ -100,7 +120,13 @@ function Capture-Fixture {
     $bmp = New-Object Drawing.Bitmap($form.ClientSize.Width, $form.ClientSize.Height)
     $graphics = [Drawing.Graphics]::FromImage($bmp)
     try {
-        $graphics.CopyFromScreen($origin.X, $origin.Y, 0, 0, $bmp.Size)
+        $dc = $graphics.GetHdc()
+        try {
+            [SemanticOracle]::Capture($dc, $origin.X, $origin.Y, $bmp.Width, $bmp.Height)
+        } finally {
+            $graphics.ReleaseHdc($dc)
+        }
+        Assert-Foreground
     } finally {
         $graphics.Dispose()
     }
@@ -109,8 +135,13 @@ function Capture-Fixture {
 function Has-Label {
     Assert-Foreground
     if (-not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) { return $false }
+    $script:overlayObserved = $true
+    $script:labelPolls++
     $bmp = Capture-Fixture
     try {
+        if ($script:labelPolls -eq 1 -or $script:labelPolls % 5 -eq 0) {
+            $bmp.Save((Join-Path $Evidence ('native-observed-' + $script:labelPolls + '.png')), [Drawing.Imaging.ImageFormat]::Png)
+        }
         # The single real button is independently located by WinForms.
         # Verify the pixels of the displayed "a", not just HWND visibility.
         $rows = @(0, 14, 1, 15, 17, 15, 0)
@@ -138,6 +169,8 @@ try {
     $env:CLICKLESS_SEMANTIC_HOTKEY = 'F8'
     $env:CLICKLESS_SEMANTIC_TEST_INPUT = "$($form.Handle.ToInt64()):$nonce"
     $env:CLICKLESS_SETTINGS_UI = 'native'
+    $env:LOCALAPPDATA = $isolatedLocal
+    $env:CLICKLESS_NO_DIALOG = '1'
     $daemon = Start-Process -FilePath $Executable -ArgumentList @('--no-tray', '--config', ('"' + $config + '"')) -PassThru
     Until 'daemon grid overlay creation' 10000 {
         [SemanticOracle]::OwnsWindow('Clickless grid overlay', [uint32]$daemon.Id)
@@ -202,6 +235,22 @@ try {
         escape_cancelled_without_move = $true
         unmarked_injected_activation_rejected = $true
     } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'native-result.json')
+} catch {
+    @{
+        error = $_.Exception.Message
+        overlay_observed = $script:overlayObserved
+        visible_overlay_polls = $script:labelPolls
+        click_count = $script:clicks
+        foreground_matches_fixture = ([SemanticOracle]::GetForegroundWindow() -eq $form.Handle)
+    } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'native-failure.json')
+    if ([SemanticOracle]::GetForegroundWindow() -eq $form.Handle) {
+        try {
+            $image = Capture-Fixture
+            try { $image.Save((Join-Path $Evidence 'native-failure.png'), [Drawing.Imaging.ImageFormat]::Png) }
+            finally { $image.Dispose() }
+        } catch { Write-Warning 'Failed to capture synthetic fixture on failure' }
+    }
+    throw
 } finally {
     if ($daemon -and -not $daemon.HasExited) {
         Stop-Process -Id $daemon.Id -Force
@@ -213,6 +262,13 @@ try {
     $env:CLICKLESS_SEMANTIC_HOTKEY = $oldHotkey
     $env:CLICKLESS_SEMANTIC_TEST_INPUT = $oldFixture
     $env:CLICKLESS_SETTINGS_UI = $oldUi
+    $env:LOCALAPPDATA = $oldLocal
+    $env:CLICKLESS_NO_DIALOG = $oldDialog
+    $log = Join-Path $isolatedLocal 'clickless\clickless.log'
+    if (Test-Path -LiteralPath $log) {
+        Copy-Item -LiteralPath $log -Destination (Join-Path $Evidence 'native-daemon.log')
+        Get-Content -LiteralPath $log
+    }
     [void][SemanticOracle]::SetThreadDpiAwarenessContext($oldDpi)
     Remove-Item -LiteralPath $fixtureDir -Recurse -Force
 }

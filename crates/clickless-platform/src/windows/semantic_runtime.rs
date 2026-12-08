@@ -334,6 +334,10 @@ impl Runtime {
                 10_000,
             )
             .map_err(|_| "Cannot begin semantic generation")?;
+        #[cfg(feature = "test-fixture-target")]
+        if self.fixture_input.is_some() {
+            crate::gui_error::log_event("semantic fixture: activation accepted");
+        }
         let pending = status_frame(&local.monitor_rects(), SemanticStatus::Scanning)?;
         self.show(&pending)?;
         let executable = std::env::current_exe().map_err(|_| "Worker executable unavailable")?;
@@ -395,6 +399,10 @@ impl Runtime {
             .ok_or("No semantic session")?
             .presentation = Some(frame);
         self.capture.ready = true;
+        #[cfg(feature = "test-fixture-target")]
+        if self.fixture_input.is_some() {
+            crate::gui_error::log_event("semantic fixture: labels presented");
+        }
         Ok(())
     }
 
@@ -465,8 +473,20 @@ impl Runtime {
                     .filter(|c| c.point_origin == PointOrigin::ProviderPoint)
                     .collect();
                 if candidates.is_empty() {
+                    #[cfg(feature = "test-fixture-target")]
+                    if self.fixture_input.is_some() {
+                        crate::gui_error::log_event("semantic fixture: no provider points");
+                    }
                     self.stop();
                     return self.status(SemanticStatus::Empty);
+                }
+                #[cfg(feature = "test-fixture-target")]
+                if self.fixture_input.is_some() {
+                    crate::gui_error::log_event(&format!(
+                        "semantic fixture: {} provider points of {} candidates",
+                        candidates.len(),
+                        snapshot.candidates().len()
+                    ));
                 }
                 let partial =
                     snapshot.truncated() || candidates.len() != snapshot.candidates().len();
