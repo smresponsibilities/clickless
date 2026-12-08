@@ -362,16 +362,23 @@ impl Runtime {
                     worker.prepare(until)?;
                     Ok::<_, String>(worker)
                 })();
+                let mut worker = match preparation {
+                    Ok(worker) => worker,
+                    Err(error) => {
+                        let _ = reply_tx.send(Reply::Discovered(Err(error)));
+                        return;
+                    }
+                };
                 let Ok(discovery) = discover_rx.recv_timeout(Duration::from_secs(60)) else {
                     return;
                 };
-                let result = preparation.and_then(|mut worker| {
+                let result = (|| {
                     if Instant::now() >= discovery.until {
                         return Err("Semantic discovery expired".into());
                     }
                     let snapshot = worker.discover(discovery.generation, discovery.until)?;
                     Ok((worker, snapshot))
-                });
+                })();
                 let (mut worker, snapshot) = match result {
                     Ok(pair) => pair,
                     Err(error) => {
@@ -620,10 +627,7 @@ impl Runtime {
             if self.warm.is_some() {
                 self.stop();
             }
-        } else if self.session.is_none()
-            && self.status_until.is_none()
-            && !self.capture.active
-        {
+        } else if self.session.is_none() && self.status_until.is_none() && !self.capture.active {
             self.warm_worker()?;
         }
         if self.capture.cancelled {

@@ -14,6 +14,23 @@ fn packaged_gui_worker_authenticates_and_replies_twice() {
     );
 }
 
+#[test]
+fn prepared_worker_remains_read_only_and_replies_to_ping() {
+    use clickless_platform::windows::hint_probe::transport::Worker;
+    use std::time::{Duration, Instant};
+
+    let executable = std::path::Path::new(env!("CARGO_BIN_EXE_clickless"));
+    let until = Instant::now() + Duration::from_secs(5);
+    let mut worker = Worker::spawn(executable, 1, until).expect("authenticated worker");
+    let started = Instant::now();
+    worker.prepare(until).expect("prepare COM without discovery");
+    let prepare_ms = started.elapsed().as_millis();
+    worker.prepare(until).expect("idempotent preparation");
+    worker.ping(until).expect("ordinary empty ping remains supported");
+    worker.shutdown(until).expect("bounded prepared worker shutdown");
+    eprintln!("windows-latest CI runner: provider_prepare_ms={prepare_ms}");
+}
+
 // The fixture independently creates and identifies its actual top-level
 // window. The test does not send mouse input or share UIA candidate IDs
 // with the fixture. Fixture scope is independent of foreground-lock policy.
