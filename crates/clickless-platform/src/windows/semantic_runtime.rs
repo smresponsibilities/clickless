@@ -173,6 +173,8 @@ pub(super) struct Runtime {
     retired: Option<JoinHandle<()>>,
     epoch: u64,
     status_until: Option<Instant>,
+    #[cfg(feature = "test-fixture-target")]
+    fixture_input: Option<(usize, usize)>,
 }
 
 impl Runtime {
@@ -184,6 +186,8 @@ impl Runtime {
             return Err("Unsupported semantic activation key".into());
         }
         super::hint_probe::verify_startup_dpi()?;
+        #[cfg(feature = "test-fixture-target")]
+        let fixture_input = fixture_input()?;
         Ok(Some(Self {
             capture: Capture::new(),
             controller: Controller::default(),
@@ -193,6 +197,8 @@ impl Runtime {
             retired: None,
             epoch: 0,
             status_until: None,
+            #[cfg(feature = "test-fixture-target")]
+            fixture_input,
         }))
     }
 
@@ -206,12 +212,26 @@ impl Runtime {
             && [0x10, 0x11, 0x12, 0x5b, 0x5c]
                 .iter()
                 .any(|vk| unsafe { GetAsyncKeyState(*vk) } < 0);
+        let injected = key.flags & 0x10 != 0;
+        // The separately compiled fixture binary can receive marked OS
+        // synthetic key events ONLY while the exact fixture HWND is foreground.
+        // No worker targeting or native point verification is bypassed.
+        #[cfg(feature = "test-fixture-target")]
+        let injected = injected
+            && !self.fixture_input.is_some_and(|(hwnd, nonce)| {
+                key.flags & 2 == 0
+                    && key.dwExtraInfo == nonce
+                    && unsafe {
+                        windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow()
+                    } as usize
+                        == hwnd
+            });
         self.capture.key(
             HookKey {
                 id: PhysicalKeyId::from_windows(scan, key.flags & 1 != 0, key.vkCode),
                 vk: key.vkCode,
                 down,
-                injected: key.flags & 0x10 != 0,
+                injected,
             },
             allowed,
             self.session.is_none() && self.retired.is_none() && self.status_until.is_none(),
@@ -282,6 +302,13 @@ impl Runtime {
     fn start(&mut self, clock: Instant) -> Result<(), String> {
         let started = Instant::now();
         let local = self.watch.capture()?;
+        #[cfg(feature = "test-fixture-target")]
+        if self
+            .fixture_input
+            .is_some_and(|(hwnd, _)| local.controller_scope(1).window.token != hwnd as u64)
+        {
+            return Err("Fixture foreground scope changed".into());
+        }
         self.epoch = self.epoch.checked_add(1).ok_or("Worker epoch exhausted")?;
         let request = self
             .controller
@@ -550,6 +577,30 @@ impl Runtime {
             }
         }
     }
+}
+
+// This parser and the injected-event exception are absent from production
+// semantic-hints builds. The test must still use the real foreground provider.
+#[cfg(feature = "test-fixture-target")]
+fn fixture_input() -> Result<Option<(usize, usize)>, String> {
+    let Some(value) = std::env::var_os("CLICKLESS_SEMANTIC_TEST_INPUT") else {
+        return Ok(None);
+    };
+    let (hwnd, nonce) = value
+        .to_str()
+        .and_then(|value| value.split_once(':'))
+        .ok_or("Invalid fixture input scope")?;
+    let hwnd = hwnd
+        .parse::<usize>()
+        .ok()
+        .filter(|value| *value != 0)
+        .ok_or("Invalid fixture window")?;
+    let nonce = nonce
+        .parse::<usize>()
+        .ok()
+        .filter(|value| *value != 0)
+        .ok_or("Invalid fixture input nonce")?;
+    Ok(Some((hwnd, nonce)))
 }
 
 fn millis(clock: Instant) -> u64 {

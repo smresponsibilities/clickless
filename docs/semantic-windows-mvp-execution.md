@@ -33,3 +33,7 @@ Real keyboard activation -> labels appear -> typed prefix narrows -> select -> o
 ## Following shipping slices (not this PR)
 
 Windows direct action policy and repeat/scroll/chains only after move-only E2E; transient protected-text-safe search/aliases separately; macOS AX permissions/timeout/point verification using Apple official APIs; Linux AT-SPI plus separately verified X11/compositor capabilities. No broad Wayland claim. Sources: https://developer.apple.com/documentation/applicationservices/axuielement_h and https://gnome.pages.gitlab.gnome.org/at-spi2-core/libatspi/iface.Component.html.
+
+## Native interaction evidence gate (implementation in progress)
+
+The separately built fixture executable accepts marked OS synthetic keys only with `test-fixture-target`, an explicit per-run nonce and exact foreground HWND. It uses the production foreground discovery path, real hook, layered overlay and physical output adapter; no fixture HWND is sent to worker discovery. The Windows CI oracle asserts a visible label from actual screen pixels, unchanged cursor on activation and Escape, exact independent button-center cursor position on selection, zero clicks, and preserved foreground. Evidence is cropped to the synthetic WinForms fixture. The non-fixture build retains injected-key rejection and is separately built/tested. The first oracle covers one native control; Edge, dense prefix narrowing, hardware mixed-DPI, real packaging and wider failure matrix remain pending. No end-to-end pass is claimed before the actual workflow succeeds.
