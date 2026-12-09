@@ -23,7 +23,6 @@ jobs:
   publish:
     runs-on: windows-latest
     timeout-minutes: 60
-    environment: crates-io-publish
     steps:
       - name: Require owner authorization from main
         shell: bash
@@ -73,7 +72,7 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
           $ErrorActionPreference = 'Stop'
-          if (!$env:CARGO_REGISTRY_TOKEN) { throw 'Configure the environment secret CARGO_REGISTRY_TOKEN before authorizing publication' }
+          if (!$env:CARGO_REGISTRY_TOKEN) { throw 'Configure the repository Actions secret CARGO_REGISTRY_TOKEN before authorizing publication' }
           & ./scripts/publish.ps1
 
   verify-registry-install:
