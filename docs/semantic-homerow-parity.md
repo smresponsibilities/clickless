@@ -57,3 +57,7 @@ Exact ac52bbb run 48332494051: fmt, core/workspace, fixture preflight, native co
 Page Up/Down choose UIA LargeDecrement/LargeIncrement; Home/End use SetScrollPercent with the untouched horizontal axis set to the native NoScroll sentinel (-1.0). Small four-direction scrolling stays unchanged. Endpoint guards and wire decode tests extended. Direction choice and query typing now renew only the active generation's idle deadline; the outer 20-second session cap and all action deadlines remain. See https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomationscrollpattern-setscrollpercent and https://www.homerow.app/changelog. The interactive WPF test is explicitly ignored by normal cargo test and selected by CI's dedicated --ignored command. Not yet certified on native Windows. Half-page/continuous scroll and full IME search remain open.
 
 Run 48334078168 at a0a4ffd passed core and Windows fixture preflights; fmt rejected one extra blank line in semantic_worker.rs, now removed. Added idle-renewal regression for expiration and changed worker epoch. No native pass claimed for the new changes.
+
+## Consolidated engineering handoff — 2026-12-10
+
+See [current engineering handoff](semantic-engineering-handoff.md) for exact branch history, refreshed CI failures, actual native evidence, complete parity audit inventory, roadmap and specialist review needs. The earlier chronological entries are historical, not current certification status.
