@@ -6,6 +6,7 @@ $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true') { throw 'Interaction fixture requires an isolated GitHub Actions desktop' }
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 . (Join-Path $PSScriptRoot 'semantic-oracle-win32.ps1')
+. (Join-Path $PSScriptRoot 'semantic-fixture-host.ps1')
 $oldDpi = [SemanticOracle]::SetThreadDpiAwarenessContext([IntPtr](-4))
 if ($oldDpi -eq [IntPtr]::Zero) { throw 'Cannot establish physical-pixel fixture DPI' }
 New-Item -ItemType Directory -Path $Evidence -Force | Out-Null
@@ -14,19 +15,8 @@ New-Item -ItemType Directory -Path $fixtureDir | Out-Null
 $config = Join-Path $fixtureDir 'config.toml'
 [IO.File]::WriteAllText($config, '')
 $nonce = [uint32](Get-Random -Minimum 1000000 -Maximum 2000000000)
-$script:clicks = 0
-$form = New-Object Windows.Forms.Form
-$form.Text = 'Clickless synthetic interaction fixture'
-$form.FormBorderStyle = [Windows.Forms.FormBorderStyle]::None
-$form.StartPosition = [Windows.Forms.FormStartPosition]::CenterScreen
-$form.ClientSize = New-Object Drawing.Size(440, 250)
-$form.BackColor = [Drawing.Color]::White
-$form.ShowInTaskbar = $false
-$button = New-Object Windows.Forms.Button
-$button.Text = 'Test target'
-$button.SetBounds(120, 70, 200, 80)
-$button.Add_Click({ $script:clicks++ })
-$form.Controls.Add($button)
+$form = $null
+$button = $null
 $daemon = $null
 $before = [SemanticOracle]::Cursor()
 $oldHotkey = $env:CLICKLESS_SEMANTIC_HOTKEY
@@ -40,9 +30,8 @@ $script:overlayObserved = $false
 $script:labelPolls = 0
 $labelTitle = 'Clickless semantic overlay'
 function Pump([int]$milliseconds) {
-    # This script owns the WinForms provider's UI thread. Keep servicing
-    # native messages for the whole interval, as Application.Run would;
-    # sleeping here stalls cross-process UIA calls to our own controls.
+    # Only the auxiliary focus-loss window lives on this thread.
+    # The main WinForms provider has its own Application.Run STA loop.
     $watch = [Diagnostics.Stopwatch]::StartNew()
     do {
         [Windows.Forms.Application]::DoEvents()
@@ -71,7 +60,7 @@ function Assert-Cursor([int]$x, [int]$y) {
     if ($point.X -ne $x -or $point.Y -ne $y) {
         throw "Unexpected cursor position: $($point.X),$($point.Y), expected $x,$y"
     }
-    if ($script:clicks -ne 0) { throw 'Semantic selection clicked the fixture' }
+    if ($form.ClickCount -ne 0) { throw 'Semantic selection clicked the fixture' }
 }
 function Capture-Fixture {
     Assert-Foreground
@@ -214,7 +203,10 @@ function Save-Fixture([string]$name) {
     finally { $image.Dispose() }
 }
 try {
+    $form = New-Object SemanticFixtureHost
     $form.Show()
+    $button = $form.AddButton('Test target')
+    $button.SetBounds(120, 70, 200, 80)
     Pump 100
     $env:CLICKLESS_SEMANTIC_HOTKEY = 'F8'
     $env:CLICKLESS_SEMANTIC_TEST_INPUT = "$($form.Handle.ToInt64()):$nonce"
@@ -292,7 +284,7 @@ try {
         sample_count = 1
         cursor_matches_independent_uia_point_inside_native_button = $true
         foreground_unchanged = $true
-        click_count = $script:clicks
+        click_count = $form.ClickCount
         escape_cancelled_without_move = $true
         unmarked_injected_activation_rejected = $true
     } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'native-result.json')
@@ -302,10 +294,7 @@ try {
     # explained by a collision. Keep the same foreground HWND and daemon.
     $denseControls = @($button)
     for ($i = 1; $i -lt 10; $i++) {
-        $control = New-Object Windows.Forms.Button
-        $control.Text = "Target $i"
-        $control.Add_Click({ $script:clicks++ })
-        $form.Controls.Add($control)
+        $control = $form.AddButton("Target $i")
         $denseControls += $control
     }
     for ($i = 0; $i -lt 10; $i++) {
@@ -351,12 +340,12 @@ try {
         prefix_narrowing = $true
         backspace_restored = $true
         exact_last_target_cursor = $true
-        click_count = $script:clicks
+        click_count = $form.ClickCount
     } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'dense-result.json')
 
     # Reuse the independently located single control. Every negative
     # scenario starts with a proven visible label, not just an HWND.
-    foreach ($control in $denseControls[1..9]) { $form.Controls.Remove($control); $control.Dispose() }
+    foreach ($control in $denseControls[1..9]) { $form.RemoveButton($control) }
     $button.SetBounds(120, 70, 200, 80)
     $start = $form.PointToScreen((New-Object Drawing.Point(5, 5)))
     if (-not [SemanticOracle]::SetCursorPos($start.X, $start.Y)) { throw 'Cannot set abort start cursor' }
@@ -436,7 +425,7 @@ try {
         idle_expired = $true
         stale_key_after_idle_rejected = $true
         fresh_transaction_recovered = $true
-        click_count = $script:clicks
+        click_count = $form.ClickCount
     } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'abort-result.json')
 
     # Measure actual visible 50-control presentation and exact verified
@@ -451,10 +440,7 @@ try {
         ($workArea.Top + [int][Math]::Floor(($workArea.Height - 400) / 2)))
     $benchControls = @($button)
     for ($i = 1; $i -lt 50; $i++) {
-        $control = New-Object Windows.Forms.Button
-        $control.Text = "Test $i"
-        $control.Add_Click({ $script:clicks++ })
-        $form.Controls.Add($control)
+        $control = $form.AddButton("Test $i")
         $benchControls += $control
     }
     for ($i = 0; $i -lt 50; $i++) {
@@ -537,7 +523,7 @@ try {
             fixture_controls = 50
             attempts_planned = 20
             completed = $samples.Count
-            click_count = $script:clicks
+            click_count = $form.ClickCount
             polling_interval_ms = 20
             activation_to_visible = $activationStats
             selection_to_move = (Measure-Percentiles @($samples | ForEach-Object { $_.selection_to_move_ms }))
@@ -599,10 +585,10 @@ try {
         error = $_.Exception.Message
         overlay_observed = $script:overlayObserved
         visible_overlay_polls = $script:labelPolls
-        click_count = $script:clicks
-        foreground_matches_fixture = ([SemanticOracle]::GetForegroundWindow() -eq $form.Handle)
+        click_count = $(if ($form) { $form.ClickCount } else { $null })
+        foreground_matches_fixture = ($null -ne $form -and [SemanticOracle]::GetForegroundWindow() -eq $form.Handle)
     } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'native-failure.json')
-    if ([SemanticOracle]::GetForegroundWindow() -eq $form.Handle) {
+    if ($form -and [SemanticOracle]::GetForegroundWindow() -eq $form.Handle) {
         try {
             $image = Capture-Fixture
             try { $image.Save((Join-Path $Evidence 'native-failure.png'), [Drawing.Imaging.ImageFormat]::Png) }
@@ -615,8 +601,7 @@ try {
         Stop-Process -Id $daemon.Id -Force
         [void]$daemon.WaitForExit(3000)
     }
-    $form.Close()
-    $form.Dispose()
+    if ($form) { $form.Dispose() }
     [void][SemanticOracle]::SetCursorPos($before.X, $before.Y)
     $env:CLICKLESS_SEMANTIC_HOTKEY = $oldHotkey
     $env:CLICKLESS_SEMANTIC_TEST_INPUT = $oldFixture

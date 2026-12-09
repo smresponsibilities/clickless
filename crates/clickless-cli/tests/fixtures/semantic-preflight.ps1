@@ -28,6 +28,7 @@ foreach ($path in $paths) {
     Write-Host "Parsed $($path.Name)"
 }
 . (Join-Path $PSScriptRoot 'semantic-oracle-win32.ps1')
+. (Join-Path $PSScriptRoot 'semantic-fixture-host.ps1')
 # Compile the actual C# P/Invokes and validate the responsive wait with a
 # real WinForms timer, without showing a window or sending keyboard input.
 $timer = New-Object Windows.Forms.Timer
@@ -47,4 +48,28 @@ try {
 } finally {
     $timer.Stop()
     $timer.Dispose()
+}
+
+# Exercise the real independent STA host and cross-thread controller
+# methods before building or starting the daemon.
+$hostFixture = New-Object SemanticFixtureHost
+try {
+    $hostFixture.Show()
+    $target = $hostFixture.AddButton('Preflight target')
+    $target.SetBounds(120, 70, 200, 80)
+    if ($target.Handle -eq [IntPtr]::Zero -or $hostFixture.Handle -eq [IntPtr]::Zero) {
+        throw 'Independent fixture HWND missing'
+    }
+    $origin = $hostFixture.PointToScreen([Drawing.Point]::Empty)
+    $targetOrigin = $target.PointToScreen([Drawing.Point]::Empty)
+    if ($targetOrigin.X -ne ($origin.X + $target.Left) -or
+        $targetOrigin.Y -ne ($origin.Y + $target.Top) -or
+        $target.Width -ne 200 -or $target.Height -ne 80 -or
+        $hostFixture.ClickCount -ne 0) {
+        throw 'Independent fixture geometry or click counter mismatch'
+    }
+    $hostFixture.RemoveButton($target)
+    Write-Host 'Independent STA WinForms fixture geometry and lifecycle preflight passed'
+} finally {
+    $hostFixture.Dispose()
 }

@@ -1,0 +1,143 @@
+# Dedicated STA WinForms provider. The test controller never pumps or
+# blocks the provider UI thread while capturing pixels or querying UIA.
+Add-Type -ReferencedAssemblies System.dll,System.Core.dll,System.Drawing.dll,System.Windows.Forms.dll -TypeDefinition @'
+using System;
+using System.Drawing;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Windows.Forms;
+
+public sealed class SemanticFixtureHost : IDisposable {
+    [StructLayout(LayoutKind.Sequential)] private struct RECT { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)] private struct POINT { public int X, Y; }
+    [DllImport("user32.dll")] private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    [DllImport("user32.dll", SetLastError=true)] private static extern bool GetClientRect(IntPtr hwnd, out RECT rect);
+    [DllImport("user32.dll", SetLastError=true)] private static extern bool ClientToScreen(IntPtr hwnd, ref POINT point);
+
+    private readonly Thread thread;
+    private readonly ManualResetEventSlim ready = new ManualResetEventSlim(false);
+    private Form form;
+    private IntPtr handle;
+    private Exception startupError;
+    private int clicks;
+    private bool disposed;
+
+    public SemanticFixtureHost() {
+        thread = new Thread(Run);
+        thread.IsBackground = true;
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+    }
+
+    private void Run() {
+        IntPtr previous = SetThreadDpiAwarenessContext(new IntPtr(-4));
+        try {
+            if (previous == IntPtr.Zero) throw new InvalidOperationException("Fixture DPI context unavailable");
+            using (Form window = new Form()) {
+                form = window;
+                window.Text = "Clickless synthetic interaction fixture";
+                window.FormBorderStyle = FormBorderStyle.None;
+                window.StartPosition = FormStartPosition.CenterScreen;
+                window.ClientSize = new Size(440, 250);
+                window.BackColor = Color.White;
+                window.ShowInTaskbar = false;
+                window.Shown += delegate { handle = window.Handle; ready.Set(); };
+                Application.Run(window);
+            }
+        } catch (Exception error) {
+            startupError = error;
+        } finally {
+            ready.Set();
+            if (previous != IntPtr.Zero) SetThreadDpiAwarenessContext(previous);
+        }
+    }
+
+    public void Show() {
+        if (!ready.Wait(5000)) throw new TimeoutException("Fixture UI thread startup timed out");
+        if (startupError != null) throw new InvalidOperationException("Fixture UI thread failed", startupError);
+        if (handle == IntPtr.Zero || !thread.IsAlive) throw new InvalidOperationException("Fixture window unavailable");
+    }
+
+    private void OnUi(Action action) {
+        Show();
+        form.Invoke(action);
+    }
+
+    public IntPtr Handle { get { return handle; } }
+    public int ClickCount { get { return Volatile.Read(ref clicks); } }
+    public void Activate() { OnUi(delegate { form.Activate(); }); }
+    public Size ClientSize {
+        get {
+            RECT rect;
+            if (!GetClientRect(handle, out rect)) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            return new Size(rect.Right - rect.Left, rect.Bottom - rect.Top);
+        }
+        set { OnUi(delegate { form.ClientSize = value; }); }
+    }
+    public Point Location {
+        set { OnUi(delegate { form.Location = value; }); }
+    }
+    public Point PointToScreen(Point point) { return ToScreen(handle, point); }
+
+    private static Point ToScreen(IntPtr hwnd, Point point) {
+        POINT native = new POINT { X = point.X, Y = point.Y };
+        if (!ClientToScreen(hwnd, ref native)) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        return new Point(native.X, native.Y);
+    }
+
+    public Target AddButton(string title) {
+        Target result = null;
+        OnUi(delegate {
+            Button button = new Button();
+            button.Text = title;
+            button.Click += delegate { Interlocked.Increment(ref clicks); };
+            form.Controls.Add(button);
+            result = new Target(this, button);
+        });
+        return result;
+    }
+    public void RemoveButton(Target target) {
+        if (target.owner != this) throw new InvalidOperationException("Foreign fixture target");
+        OnUi(delegate {
+            form.Controls.Remove(target.button);
+            target.button.Dispose();
+        });
+    }
+
+    public sealed class Target {
+        internal readonly SemanticFixtureHost owner;
+        internal readonly Button button;
+        private readonly IntPtr handle;
+        private Rectangle bounds;
+        internal Target(SemanticFixtureHost owner, Button button) {
+            this.owner = owner;
+            this.button = button;
+            handle = button.Handle;
+            bounds = button.Bounds;
+        }
+        public IntPtr Handle { get { return handle; } }
+        public int Left { get { return bounds.Left; } }
+        public int Top { get { return bounds.Top; } }
+        public int Width { get { return bounds.Width; } }
+        public int Height { get { return bounds.Height; } }
+        public Point PointToScreen(Point point) { return ToScreen(handle, point); }
+        public void SetBounds(int x, int y, int width, int height) {
+            owner.OnUi(delegate {
+                button.SetBounds(x, y, width, height);
+                bounds = button.Bounds;
+            });
+        }
+    }
+
+    public void Dispose() {
+        if (disposed) return;
+        disposed = true;
+        if (thread.IsAlive && ready.Wait(1000) && handle != IntPtr.Zero) {
+            try { form.BeginInvoke(new Action(delegate { form.Close(); })); }
+            catch (InvalidOperationException) { if (thread.IsAlive) throw; }
+        }
+        if (!thread.Join(5000)) throw new TimeoutException("Fixture UI thread failed bounded teardown");
+        ready.Dispose();
+    }
+}
+'@
