@@ -382,8 +382,7 @@ impl Runtime {
             injected,
         };
         let outcome = if self.status_until.is_some() {
-            self.capture
-                .key_during_status(hook_key, allowed, modifiers)
+            self.capture.key_during_status(hook_key, allowed, modifiers)
         } else {
             self.capture.key(
                 hook_key,
