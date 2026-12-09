@@ -532,6 +532,13 @@ impl Settings {
                 None => Ok(()),
             };
             let save_result = if apply_result.is_ok() && save {
+                #[cfg(windows)]
+                if standalone {
+                    clickless_platform::windows::lifecycle::save_standalone_config(&config, &path)
+                } else {
+                    config.save_to_file(path).map_err(|e| e.to_string())
+                }
+                #[cfg(not(windows))]
                 config.save_to_file(path).map_err(|e| e.to_string())
             } else {
                 Ok(())

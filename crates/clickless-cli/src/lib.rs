@@ -182,6 +182,24 @@ fn run_with_mode(gui: bool) -> Result<(), String> {
         let _ = no_tray;
     }
 
+    // Acquire before loading the startup config, so offline settings cannot
+    // commit a newer config after this process has already read an old one.
+    // Validation and output smoke commands do not own the runtime guard.
+    #[cfg(windows)]
+    let _single_instance = if !check_config && !smoke {
+        use clickless_platform::windows::lifecycle;
+        match lifecycle::SingleInstance::acquire() {
+            Ok(instance) => Some(instance),
+            Err(reason) => {
+                lifecycle::notify_open_settings()?;
+                note(gui, &format!("Clickless cannot start ({reason})."));
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
+
     #[cfg(all(feature = "gpui-settings", not(windows)))]
     let selected_config_path = config_path.clone();
     let StartupPlan {
@@ -227,18 +245,7 @@ fn run_with_mode(gui: bool) -> Result<(), String> {
         use clickless_platform::EnigoAdapter;
         use clickless_platform::windows::lifecycle::SettingsRequest;
         use clickless_platform::windows::tray::TrayMenu;
-        use clickless_platform::windows::{WindowsHook, lifecycle, run_event_loop};
-
-        // Single instance: a second launch contacts the first instead of
-        // registering another hook.
-        let _single_instance = match lifecycle::SingleInstance::acquire() {
-            Ok(instance) => instance,
-            Err(reason) => {
-                lifecycle::notify_open_settings()?;
-                note(gui, &format!("Clickless is already running ({reason})."));
-                return Ok(());
-            }
-        };
+        use clickless_platform::windows::{WindowsHook, run_event_loop};
         let settings_request = SettingsRequest::create()?;
 
         let output = EnigoAdapter::new().map_err(|e| format!("Output adapter error: {e}"))?;

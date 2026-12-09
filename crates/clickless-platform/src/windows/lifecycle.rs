@@ -75,6 +75,18 @@ pub mod win {
         }
     }
 
+    /// Serialize offline saves against daemon startup and other offline saves.
+    /// The daemon must acquire the same guard before reading configuration.
+    pub fn save_standalone_config(
+        config: &clickless_core::config::Config,
+        path: &std::path::Path,
+    ) -> Result<(), String> {
+        let _guard = SingleInstance::acquire()
+            .map_err(|error| format!("Quit Clickless before saving standalone settings: {error}"))?;
+        config.validate().map_err(|error| error.to_string())?;
+        config.save_to_file(path).map_err(|error| error.to_string())
+    }
+
     /// Signals the running instance to open its Settings window. Safe to call
     /// when no instance runs: the event is auto-reset and simply stays unset.
     pub fn notify_open_settings() -> Result<(), String> {
@@ -144,6 +156,7 @@ pub mod win {
 #[cfg(windows)]
 pub use win::{
     MUTEX_NAME, SETTINGS_EVENT_NAME, SettingsRequest, SingleInstance, notify_open_settings,
+    save_standalone_config,
 };
 
 #[cfg(test)]
@@ -163,7 +176,17 @@ mod tests {
             let guard = first.unwrap();
             let second = SingleInstance::acquire();
             assert!(second.is_err());
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            let config = clickless_core::config::Config::parse("semantic_hotkey = \"F9\"").unwrap();
+            assert!(save_standalone_config(&config, &path).is_err());
+            assert!(!path.exists());
             drop(guard);
+            save_standalone_config(&config, &path).unwrap();
+            assert_eq!(
+                clickless_core::config::Config::load_from_file(&path).unwrap(),
+                config
+            );
         }
         // After release, acquiring again succeeds.
         assert!(SingleInstance::acquire().is_ok());

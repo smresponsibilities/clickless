@@ -101,6 +101,7 @@ pub mod win {
     const SETTINGS_MIN_HEIGHT: i32 = 520;
     const ID_PRACTICE_AGAIN: i32 = 148;
     const ID_RESET_PAGE: i32 = 156;
+    const ID_SEMANTIC_HOTKEY: i32 = 157;
 
     // Search groups double as sidebar pages, in content order. Every
     // content child is tagged with its group at creation so page switching
@@ -199,6 +200,24 @@ pub mod win {
 
     const LAYOUT_TOKENS: [&str; 2] = ["dense", "simple"];
     const LAYOUT_LABELS: [&str; 2] = ["Dense", "Simple"];
+    const SEMANTIC_TOKENS: [&str; 3] = ["off", "F8", "F9"];
+    const SEMANTIC_LABELS: [&str; 3] = ["Off", "F8", "F9"];
+
+    fn standalone_settings() -> bool {
+        std::env::current_exe().ok().is_some_and(|path| {
+            path.file_stem()
+                .is_some_and(|name| name.eq_ignore_ascii_case("clickless-settings"))
+        }) && !std::env::args().any(|arg| arg == "--runtime")
+    }
+
+    fn semantic_access() -> (bool, &'static str) {
+        clickless_core::config::settings_model::semantic_activation_access(
+            true,
+            cfg!(feature = "semantic-hints"),
+            !standalone_settings(),
+            std::env::var_os("CLICKLESS_SEMANTIC_HOTKEY").is_some(),
+        )
+    }
 
     /// Token stored in the draft -> phrase shown in the dropdown. Unknown
     /// tokens pass through so foreign config values still display.
@@ -206,6 +225,7 @@ pub mod win {
         for (tokens, labels) in [
             (&ACTIONS[..], &ACTION_LABELS[..]),
             (&LAYOUT_TOKENS[..], &LAYOUT_LABELS[..]),
+            (&SEMANTIC_TOKENS[..], &SEMANTIC_LABELS[..]),
         ] {
             if let Some(index) = tokens.iter().position(|candidate| *candidate == token) {
                 return labels[index];
@@ -219,6 +239,7 @@ pub mod win {
         for (tokens, labels) in [
             (&ACTIONS[..], &ACTION_LABELS[..]),
             (&LAYOUT_TOKENS[..], &LAYOUT_LABELS[..]),
+            (&SEMANTIC_TOKENS[..], &SEMANTIC_LABELS[..]),
         ] {
             if let Some(index) = labels.iter().position(|candidate| *candidate == label) {
                 return tokens[index];
@@ -393,7 +414,12 @@ pub mod win {
                 130,
                 140,
             );
-            for choice in LAYOUT_LABELS {
+            let choices: &[&str] = if id == ID_SEMANTIC_HOTKEY {
+                &SEMANTIC_LABELS
+            } else {
+                &LAYOUT_LABELS
+            };
+            for choice in choices {
                 SendMessageW(combo, CB_ADDSTRING, 0, wide(choice).as_ptr() as LPARAM);
             }
             if let Some(hint) = setting_hint(label) {
@@ -640,6 +666,19 @@ pub mod win {
             y += 72;
             add_row(content, ID_HOLD_MS, "Hold (ms)", y);
             y += 72;
+            add_layout_row(content, ID_SEMANTIC_HOTKEY, "Semantic navigation", y);
+            create_child(
+                content,
+                "STATIC",
+                semantic_access().1,
+                0,
+                ID_SEMANTIC_HOTKEY + 2500,
+                320,
+                y,
+                350,
+                64,
+            );
+            y += 84;
             create_child(
                 content,
                 "STATIC",
@@ -1364,6 +1403,11 @@ pub mod win {
     unsafe fn load_fields(hwnd: HWND, config: &clickless_core::config::Config) {
         unsafe {
             let fields = fields_from_config(config);
+            set_combo(hwnd, ID_SEMANTIC_HOTKEY, &fields.semantic_hotkey);
+            EnableWindow(
+                get_control(hwnd, ID_SEMANTIC_HOTKEY),
+                semantic_access().0 as i32,
+            );
             set_check(hwnd, ID_ENABLED, fields.enabled);
             set_text(hwnd, ID_LEADER, &fields.leader);
             set_text(hwnd, ID_START_SPEED, &fields.start_speed_px_s);
@@ -1409,13 +1453,7 @@ pub mod win {
         unsafe {
             Fields {
                 enabled: get_check(hwnd, ID_ENABLED),
-                semantic_hotkey: EDITOR.with(|cell| {
-                    cell.borrow()
-                        .as_ref()
-                        .and_then(|editor| editor.draft().semantic_hotkey)
-                        .map_or("off", |key| key.name())
-                        .into()
-                }),
+                semantic_hotkey: get_combo(hwnd, ID_SEMANTIC_HOTKEY),
                 leader: get_text(hwnd, ID_LEADER),
                 start_speed_px_s: get_text(hwnd, ID_START_SPEED),
                 max_speed_px_s: get_text(hwnd, ID_MAX_SPEED),
@@ -1466,6 +1504,26 @@ pub mod win {
                 if let Some(editor) = cell.borrow_mut().as_mut() {
                     message = match editor.edit(&fields) {
                         Err(e) => e,
+                        Ok(()) if standalone_settings() && save => {
+                            if editor.draft().semantic_hotkey != editor.applied().semantic_hotkey
+                                && !semantic_access().0
+                            {
+                                semantic_access().1.to_string()
+                            } else {
+                                save_target()
+                                    .and_then(|path| {
+                                        crate::lifecycle::save_standalone_config(
+                                            editor.draft(),
+                                            &path,
+                                        )
+                                    })
+                                    .and_then(|()| editor.apply().map(|_| ()))
+                                    .map(|()| {
+                                        "Saved for next launch. Restart Clickless.".to_string()
+                                    })
+                                    .unwrap_or_else(|e| e)
+                            }
+                        }
                         Ok(()) => ON_APPLY.with(|apply_cell| {
                             let mut apply = apply_cell.borrow_mut();
                             let Some(callback) = apply.as_mut() else {
@@ -2295,6 +2353,7 @@ pub mod win {
                     ID_MAX_SPEED,
                     ID_RAMP,
                     ID_HOLD_MS,
+                    ID_SEMANTIC_HOTKEY,
                     ID_SCROLL_STEP,
                     ID_RESET_SETTINGS,
                     ID_RESET_APPEARANCE,
@@ -2337,6 +2396,14 @@ pub mod win {
                     SendMessageW(control, BM_CLICK, 0, 0);
                     assert_eq!(get_check(window.hwnd, id), !was_checked, "toggle {id}");
                 }
+                assert_eq!(get_combo(window.hwnd, ID_SEMANTIC_HOTKEY), "off");
+                assert_eq!(
+                    IsWindowEnabled(get_control(window.hwnd, ID_SEMANTIC_HOTKEY)),
+                    0
+                );
+                set_combo(window.hwnd, ID_SEMANTIC_HOTKEY, "F9");
+                assert_eq!(read_fields(window.hwnd).semantic_hotkey, "F9");
+                set_combo(window.hwnd, ID_SEMANTIC_HOTKEY, "off");
                 assert_eq!(get_text(window.hwnd, ID_MOTION_LABEL), "General");
                 assert_eq!(get_text(window.hwnd, ID_APPEAR_LABEL), "Appearance");
                 let leader = get_control(window.hwnd, ID_LEADER);

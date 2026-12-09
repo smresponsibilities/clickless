@@ -329,10 +329,7 @@ pub mod enabled {
                 {
                     return Err(semantic_access().1.into());
                 }
-                editor
-                    .draft()
-                    .save_to_file(&path)
-                    .map_err(|e| e.to_string())?;
+                crate::lifecycle::save_standalone_config(editor.draft(), &path)?;
                 editor.apply()?;
             }
             Ok(path.display().to_string())
