@@ -1514,6 +1514,7 @@ pub mod win {
                                     .and_then(|path| {
                                         crate::lifecycle::save_standalone_config(
                                             editor.draft(),
+                                            editor.applied(),
                                             &path,
                                         )
                                     })

@@ -511,6 +511,8 @@ impl Settings {
             return;
         }
         let config = self.editor.draft().clone();
+        #[cfg(windows)]
+        let expected = self.editor.applied().clone();
         let path = self.path.clone();
         let callback = self.apply.clone();
         let standalone = callback.is_none();
@@ -534,7 +536,9 @@ impl Settings {
             let save_result = if apply_result.is_ok() && save {
                 #[cfg(windows)]
                 let result = if standalone {
-                    clickless_platform::windows::lifecycle::save_standalone_config(&config, &path)
+                    clickless_platform::windows::lifecycle::save_standalone_config(
+                        &config, &expected, &path,
+                    )
                 } else {
                     config.save_to_file(path).map_err(|e| e.to_string())
                 };
