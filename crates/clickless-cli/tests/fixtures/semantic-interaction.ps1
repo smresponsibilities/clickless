@@ -28,6 +28,7 @@ $isolatedLocal = Join-Path $fixtureDir 'local'
 New-Item -ItemType Directory -Path $isolatedLocal -Force | Out-Null
 $script:overlayObserved = $false
 $script:labelPolls = 0
+$script:resourceStressActive = $false
 $labelTitle = 'Clickless semantic overlay'
 function Pump([int]$milliseconds) {
     # Only the auxiliary focus-loss window lives on this thread.
@@ -87,7 +88,8 @@ function Has-Label {
     $script:labelPolls++
     $bmp = Capture-Fixture
     try {
-        if ($script:labelPolls -eq 1 -or $script:labelPolls % 5 -eq 0) {
+        if (-not $script:resourceStressActive -and
+            ($script:labelPolls -eq 1 -or $script:labelPolls % 5 -eq 0)) {
             $bmp.Save((Join-Path $Evidence ('native-observed-' + $script:labelPolls + '.png')), [Drawing.Imaging.ImageFormat]::Png)
         }
         # The single real button is independently located by WinForms.
@@ -538,11 +540,21 @@ try {
     # Semantic activation/selection/abort samples are already included.
     # No key identities or individual durations are written to disk.
     $position = [SemanticOracle]::Cursor()
+    $ordinaryDownBefore = $form.F12DownCount
+    $ordinaryUpBefore = $form.F12UpCount
     for ($batch = 0; $batch -lt 60; $batch++) {
         for ($key = 0; $key -lt 10; $key++) {
             [SemanticOracle]::Key($form.Handle, 0x7b, $nonce)
         }
         Pump 20
+    }
+    Until 'all ordinary key events delivered to native fixture' 3000 {
+        ($form.F12DownCount - $ordinaryDownBefore) -ge 600 -and
+        ($form.F12UpCount - $ordinaryUpBefore) -ge 600
+    }
+    if (($form.F12DownCount - $ordinaryDownBefore) -ne 600 -or
+        ($form.F12UpCount - $ordinaryUpBefore) -ne 600) {
+        throw 'Ordinary key delivery duplicated or unbalanced'
     }
     $hookLog = Join-Path $isolatedLocal 'clickless\clickless.log'
     Until 'bounded hook metrics published outside callback' 3000 {
@@ -560,6 +572,9 @@ try {
     }
     $hookResult = @{
         n = 1024
+        ordinary_pairs_expected = 600
+        ordinary_down_delivered = ($form.F12DownCount - $ordinaryDownBefore)
+        ordinary_up_delivered = ($form.F12UpCount - $ordinaryUpBefore)
         consumed = [int]$Matches[1]
         passthrough = [int]$Matches[2]
         p50_ns = [long]$Matches[3]
@@ -580,6 +595,90 @@ try {
     }
     $hookResult | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'hook-metrics.json')
     Write-Host $line
+
+    # Separate resource stress phase; never include WMI enumeration in
+    # latency measurements. Exercise real activate/cancel and verify/move
+    # paths with one native control rather than repeat the dense benchmark.
+    foreach ($control in $benchControls[1..49]) { $form.RemoveButton($control) }
+    $button.SetBounds(120, 70, 200, 80)
+    Pump 800
+    $reported = Get-IndependentPoint $button
+    $start = $form.PointToScreen((New-Object Drawing.Point(5, 5)))
+    $script:resourceStressActive = $true
+    $resourceSamples = @()
+    $resourceCompleted = 0
+    $resourcePath = Join-Path $Evidence 'semantic-resource-stress.json'
+    $workerName = [IO.Path]::GetFileName($Executable)
+    function Get-ResourceSample([int]$iteration) {
+        $daemon.Refresh()
+        if ($daemon.HasExited) { throw 'Daemon exited during resource stress' }
+        $workers = @(Get-CimInstance -ClassName Win32_Process -Filter "ParentProcessId = $($daemon.Id)" |
+            Where-Object { $_.Name -ieq $workerName })
+        if ($workers.Count -gt 1) { throw 'More than one semantic worker exists' }
+        return [pscustomobject]@{
+            iteration = $iteration
+            daemon_handles = $daemon.HandleCount
+            daemon_threads = $daemon.Threads.Count
+            daemon_working_set_bytes = $daemon.WorkingSet64
+            daemon_private_bytes = $daemon.PrivateMemorySize64
+            daemon_cpu_ms = $daemon.TotalProcessorTime.TotalMilliseconds
+            worker_count = $workers.Count
+        }
+    }
+    try {
+        $resourceSamples += Get-ResourceSample 0
+        for ($iteration = 1; $iteration -le 100; $iteration++) {
+            Pump 800
+            Assert-Foreground
+            if (-not [SemanticOracle]::SetCursorPos($start.X, $start.Y)) {
+                throw 'Cannot reset resource fixture cursor'
+            }
+            [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+            Until "resource iteration $iteration visible label" 2000 { Has-Label }
+            Assert-Cursor $start.X $start.Y
+            if ($iteration % 2 -eq 0) {
+                [SemanticOracle]::Key($form.Handle, 0x41, $nonce)
+                Until "resource iteration $iteration exact selection" 1500 {
+                    $point = [SemanticOracle]::Cursor()
+                    $point.X -eq $reported.X -and $point.Y -eq $reported.Y
+                }
+                Assert-Cursor $reported.X $reported.Y
+            } else {
+                [SemanticOracle]::Key($form.Handle, 0x1b, $nonce)
+                Until "resource iteration $iteration cancelled" 1500 {
+                    -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+                }
+                Assert-Cursor $start.X $start.Y
+            }
+            if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) {
+                throw 'Resource stress overlay survived completed transaction'
+            }
+            $resourceCompleted++
+            if ($iteration % 10 -eq 0) {
+                Pump 800
+                $resourceSamples += Get-ResourceSample $iteration
+            }
+        }
+        # Compare two post-warm-up sample windows, not a cold process with
+        # an initialized provider. Allow bounded OS/allocator variance.
+        $early = @($resourceSamples | Where-Object { $_.iteration -ge 20 -and $_.iteration -le 50 })
+        $late = @($resourceSamples | Where-Object { $_.iteration -ge 70 })
+        $earlyHandles = ($early | Measure-Object -Property daemon_handles -Maximum).Maximum
+        $lateHandles = ($late | Measure-Object -Property daemon_handles -Maximum).Maximum
+        if ($lateHandles -gt ($earlyHandles + 8)) {
+            throw "Resource stress daemon handle count grew: $earlyHandles to $lateHandles"
+        }
+    } finally {
+        @{
+            planned = 100
+            completed = $resourceCompleted
+            click_count = $form.ClickCount
+            handle_growth_budget = 8
+            scope = 'sampled daemon metrics and direct same-image child count, not continuous leak proof'
+            samples = $resourceSamples
+        } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $resourcePath
+        Get-Content -LiteralPath $resourcePath
+    }
 } catch {
     @{
         error = $_.Exception.Message
