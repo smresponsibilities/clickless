@@ -10,7 +10,7 @@ on:
 # Preserve active semantic certification runs; newer revisions queue instead.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}-${{ (github.ref_type == 'tag' || github.ref_protected || (github.head_ref || github.ref_name) == 'main' || (github.head_ref || github.ref_name) == 'master' || startsWith(github.head_ref || github.ref_name, 'release')) && github.run_id || 'branch' }}
-  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' && github.ref_type != 'tag' && !github.ref_protected && (github.head_ref || github.ref_name) != 'main' && (github.head_ref || github.ref_name) != 'master' && !startsWith(github.head_ref || github.ref_name, 'release') && (github.head_ref || github.ref_name) != 'feat/semantic-element-hints' }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' && github.ref_type != 'tag' && !github.ref_protected && (github.head_ref || github.ref_name) != 'main' && (github.head_ref || github.ref_name) != 'master' && !startsWith(github.head_ref || github.ref_name, 'release') && (github.head_ref || github.ref_name) != 'feat/semantic-element-hints' && (github.head_ref || github.ref_name) != 'feat/semantic-windows-mvp' }}
 
 env:
   CARGO_BUILD_JOBS: 2
@@ -29,8 +29,83 @@ jobs:
           rustfmt -V
           cargo fmt --all --check
 
-  # Formatting is independently mandatory; don't suppress native diagnostics.
+  # Cheap independent checks: no platform SDK, desktop package, or full
+  # workspace build. A failed gate prevents the expensive matrix entirely.
+  preflight-core:
+    name: Preflight / core and workspace
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify 3-crate workspace boundary
+        shell: bash
+        run: |
+          count=$(cargo metadata --no-deps --format-version 1 | python -c "import sys, json; print(len(json.load(sys.stdin)['packages']))")
+          if [ "$count" -gt 3 ]; then
+            echo "Workspace must have at most 3 crates, found $count" >&2
+            exit 1
+          fi
+      - name: Check locked workspace metadata
+        run: cargo metadata --locked --no-deps --format-version 1
+      - name: Run targeted semantic core tests
+        run: cargo test -p clickless-core --locked --lib hints::
+
+  preflight-windows:
+    name: Preflight / Windows fixture
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Windows semantic fixture syntax and message-pump preflight
+        shell: powershell
+        run: |
+          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-preflight.ps1"
+
+  # Build only the minimal native fixture binary after the cheap gates.
+  # No WinUI/GPUI build or Windows App SDK installation is needed here.
+  # Retain the independent Windows and Edge oracle, and separately test
+  # the production worker without fixture-input authority.
+  preflight-semantic:
+    name: Preflight / Windows semantic runtime
+    needs: [fmt, preflight-core, preflight-windows]
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check native CLI and test targets before linking
+        run: cargo check -p clickless --no-default-features --features semantic-hints,test-fixture-target --all-targets --locked
+      - name: Early Windows semantic compile gate
+        run: cargo check -p clickless-platform --no-default-features --features semantic-hints,test-fixture-target --locked
+      - name: Windows semantic hook interaction oracle
+        shell: powershell
+        run: |
+          cargo build -p clickless --no-default-features --features semantic-hints,test-fixture-target --locked
+          if ($LASTEXITCODE -ne 0) { throw 'Semantic fixture build failed' }
+          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-interaction.ps1" -Executable "$env:GITHUB_WORKSPACE\target\debug\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence"
+      - name: Edge semantic hook interaction oracle
+        shell: powershell
+        run: |
+          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-edge-interaction.ps1" -Executable "$env:GITHUB_WORKSPACE\target\debug\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence"
+      - name: Retain Windows semantic interaction evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-semantic-interaction
+          path: ${{ runner.temp }}/semantic-evidence
+          if-no-files-found: warn
+      - name: Windows semantic build without fixture input
+        run: |
+          cargo test -p clickless --no-default-features --features semantic-hints --locked --test semantic_worker packaged_gui_worker_authenticates_and_replies_twice
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p clickless --no-default-features --features semantic-hints --locked --test semantic_worker prepared_worker_remains_read_only_and_replies_to_ping
+        shell: pwsh
+
+  # Full certification starts only after all preflight gates pass.
+  # Keep the existing matrix job names and all regression/package checks.
   build-test:
+    needs: [preflight-semantic]
     strategy:
       fail-fast: false
       matrix:
@@ -46,11 +121,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang cmake pkg-config libasound2-dev libfontconfig1-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-render0-dev libxcb-randr0-dev libxcb-keysyms1-dev libegl1-mesa-dev libvulkan-dev shellcheck desktop-file-utils xvfb xauth
-      - name: Windows semantic fixture syntax and message-pump preflight
-        if: runner.os == 'Windows'
-        shell: powershell
-        run: |
-          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-preflight.ps1"
       - name: Install Windows App SDK runtime
         if: runner.os == 'Windows'
         shell: pwsh
@@ -63,45 +133,8 @@ jobs:
           }
           $runtimeInstall = Start-Process -FilePath $runtimeInstaller -ArgumentList '--quiet' -Wait -PassThru -WindowStyle Hidden
           if ($runtimeInstall.ExitCode -ne 0) { throw "Windows App SDK install failed: $($runtimeInstall.ExitCode)" }
-      - name: Verify 3-crate workspace boundary
-        shell: bash
-        run: |
-          count=$(cargo metadata --no-deps --format-version 1 | python -c "import sys, json; print(len(json.load(sys.stdin)['packages']))")
-          if [ "$count" -gt 3 ]; then
-            echo "Workspace must have at most 3 crates, found $count" >&2
-            exit 1
-          fi
       - name: Check clickless-platform without default features
         run: cargo check -p clickless-platform --no-default-features
-      - name: Early Windows semantic compile gate
-        if: runner.os == 'Windows'
-        run: cargo check -p clickless-platform --no-default-features --features semantic-hints,test-fixture-target --locked
-      - name: Windows semantic hook interaction oracle
-        if: runner.os == 'Windows'
-        shell: powershell
-        run: |
-          cargo build -p clickless --no-default-features --features semantic-hints,test-fixture-target --locked
-          if ($LASTEXITCODE -ne 0) { throw 'Semantic fixture build failed' }
-          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-interaction.ps1" -Executable "$env:GITHUB_WORKSPACE\target\debug\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence"
-      - name: Edge semantic hook interaction oracle
-        if: runner.os == 'Windows'
-        shell: powershell
-        run: |
-          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-edge-interaction.ps1" -Executable "$env:GITHUB_WORKSPACE\target\debug\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence"
-      - name: Retain Windows semantic interaction evidence
-        if: runner.os == 'Windows' && always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-semantic-interaction
-          path: ${{ runner.temp }}/semantic-evidence
-          if-no-files-found: warn
-      - name: Windows semantic build without fixture input
-        if: runner.os == 'Windows'
-        run: |
-          cargo test -p clickless --no-default-features --features semantic-hints --locked --test semantic_worker packaged_gui_worker_authenticates_and_replies_twice
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test -p clickless --no-default-features --features semantic-hints --locked --test semantic_worker prepared_worker_remains_read_only_and_replies_to_ping
-        shell: pwsh
       - name: Check signing orchestration fixtures
         if: runner.os != 'Windows'
         shell: bash
