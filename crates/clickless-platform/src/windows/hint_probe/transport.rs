@@ -71,7 +71,7 @@ pub fn worker_entry() -> Option<Result<(), String>> {
                     }
                     Ok(Vec::new())
                 }
-                Kind::Discover => (|| {
+                Kind::Discover | Kind::DiscoverScroll => (|| {
                     let generation = u64::from_le_bytes(
                         payload
                             .as_slice()
@@ -85,7 +85,11 @@ pub fn worker_entry() -> Option<Result<(), String>> {
                         provider = Some(open_provider(fixture)?);
                     }
                     let session = provider.as_mut().ok_or("Provider unavailable")?;
-                    let (snapshot, _) = session.discover(request.epoch, generation)?;
+                    let (snapshot, _) = if request.kind == Kind::DiscoverScroll {
+                        session.discover_scroll(request.epoch, generation)?
+                    } else {
+                        session.discover(request.epoch, generation)?
+                    };
                     Ok(encode_snapshot(&snapshot))
                 })(),
                 Kind::Search => (|| {
@@ -96,6 +100,18 @@ pub fn worker_entry() -> Option<Result<(), String>> {
                     let session = provider.as_ref().ok_or("Provider unavailable")?;
                     let ids = session.search(request.epoch, generation, query)?;
                     Ok(ids.into_iter().flat_map(u64::to_le_bytes).collect())
+                })(),
+                Kind::Scroll => (|| {
+                    use clickless_core::hints::scroll::ScrollDirection;
+                    let (header, token) = payload.split_at_checked(9).ok_or("Invalid scroll request")?;
+                    let direction = ScrollDirection::decode(header[0]).ok_or("Invalid scroll direction")?;
+                    let deadline = u64::from_le_bytes(header[1..].try_into().unwrap());
+                    let token = decode_token(token).map_err(|_| "Invalid scroll token")?;
+                    if token.worker_epoch != request.epoch {
+                        return Err("Stale worker epoch".into());
+                    }
+                    let session = provider.as_mut().ok_or("Provider unavailable")?;
+                    Ok(encode_token(session.scroll(token, direction, deadline)?))
                 })(),
                 Kind::Verify => (|| {
                     let token = decode_token(&payload).map_err(|_| "Invalid verification token")?;
@@ -278,6 +294,45 @@ impl Worker {
                 return Err("Stale discovery reply".into());
             }
             Ok(snapshot)
+        })
+    }
+
+    pub fn discover_scroll(
+        &mut self,
+        generation: u64,
+        until: Instant,
+    ) -> Result<DiscoverySnapshot, String> {
+        let epoch = self.epoch;
+        self.transact(Kind::DiscoverScroll, &generation.to_le_bytes(), until, |bytes| {
+            let snapshot = decode_snapshot(bytes).map_err(|_| "Invalid scroll snapshot")?;
+            if snapshot.worker_epoch() != epoch || snapshot.generation() != generation {
+                return Err("Stale scroll discovery reply".into());
+            }
+            Ok(snapshot)
+        })
+    }
+
+    pub fn scroll(
+        &mut self,
+        token: SelectionToken,
+        direction: clickless_core::hints::scroll::ScrollDirection,
+        until: Instant,
+    ) -> Result<SelectionToken, String> {
+        use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+        let remaining = until.saturating_duration_since(Instant::now()).as_millis().min(500) as u64;
+        if remaining == 0 {
+            return Err("Semantic scroll deadline expired".into());
+        }
+        let deadline = unsafe { GetTickCount64() }.saturating_add(remaining);
+        let mut payload = vec![direction as u8];
+        payload.extend_from_slice(&deadline.to_le_bytes());
+        payload.extend_from_slice(&encode_token(token));
+        self.transact(Kind::Scroll, &payload, until, |bytes| {
+            let receipt = decode_token(bytes).map_err(|_| "Invalid scroll receipt")?;
+            if receipt != token {
+                return Err("Stale scroll receipt".into());
+            }
+            Ok(receipt)
         })
     }
 

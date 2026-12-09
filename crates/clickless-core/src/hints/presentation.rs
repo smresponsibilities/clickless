@@ -94,6 +94,20 @@ pub fn semantic_frame_with_click<'a>(
     partial: bool,
     click: bool,
 ) -> Result<SemanticFrame, &'static str> {
+    let status = if click {
+        Some(if partial { "click / partial / esc" } else { "click / enter: move / esc" })
+    } else {
+        None
+    };
+    semantic_frame_with_status(hints, monitors, partial, status)
+}
+
+pub fn semantic_frame_with_status<'a>(
+    hints: impl Iterator<Item = &'a Hint>,
+    monitors: &[Rect],
+    partial: bool,
+    mode_status: Option<&str>,
+) -> Result<SemanticFrame, &'static str> {
     if monitors.is_empty() || monitors.len() > 64 || !monitors.iter().copied().all(valid_monitor) {
         return Err("Semantic display unavailable");
     }
@@ -111,7 +125,7 @@ pub fn semantic_frame_with_click<'a>(
         return Err("Invalid semantic presentation");
     }
     let (mut cells, mut direct, mut overflow) = badges(&hints, monitors, &[]);
-    if !overflow.is_empty() || partial || hints.is_empty() || click {
+    if !overflow.is_empty() || partial || hints.is_empty() || mode_status.is_some() {
         // A stable status strip on a real monitor. Reserve it before badge
         // placement so no text can cover a directly selectable badge.
         let monitor = monitors[0];
@@ -137,10 +151,8 @@ pub fn semantic_frame_with_click<'a>(
         };
         let status = if hints.is_empty() {
             "no targets / esc"
-        } else if click && partial {
-            "click / partial / esc"
-        } else if click {
-            "click / enter: move / esc"
+        } else if let Some(status) = mode_status {
+            status
         } else if partial {
             "partial / esc"
         } else {

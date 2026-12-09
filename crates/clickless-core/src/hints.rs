@@ -12,6 +12,7 @@ pub mod geometry;
 pub mod key_ownership;
 pub mod lifecycle;
 pub mod presentation;
+pub mod scroll;
 pub mod search;
 pub mod snapshot;
 pub mod wire;
