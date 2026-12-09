@@ -68,7 +68,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Extracted help failed' }
     # The release build includes the default settings hosts; the earlier
     # no-default build is the separately certified Win32 settings oracle.
-    & (Join-Path $PSScriptRoot 'semantic-production-launch.ps1') -BinaryDirectory $extract -Evidence $Evidence -ConfigOnly
+    & (Join-Path $PSScriptRoot 'semantic-production-launch.ps1') -BinaryDirectory $extract -Evidence $Evidence -ConfigOnly -UseInstalled
     $launchPassed = $true
     if ((Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant() -ne $archiveHash) {
         throw 'Archive changed during acceptance'

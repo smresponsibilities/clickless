@@ -1,7 +1,8 @@
 param(
     [Parameter(Mandatory=$true)][string]$BinaryDirectory,
     [Parameter(Mandatory=$true)][string]$Evidence,
-    [switch]$ConfigOnly
+    [switch]$ConfigOnly,
+    [switch]$UseInstalled
 )
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true') { throw 'Production launch oracle requires isolated CI' }
@@ -45,11 +46,14 @@ function Assert-Unmoved {
 }
 try {
     if ($oldDpi -eq [IntPtr]::Zero) { throw 'Cannot establish physical DPI context' }
+    $launchDir = if ($UseInstalled) { (Resolve-Path -LiteralPath $BinaryDirectory).Path } else { $stage }
     foreach ($binary in @('clickless.exe','clicklessctl.exe','clickless-settings.exe')) {
-        Copy-Item -LiteralPath (Join-Path $BinaryDirectory $binary) -Destination $stage
+        $source = Join-Path $BinaryDirectory $binary
+        if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "Missing binary $binary" }
+        if (-not $UseInstalled) { Copy-Item -LiteralPath $source -Destination $stage }
     }
-    $gui = Join-Path $stage 'clickless.exe'
-    $ctl = Join-Path $stage 'clicklessctl.exe'
+    $gui = Join-Path $launchDir 'clickless.exe'
+    $ctl = Join-Path $launchDir 'clicklessctl.exe'
     $cfg = Join-Path $root 'config.toml'
     $env:LOCALAPPDATA = $local
     $env:CLICKLESS_NO_DIALOG = '1'
@@ -74,7 +78,7 @@ try {
     # the actual standalone Win32 settings host and persist to the same file.
     [IO.File]::WriteAllText($cfg, 'semantic_hotkey = "off"')
     $env:CLICKLESS_SETTINGS_UI = 'native'
-    $settingsExe = Join-Path $stage 'clickless-settings.exe'
+    $settingsExe = Join-Path $launchDir 'clickless-settings.exe'
     $modes = @('off','F8','F9')
     $previousIndex = 0
     $launchIndex = 0
@@ -127,7 +131,8 @@ try {
         $launchIndex++
         & $ctl --check-config --config $cfg
         if ($LASTEXITCODE -ne 0) { throw "Staged config rejected $mode" }
-        $daemon = Start-Process -FilePath $gui -ArgumentList @('--no-tray','--config',('"' + $cfg + '"')) -PassThru
+        $daemon = Start-Process -FilePath $gui -WorkingDirectory $launchDir -ArgumentList @('--no-tray','--config',('"' + $cfg + '"')) -PassThru
+        if ($daemon.MainModule.FileName -ine $gui) { throw 'Unexpected production executable path' }
         Wait-Condition 'production grid overlay creation' 10000 {
             [SemanticOracle]::OwnsWindow('Clickless grid overlay', [uint32]$daemon.Id)
         }
@@ -194,9 +199,10 @@ try {
     [void][SemanticOracle]::SetCursorPos($before.X,$before.Y)
     if ($oldDpi -ne [IntPtr]::Zero) { [void][SemanticOracle]::SetThreadDpiAwarenessContext($oldDpi) }
     @{
-        scope=$(if ($ConfigOnly) { 'non-fixture staged release binaries, direct configuration only; no GUI persistence or physical activation claim' } else { 'non-fixture debug build, staged binaries, native Win32 message-driven settings, no installer or physical activation claim' })
+        scope=$(if ($ConfigOnly) { 'non-fixture release binaries, direct configuration only; no GUI persistence or physical activation claim' } else { 'non-fixture debug build, staged binaries, native Win32 message-driven settings, no installer or physical activation claim' })
         launches=$results
         staged_binaries_removed=$removed
+        direct_installed_path=$UseInstalled.IsPresent
     } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $Evidence 'production-launch-result.json')
     Remove-Item -LiteralPath $root -Recurse -Force
 }

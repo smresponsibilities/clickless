@@ -649,8 +649,22 @@ impl Settings {
                         .iter()
                         .enumerate()
                         .map(|(index, &(label, _))| {
+                            let accessible = if key == "semantic_hotkey" {
+                                match (index, *selected == index) {
+                                    (0, true) => "Semantic navigation: Off (selected)",
+                                    (1, true) => "Semantic navigation: F8 (selected)",
+                                    (2, true) => "Semantic navigation: F9 (selected)",
+                                    (0, false) => "Semantic navigation: Off",
+                                    (1, false) => "Semantic navigation: F8",
+                                    (2, false) => "Semantic navigation: F9",
+                                    _ => label,
+                                }
+                            } else {
+                                label
+                            };
                             Button::new((key, index))
                                 .label(label)
+                                .accessibility_label(accessible)
                                 .selected(*selected == index)
                                 .disabled(
                                     self.pending
