@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory=$true)][string]$Executable,
-    [Parameter(Mandatory=$true)][string]$Evidence
+    [Parameter(Mandatory=$true)][string]$Evidence,
+    [switch]$ParityOnly
 )
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true') { throw 'Interaction fixture requires an isolated GitHub Actions desktop' }
@@ -212,6 +213,10 @@ try {
     $form.Show()
     $button = $form.AddButton('Test target')
     $button.SetBounds(120, 70, 200, 80)
+    if ($ParityOnly) {
+        $other = $form.AddButton('Other target')
+        $other.SetBounds(120, 165, 200, 65)
+    }
     Pump 100
     Remove-Item Env:CLICKLESS_SEMANTIC_HOTKEY -ErrorAction SilentlyContinue
     $env:CLICKLESS_SEMANTIC_TEST_INPUT = "$($form.Handle.ToInt64()):$nonce"
@@ -226,7 +231,13 @@ try {
     $form.Activate()
     [void][SemanticOracle]::SetForegroundWindow($form.Handle)
     Until 'real fixture foreground' 3000 { [SemanticOracle]::GetForegroundWindow() -eq $form.Handle }
-    Pump 700
+    # Wait for the initial authenticated COM preparation, not a guessed delay.
+    # The timed discovery itself retains the original 500 ms deadline.
+    $readyLog = Join-Path $isolatedLocal 'clickless\clickless.log'
+    Until 'initial semantic worker prepared' 5000 {
+        (Test-Path -LiteralPath $readyLog) -and
+            (Select-String -LiteralPath $readyLog -SimpleMatch 'semantic fixture: worker prepared' -Quiet)
+    }
     $start = $form.PointToScreen((New-Object Drawing.Point(30, 35)))
     $center = $button.PointToScreen((New-Object Drawing.Point(100, 40)))
     # Independently query the fixture control before enabling the hook's
@@ -242,6 +253,71 @@ try {
     Write-Host "Independent UIA point within WinForms control: $expectedX,$expectedY (center $($center.X),$($center.Y))"
     if (-not [SemanticOracle]::SetCursorPos($start.X, $start.Y)) { throw 'Cannot set fixture start cursor' }
     Assert-Cursor $start.X $start.Y
+
+    if ($ParityOnly) {
+        [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+        Until 'two native labels visible' 2000 {
+            if (-not (Has-Label)) { return $false }
+            $image = Capture-Fixture
+            try { return (Test-BadgePanel $image $other) }
+            finally { $image.Dispose() }
+        }
+        Save-Fixture 'parity-two-labels.png'
+        [SemanticOracle]::Key($form.Handle, 0x76, $nonce)
+        Until 'search entry replaces labels' 1000 {
+            if (-not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) { return $false }
+            $image = Capture-Fixture
+            try { return (-not (Test-BadgePanel $image $button) -and -not (Test-BadgePanel $image $other)) }
+            finally { $image.Dispose() }
+        }
+        foreach ($vk in @(0x54, 0x45, 0x53, 0x54)) {
+            [SemanticOracle]::Key($form.Handle, [byte]$vk, $nonce)
+            Pump 100
+        }
+        [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
+        Until 'only the matching native name remains' 2000 {
+            if (-not (Has-Label)) { return $false }
+            $image = Capture-Fixture
+            try { return (-not (Test-BadgePanel $image $other)) }
+            finally { $image.Dispose() }
+        }
+        Assert-Cursor $start.X $start.Y
+        Save-Fixture 'parity-filtered-label.png'
+        [SemanticOracle]::Key($form.Handle, 0x53, $nonce)
+        Pump 150
+        Assert-Cursor $start.X $start.Y
+        if (-not (Has-Label)) { throw 'Hidden label unexpectedly changed the session' }
+        [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
+        Pump 150
+        if (-not (Has-Label)) { throw 'Explicit click mode lost the matching label' }
+        Assert-Cursor $start.X $start.Y
+        [SemanticOracle]::Key($form.Handle, 0x41, $nonce)
+        Until 'one actual click on the matching button' 2000 {
+            $point = [SemanticOracle]::Cursor()
+            $point.X -eq $expectedX -and $point.Y -eq $expectedY -and $button.ClickCount -eq 1
+        }
+        Pump 500
+        Assert-Foreground
+        if ($form.ClickCount -ne 1 -or $button.ClickCount -ne 1 -or
+            $button.MouseDownCount -ne 1 -or $button.MouseUpCount -ne 1 -or $other.ClickCount -ne 0) {
+            throw 'Expected exactly one balanced click on the matching native button'
+        }
+        if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) {
+            throw 'Overlay survived committed click'
+        }
+        Save-Fixture 'parity-after-click.png'
+        @{
+            search_filtered_native_name = $true
+            hidden_label_no_action = $true
+            target_clicks = $button.ClickCount
+            target_down = $button.MouseDownCount
+            target_up = $button.MouseUpCount
+            other_clicks = $other.ClickCount
+            total_clicks = $form.ClickCount
+            independent_point = @($expectedX, $expectedY)
+        } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'parity-search-click-result.json')
+        return
+    }
 
     # Production-style unmarked injected events must not activate the mode.
     [SemanticOracle]::Key($form.Handle, 0x77, 0)

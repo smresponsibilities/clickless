@@ -83,6 +83,35 @@ pub fn semantic_frame<'a>(
     monitors: &[Rect],
     partial: bool,
 ) -> Result<SemanticFrame, &'static str> {
+    semantic_frame_with_click(hints, monitors, partial, false)
+}
+
+/// The armed click frame reserves a status row before placing any labels.
+/// A user must see the action mode before a label can dispatch a click.
+pub fn semantic_frame_with_click<'a>(
+    hints: impl Iterator<Item = &'a Hint>,
+    monitors: &[Rect],
+    partial: bool,
+    click: bool,
+) -> Result<SemanticFrame, &'static str> {
+    let status = if click {
+        Some(if partial {
+            "click / partial / esc"
+        } else {
+            "click / enter: move / esc"
+        })
+    } else {
+        None
+    };
+    semantic_frame_with_status(hints, monitors, partial, status)
+}
+
+pub fn semantic_frame_with_status<'a>(
+    hints: impl Iterator<Item = &'a Hint>,
+    monitors: &[Rect],
+    partial: bool,
+    mode_status: Option<&str>,
+) -> Result<SemanticFrame, &'static str> {
     if monitors.is_empty() || monitors.len() > 64 || !monitors.iter().copied().all(valid_monitor) {
         return Err("Semantic display unavailable");
     }
@@ -100,7 +129,7 @@ pub fn semantic_frame<'a>(
         return Err("Invalid semantic presentation");
     }
     let (mut cells, mut direct, mut overflow) = badges(&hints, monitors, &[]);
-    if !overflow.is_empty() || partial || hints.is_empty() {
+    if !overflow.is_empty() || partial || hints.is_empty() || mode_status.is_some() {
         // A stable status strip on a real monitor. Reserve it before badge
         // placement so no text can cover a directly selectable badge.
         let monitor = monitors[0];
@@ -126,6 +155,8 @@ pub fn semantic_frame<'a>(
         };
         let status = if hints.is_empty() {
             "no targets / esc"
+        } else if let Some(status) = mode_status {
+            status
         } else if partial {
             "partial / esc"
         } else {
@@ -168,6 +199,21 @@ pub fn semantic_frame<'a>(
         direct,
         overflow,
     })
+}
+
+/// Query UI contains no selectable labels. Only bounded ASCII input from
+/// the explicit search mode is displayed, never provider names.
+pub fn query_frame(monitors: &[Rect], query: &str) -> Result<SemanticFrame, &'static str> {
+    if query.len() > 24
+        || !query
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b' ')
+    {
+        return Err("Invalid semantic query");
+    }
+    let mut frame = semantic_frame(std::iter::empty(), monitors, false)?;
+    frame.frame.cells[0].label = format!("search: {query}");
+    Ok(frame)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -215,6 +261,28 @@ mod tests {
         assert_eq!(presentation.frame().cells[0].label, "a");
         let rect = presentation.frame().cells[0].rect;
         assert_eq!(intersection(rect, monitor), Some(rect));
+    }
+
+    #[test]
+    fn armed_click_frame_has_explicit_status_and_selectable_badge() {
+        let monitor = Rect::new(0, 0, 1280, 720);
+        let session = HintSession::new(
+            1,
+            vec![Target {
+                id: 42,
+                bounds: Rect::new(500, 200, 100, 30),
+            }],
+        )
+        .unwrap();
+        let frame = semantic_frame_with_click(session.visible(), &[monitor], false, true).unwrap();
+        assert!(frame.directly_visible(42));
+        assert!(
+            frame
+                .frame()
+                .cells
+                .iter()
+                .any(|c| c.label == "click / enter: move / esc")
+        );
     }
 
     #[test]

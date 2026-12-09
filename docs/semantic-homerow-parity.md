@@ -1,0 +1,67 @@
+# Homerow parity implementation program — 2026-12-09
+
+The owner expanded scope to all six features. Keep the Windows move-only P0 candidate separate; this is a stacked development branch, not an approved release. Current references: [Homerow user guide](https://github.com/nchudleigh/homerow), [changelog](https://homerow.app/changelog), [issue tracker](https://github.com/nchudleigh/homerow/issues). Homerow's query/focus/Return, label-only, scroll area selection, stable editable labels and on-device vision are documented capabilities, not independently measured here.
+
+| Issue | Scope | Status on first parity commit |
+|---|---|---|
+| #16 | Explicit verified click | Open; native action path not implemented |
+| #17 | Accessible-name search | Core ranker and 4 unit tests added; provider, query UI and privacy gate outstanding |
+| #18 | Semantic scrolling | Open; native scroll region provider/action not implemented |
+| #19 | Persistent editable labels | Core alias allocator and 3 tests added; persistent identity, config and UI outstanding |
+| #20 | Optional vision | Open; capture/model/permission integration not implemented |
+| #21 | macOS provider | Open; AX discovery and native integration not implemented |
+
+## Native contracts and sequencing
+
+1. Certify P0 independently. For #16 use explicit Return/selection action policy and a Windows SendInput batch, fresh foreground/geometry check, exactly one click pair and uncertain-delivery handling. No automatic retry, no hidden default change. [SendInput](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput).
+2. #17: keep default discovery text-free; permission-gated name extraction only in explicit search mode, never Value, password/unknown protection, documents or text fields. Index bounded transient data. Core ranking uses Unicode lowercase and deterministic exact/prefix/word prefix/substring; normalization, IME, provider protection and actual runtime UI remain open. [UIA properties](https://learn.microsoft.com/en-us/dotnet/framework/ui-automation/ui-automation-properties-overview).
+3. #18: discover nested scroll containers separately, validate each axis and target freshness, use native ScrollPattern, verify actual scroll offsets and focus. No pointer action on uncertainty. [ScrollPattern](https://learn.microsoft.com/dotnet/api/system.windows.automation.scrollpattern). [Homerow layout issue](https://github.com/nchudleigh/homerow/issues/164).
+4. #19: stable user-owned aliases scoped to app and fresh unique accessible identity, never durable raw runtime ID or pointer geometry. Current allocator reserves explicit labels before generating prefix-free three-letter alternatives and rejects conflicts/exhaustion. No persistence or UI claim.
+5. #21: AXUIElement bounded foreground-only discovery, permission and process isolation, Quartz coordinate conversion, fresh hit testing. Separate macOS Intel/ARM native evidence and physical multi-display acceptance. [AX API](https://developer.apple.com/documentation/applicationservices/axuielement_h).
+6. #20: opt-in local vision, explicit window capture permission, provenance distinct from accessible points, no network/persistence, fresh visual evidence and move-only until independently verified. OCR alone is not interactive control detection. [Vision](https://developer.apple.com/documentation/vision/vnrecognizetextrequest).
+
+## Evidence requirements
+
+Use fixed task rubric, 20 repeats, 100-cycle stress, actual cursor/click/scroll counters, matched physical hardware for any competitor latency comparison. Run full existing regression suite and new tests, retain exact-head screenshots and logs. Keep tickets open until native integration and acceptance pass. First core tests are authored, not yet executed (local Rust unavailable); no native functionality claimed from them. No merge or release authorized.
+
+## #16 first native click implementation
+
+Each activation begins move-only. Enter while labels are ready toggles an explicitly displayed click mode; Enter again returns to move. Selection still requires visible badge, current generation, hide acknowledgement, worker verification, daemon-side scope, deadline and no held modifiers. For click, move to the verified point, recheck native scope/point, then use a Windows SendInput pair only if cursor is still exact and no physical button/modifier is held. A partial down-only delivery attempts release only, reports uncertainty, and never retries the click. Other backends fail closed. Added capture/renderer/default-backend unit regressions. Native click counter, stale-hover geometry, physical acceptance, documentation in settings and exact-head compilation remain outstanding. The worker still has no input authority. See Microsoft SendInput documentation linked above.
+
+## #17 first authenticated search path
+
+F7 while labels are ready enters an explicit bounded ASCII search mode; type up to 24 letters/digits/spaces, Backspace edits, Enter submits. The existing authenticated worker reads only explicitly non-password live button/link/toggle/menu/tab names, excluding unknown/protected/text-bearing roles, validates scope/identity, ranks transient names and returns IDs only. Default discovery remains text-free. The daemon narrows its original immutable labels, rejects stale reply, and never auto-selects one result. Search uses existing 500ms IPC deadline; large/provider-heavy searches may fail closed. No app-level exclusion UI, Unicode/IME input, ranking UI or native test evidence yet. Search input is visible only in the overlay, not logged or persisted. New protocol operation is additive; old peers reject unknown kind. Current search is a single submit, not live-as-you-type.
+
+## #18 first nested-region scrolling implementation
+
+F6 in a ready semantic session initiates a distinct new generation that caches UIA ScrollPattern availability, retaining scroll-region geometry and native identity rather than pointer targets. Arrow keys choose direction, displayed before label selection. The selected region's token is one-shot and cannot authorize a move/click. After overlay hide, the authenticated worker rechecks its generation, window, identity, geometry, occlusion, ancestor hit, supported axis and percentage, then issues a single SmallIncrement/SmallDecrement UIA Scroll call. The sender provides a same-machine GetTickCount64 deadline bounded to 500ms, checked before dispatch. A timeout or cancellation after the RPC starts does not prove no action; no retry or wheel fallback. Core direction/end-of-range tests added. Native fixture counters, page/half-page/end commands, continuous scroll chaining, keyboard layouts and actual verification are still outstanding. References: https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomationscrollpattern-scroll and https://microsoft.github.io/windows-docs-rs/doc/windows/Win32/UI/Accessibility/struct.IUIAutomationElement.html.
+
+### Cross-mode and post-hover safety follow-up
+
+Click now performs two independent worker verifications under the same original 500ms deadline: PrepareClick retains the generation on first successful check, daemon moves only to that verified point, and final Verify consumes the generation after hover-induced UI changes. No click without exact second verification/current cursor, and repeated preparation fails. Search filtering regression proves hidden labels cannot select and original labels remain unchanged. Modal hook test covers F6/F7/arrow pass-through outside the session, explicit query chars and scroll directions, and balanced releases. Exact-head native execution remains pending. Scroll RPC is the sole explicitly authorized provider action; ordinary discovery/verify/search still do not invoke actions.
+
+### First integrated candidate CI
+
+PR run 48331171719 at 53616a2 passed core/workspace tests and Windows fixture preflight; rustfmt alone failed, blocking native runtime. Applied all 65 exact formatter hunks from job 148399827107 without changing feature logic. Native Windows action/search/scroll compilation and independent interaction evidence still outstanding.
+
+### Native acceptance follow-up
+
+The CI interaction fixture now runs a separate two-button search-to-click scenario, verifies composited badge pixels, unchanged cursor and no click during filtering/hidden-label entry, then checks exactly one actual target click with matching mouse down/up and zero unrelated button clicks. Artifacts are retained separately. The scroll dispatcher now denies read-only fixture scopes, rechecks the cached role and native top-level HWND hit, and rejects held modifiers/buttons immediately before dispatch. These gates are authored, not yet native-certified. Scroll offset isolation still needs a real nested-region fixture. The formatted candidate adfb98a passed fmt, core/workspace and Windows fixture preflights; native runtime was in progress at inspection.
+
+### Native certification follow-up — 2026-12-09
+
+Exact ac52bbb run 48332494051: fmt, core/workspace, fixture preflight, native compilation and semantic/lifecycle unit checks passed. The original move-only fixture failed on its first label discovery (activation accepted; session expired before actual badge); parity scenario was not reached. Startup overlap is a hypothesis, not a confirmed root cause. Added an explicit authenticated worker-prepared marker and initial fixture readiness wait, with separate discovery/verification/search/lifetime expiry diagnostics. The 500 ms action deadline is unchanged. Split fixture build, baseline interaction, search/click and nested scroll into independent CI steps; the latter two execute even if the baseline fails, provided the binary built successfully. WPF nested ScrollViewer oracle checks independently observed physical bounds and actual inner/outer/sibling offsets, using the production foreground worker rather than read-only fixture authority. Tests authored, not yet passed. Microsoft ScrollPattern provider contract: https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-implementingscroll ; GetCurrentPropertyValueEx: https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-propertiesforclients ; SendInput: https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput .
+
+### Extended scroll commands and query idle handling
+
+Page Up/Down choose UIA LargeDecrement/LargeIncrement; Home/End use SetScrollPercent with the untouched horizontal axis set to the native NoScroll sentinel (-1.0). Small four-direction scrolling stays unchanged. Endpoint guards and wire decode tests extended. Direction choice and query typing now renew only the active generation's idle deadline; the outer 20-second session cap and all action deadlines remain. See https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomationscrollpattern-setscrollpercent and https://www.homerow.app/changelog. The interactive WPF test is explicitly ignored by normal cargo test and selected by CI's dedicated --ignored command. Not yet certified on native Windows. Half-page/continuous scroll and full IME search remain open.
+
+Run 48334078168 at a0a4ffd passed core and Windows fixture preflights; fmt rejected one extra blank line in semantic_worker.rs, now removed. Added idle-renewal regression for expiration and changed worker epoch. No native pass claimed for the new changes.
+
+## Consolidated engineering handoff — 2026-12-10
+
+See [current engineering handoff](semantic-engineering-handoff.md) for exact branch history, refreshed CI failures, actual native evidence, complete parity audit inventory, roadmap and specialist review needs. The earlier chronological entries are historical, not current certification status.
+
+## Expanded audit and implementation package
+
+Read [execution playbook](semantic-execution-playbook.md), [acceptance matrix](semantic-acceptance-matrix.md) and [research register](semantic-research-register.md) before next implementation. Latest native baseline/Edge pass on 28edd013 is narrower than earlier certification because upstream workflow merge removed mandatory gates. Windows Clippy failure confirmed; restore gates and fix lint first. Full status in [handoff](semantic-engineering-handoff.md).

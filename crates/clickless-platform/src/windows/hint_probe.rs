@@ -1,5 +1,5 @@
-//! Explicit read-only UI Automation diagnostic. No hooks, names, values,
-//! screenshots, invocation, pointer output, or persistent identifiers.
+//! UI Automation discovery and verification. Diagnostic discovery remains read-only.
+//! Explicit search reads bounded transient names; scoped scroll is the only provider action.
 use ::windows::Win32::Foundation::{HWND, POINT};
 use ::windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
@@ -13,18 +13,22 @@ use ::windows::Win32::System::Variant::{
     VARIANT, VT_ARRAY, VT_BOOL, VT_I4, VT_R8, VariantToDoubleArray,
 };
 use ::windows::Win32::UI::Accessibility::{
-    CUIAutomation8, IUIAutomation2, IUIAutomationElement, TreeScope_Children, TreeScope_Element,
-    UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
-    UIA_ClickablePointPropertyId, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId,
-    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_GroupControlTypeId,
-    UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_IsEnabledPropertyId,
-    UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_ListItemControlTypeId,
-    UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId, UIA_RuntimeIdPropertyId,
+    CUIAutomation8, IUIAutomation2, IUIAutomationElement, IUIAutomationScrollPattern,
+    ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement, ScrollAmount_NoAmount,
+    ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement, TreeScope_Children,
+    TreeScope_Element, UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId,
+    UIA_CheckBoxControlTypeId, UIA_ClickablePointPropertyId, UIA_ComboBoxControlTypeId,
+    UIA_ControlTypePropertyId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+    UIA_GroupControlTypeId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId,
+    UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
+    UIA_IsScrollPatternAvailablePropertyId, UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId,
+    UIA_RadioButtonControlTypeId, UIA_RuntimeIdPropertyId, UIA_ScrollPatternId,
     UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TreeItemControlTypeId,
 };
 use ::windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use clickless_core::grid::Rect;
 use clickless_core::hints::geometry::{provisional_center, visible_bounds};
+use clickless_core::hints::scroll::ScrollDirection;
 use clickless_core::hints::snapshot::{
     Candidate, CoordinateSpace, DiscoverySnapshot, Monitor, PointOrigin, SelectionToken,
     SemanticRole, WindowIdentity as SnapshotWindow,
@@ -344,12 +348,26 @@ fn candidate(
     occluders: &[Rect],
     id: u64,
     is_password: bool,
+    scroll_mode: bool,
 ) -> Option<Candidate> {
     // All untrusted provider failures here mean omission, not permission
     // to dispatch an action. Only conservative control types are sampled.
     unsafe {
         let role = element.CachedControlType().ok()?;
-        let role = semantic_role(role)?;
+        let role = if scroll_mode {
+            if is_password || [UIA_EditControlTypeId, UIA_ComboBoxControlTypeId].contains(&role) {
+                return None;
+            }
+            let available = element
+                .GetCachedPropertyValueEx(UIA_IsScrollPatternAvailablePropertyId, true)
+                .ok()?;
+            if available.vt() != VT_BOOL || bool::try_from(&available).ok() != Some(true) {
+                return None;
+            }
+            SemanticRole::Other
+        } else {
+            semantic_role(role)?
+        };
         if !element.CachedIsEnabled().ok()?.as_bool() || element.CachedIsOffscreen().ok()?.as_bool()
         {
             return None;
@@ -364,11 +382,15 @@ fn candidate(
         if bounds.width <= 0 || bounds.height <= 0 {
             return None;
         }
-        let provider_point = element
-            .GetCachedPropertyValueEx(UIA_ClickablePointPropertyId, true)
-            .ok()
-            .and_then(|value| decode_point(&value))
-            .filter(|&(x, y)| visible_bounds(bounds, window, monitors, (x, y)).is_some());
+        let provider_point = if scroll_mode {
+            None // Geometry for a badge only, never pointer output.
+        } else {
+            element
+                .GetCachedPropertyValueEx(UIA_ClickablePointPropertyId, true)
+                .ok()
+                .and_then(|value| decode_point(&value))
+                .filter(|&(x, y)| visible_bounds(bounds, window, monitors, (x, y)).is_some())
+        };
         let ((x, y), point_origin) = match provider_point {
             Some(point) => (point, PointOrigin::ProviderPoint),
             None => (
@@ -419,6 +441,8 @@ struct RetainedGeneration {
     window_bounds: Rect,
     displays: Vec<super::display::Display>,
     candidates: HashMap<u64, RetainedCandidate>,
+    scroll_mode: bool,
+    click_prepared: bool,
 }
 
 /// Thread-affine, read-only provider session. COM references are dropped
@@ -530,6 +554,23 @@ impl ProbeSession {
         epoch: u64,
         generation: u64,
     ) -> Result<(DiscoverySnapshot, usize), String> {
+        self.discover_mode(epoch, generation, false)
+    }
+
+    pub fn discover_scroll(
+        &mut self,
+        epoch: u64,
+        generation: u64,
+    ) -> Result<(DiscoverySnapshot, usize), String> {
+        self.discover_mode(epoch, generation, true)
+    }
+
+    fn discover_mode(
+        &mut self,
+        epoch: u64,
+        generation: u64,
+        scroll_mode: bool,
+    ) -> Result<(DiscoverySnapshot, usize), String> {
         self.cancel();
         let started = Instant::now();
         let (window, revision) = if let Some((window, _)) = self.fixture {
@@ -573,6 +614,11 @@ impl ProbeSession {
                 cache
                     .AddProperty(property)
                     .map_err(|_| "Cannot configure UIA cached property")?;
+            }
+            if scroll_mode {
+                cache
+                    .AddProperty(UIA_IsScrollPatternAvailablePropertyId)
+                    .map_err(|_| "Cannot configure scroll cache")?;
             }
         }
         // Some UIA providers fail the combined cache request, or resolve the
@@ -646,13 +692,17 @@ impl ProbeSession {
                 &occluders,
                 visited as u64,
                 is_password,
+                scroll_mode,
             ) {
                 if found >= MAX_TARGETS {
                     truncated = true;
                     break;
                 }
                 found += 1;
-                if self.fixture.is_none() && candidate.point_origin == PointOrigin::InferredCenter {
+                if !scroll_mode
+                    && self.fixture.is_none()
+                    && candidate.point_origin == PointOrigin::InferredCenter
+                {
                     if live_point_budget == 0 {
                         truncated = true;
                     } else {
@@ -737,10 +787,16 @@ impl ProbeSession {
         }
         self.guard(window, started, revision)?;
         self.check_fixture_scope(window)?;
-        let mut candidates: Vec<_> = points
-            .into_values()
-            .filter_map(|group| clickless_core::hints::snapshot::resolve_point_conflict(&group))
-            .collect();
+        // Different nested scroll regions can share a center; they have
+        // separate native identities and are not pointer destinations.
+        let mut candidates: Vec<_> = if scroll_mode {
+            retained.values().map(|r| r.candidate).collect()
+        } else {
+            points
+                .into_values()
+                .filter_map(|group| clickless_core::hints::snapshot::resolve_point_conflict(&group))
+                .collect()
+        };
         candidates.sort_unstable_by_key(|c| c.target.id);
         let accepted: HashSet<_> = candidates.iter().map(|c| c.target.id).collect();
         retained.retain(|id, _| accepted.contains(id));
@@ -783,19 +839,302 @@ impl ProbeSession {
             window_bounds: bounds,
             displays,
             candidates: retained,
+            scroll_mode,
+            click_prepared: false,
         });
         Ok((snapshot, visited))
+    }
+
+    /// Explicit query only: names stay inside the authenticated worker.
+    /// Default discovery still reads no names. Unknown protection is denied
+    /// before calling CurrentName, and text-bearing roles are excluded.
+    pub fn search(&self, epoch: u64, generation_id: u64, query: &str) -> Result<Vec<u64>, String> {
+        use clickless_core::hints::search::{MAX_NAME_BYTES, MAX_QUERY_BYTES, rank};
+
+        if query.trim().is_empty() || query.len() > MAX_QUERY_BYTES {
+            return Err("Invalid semantic search".into());
+        }
+        let generation = self
+            .retained
+            .as_ref()
+            .ok_or("No active discovery generation")?;
+        if generation.scroll_mode
+            || generation.epoch != epoch
+            || generation.generation != generation_id
+        {
+            return Err("Stale native selection".into());
+        }
+        let started = Instant::now();
+        let window = generation.window;
+        let revision = generation.snapshot_window.revision;
+        self.check_fixture_scope(window)?;
+        integrity::check_window(window.0).map_err(|error| error.to_string())?;
+        let mut names = Vec::new();
+        for retained in generation.candidates.values() {
+            self.guard(window, started, revision)?;
+            let c = retained.candidate;
+            if c.prohibits_future_name_index()
+                || c.point_origin != PointOrigin::ProviderPoint
+                || !matches!(
+                    c.role,
+                    SemanticRole::Button
+                        | SemanticRole::Link
+                        | SemanticRole::Toggle
+                        | SemanticRole::MenuItem
+                        | SemanticRole::Tab
+                )
+            {
+                continue;
+            }
+            let element = &retained.element;
+            let password =
+                unsafe { element.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true) };
+            if !password.is_ok_and(|value| {
+                value.vt() == VT_BOOL && bool::try_from(&value).ok() == Some(false)
+            }) {
+                continue;
+            }
+            if live_runtime_id(element).as_ref() != Some(&retained.runtime_id)
+                || !unsafe { element.CurrentIsEnabled() }.is_ok_and(|v| v.as_bool())
+                || !unsafe { element.CurrentIsOffscreen() }.is_ok_and(|v| !v.as_bool())
+                || unsafe { element.CurrentControlType() }
+                    .ok()
+                    .and_then(semantic_role)
+                    != Some(c.role)
+            {
+                continue;
+            }
+            if let Ok(name) = unsafe { element.CurrentName() } {
+                // Check UTF-16 length before converting. The provider may
+                // have allocated the BSTR already; supervisor bounds RPC.
+                if name.len() <= MAX_NAME_BYTES {
+                    let text = name.to_string();
+                    if text.len() <= MAX_NAME_BYTES {
+                        names.push((c, text));
+                    }
+                }
+            }
+        }
+        self.guard(window, started, revision)?;
+        self.check_fixture_scope(window)?;
+        if WindowIdentity::capture(window)? != generation.identity
+            || window_bounds(window)? != generation.window_bounds
+            || super::display::displays() != generation.displays
+        {
+            return Err("Native window or display identity changed".into());
+        }
+        let entries: Vec<_> = names.iter().map(|(c, text)| (*c, text.as_str())).collect();
+        Ok(rank(&entries, query)
+            .map_err(|_| "Invalid semantic search")?
+            .into_iter()
+            .map(|m| m.target_id)
+            .collect())
+    }
+
+    /// One deliberate native scroll. A scroll token cannot authorize a
+    /// click or move, and is consumed even when the provider rejects it.
+    /// Once the provider RPC begins, cancellation cannot prove no effect.
+    pub fn scroll(
+        &mut self,
+        token: SelectionToken,
+        direction: ScrollDirection,
+        deadline: u64,
+    ) -> Result<SelectionToken, String> {
+        use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        if self.fixture.is_some() {
+            return Err("Read-only fixture scope cannot scroll".into());
+        }
+        let check_deadline = || {
+            let now = unsafe { GetTickCount64() };
+            if deadline <= now || deadline - now > 500 {
+                Err("Semantic scroll deadline expired".to_string())
+            } else {
+                Ok(())
+            }
+        };
+        let generation = self
+            .retained
+            .take()
+            .ok_or("No active discovery generation")?;
+        check_deadline()?;
+        if !generation.scroll_mode
+            || token.worker_epoch != generation.epoch
+            || token.generation != generation.generation
+            || token.window != generation.snapshot_window
+        {
+            return Err("Stale native scroll selection".into());
+        }
+        let retained = generation
+            .candidates
+            .get(&token.candidate.target.id)
+            .ok_or("Unknown native candidate")?;
+        if retained.candidate != token.candidate
+            || token.candidate.role != SemanticRole::Other
+            || token.candidate.point_origin != PointOrigin::InferredCenter
+        {
+            return Err("Invalid native scroll candidate".into());
+        }
+        let started = Instant::now();
+        let window = generation.window;
+        let revision = generation.snapshot_window.revision;
+        self.check_fixture_scope(window)?;
+        integrity::check_window(window.0).map_err(|error| error.to_string())?;
+        self.guard(window, started, revision)?;
+        let element = &retained.element;
+        let role =
+            unsafe { element.CurrentControlType() }.map_err(|_| "Native role unavailable")?;
+        if [UIA_EditControlTypeId, UIA_ComboBoxControlTypeId].contains(&role)
+            || unsafe { element.CachedControlType() }.ok() != Some(role)
+            || !unsafe { element.CurrentIsEnabled() }.is_ok_and(|v| v.as_bool())
+            || !unsafe { element.CurrentIsOffscreen() }.is_ok_and(|v| !v.as_bool())
+            || live_runtime_id(element).as_ref() != Some(&retained.runtime_id)
+        {
+            return Err("Native scroll element changed".into());
+        }
+        let protected =
+            unsafe { element.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true) }.ok();
+        if protected.is_some_and(|v| v.vt() == VT_BOOL && bool::try_from(&v).ok() == Some(true)) {
+            return Err("Protected scroll region".into());
+        }
+        let live = unsafe { element.CurrentBoundingRectangle() }
+            .map_err(|_| "Native bounds unavailable")?;
+        let bounds = Rect::new(
+            i64::from(live.left),
+            i64::from(live.top),
+            i64::from(live.right) - i64::from(live.left),
+            i64::from(live.bottom) - i64::from(live.top),
+        );
+        let (x, y) = token.candidate.point;
+        let monitors: Vec<_> = generation.displays.iter().map(|d| d.rect).collect();
+        if visible_bounds(bounds, generation.window_bounds, &monitors, (x, y))
+            != Some(token.candidate.target.bounds)
+            || occlusion::above(window.0)?.iter().any(|r| r.contains(x, y))
+        {
+            return Err("Native scroll region geometry changed".into());
+        }
+        let point = POINT {
+            x: i32::try_from(x).map_err(|_| "Invalid native point")?,
+            y: i32::try_from(y).map_err(|_| "Invalid native point")?,
+        };
+        let hit_window = unsafe {
+            WindowFromPoint(windows_sys::Win32::Foundation::POINT {
+                x: point.x,
+                y: point.y,
+            })
+        };
+        if hit_window.is_null()
+            || unsafe { GetAncestor(hit_window, GA_ROOT) } as usize != generation.identity.root
+        {
+            return Err("Native scroll point belongs to another top-level window".into());
+        }
+        let mut hit = unsafe { self.automation.ElementFromPoint(point) }
+            .map_err(|_| "Native scroll hit test failed")?;
+        let walker =
+            unsafe { self.automation.RawViewWalker() }.map_err(|_| "Raw UIA view unavailable")?;
+        let mut matched = false;
+        for _ in 0..=16 {
+            check_deadline()?;
+            self.guard(window, started, revision)?;
+            if unsafe { self.automation.CompareElements(element, &hit) }
+                .map_err(|_| "Native identity comparison failed")?
+                .as_bool()
+            {
+                matched = true;
+                break;
+            }
+            let Some(parent) = optional_element(unsafe { walker.GetParentElement(&hit) })? else {
+                break;
+            };
+            hit = parent;
+        }
+        if !matched {
+            return Err("Native scroll hit outside region".into());
+        }
+        let pattern: IUIAutomationScrollPattern =
+            unsafe { element.GetCurrentPatternAs(UIA_ScrollPatternId) }
+                .map_err(|_| "Native scroll pattern unavailable")?;
+        let (scrollable, percent) = unsafe {
+            if direction.horizontal() {
+                (
+                    pattern.CurrentHorizontallyScrollable(),
+                    pattern.CurrentHorizontalScrollPercent(),
+                )
+            } else {
+                (
+                    pattern.CurrentVerticallyScrollable(),
+                    pattern.CurrentVerticalScrollPercent(),
+                )
+            }
+        };
+        if !direction.can_scroll(
+            scrollable.map_err(|_| "Scroll axis unavailable")?.as_bool(),
+            percent.map_err(|_| "Scroll position unavailable")?,
+        ) {
+            return Err("Scroll axis exhausted or unavailable".into());
+        }
+        if WindowIdentity::capture(window)? != generation.identity
+            || window_bounds(window)? != generation.window_bounds
+            || super::display::displays() != generation.displays
+        {
+            return Err("Native window or display identity changed".into());
+        }
+        self.guard(window, started, revision)?;
+        self.check_fixture_scope(window)?;
+        check_deadline()?;
+        for vk in [0x01, 0x02, 0x04, 0x05, 0x06, 0x10, 0x11, 0x12, 0x5b, 0x5c] {
+            if unsafe { GetAsyncKeyState(vk) } < 0 {
+                return Err("Held button or modifier prevents semantic scroll".into());
+            }
+        }
+        if let Some(percent) = direction.endpoint() {
+            // UIA_ScrollPatternNoScroll is -1.0; preserve the other axis
+            // even if it becomes scrollable between validation and action.
+            unsafe { pattern.SetScrollPercent(-1.0, percent) }
+                .map_err(|_| "Native scroll delivery uncertain")?;
+        } else {
+            let amount = match (direction.page(), direction.increasing()) {
+                (true, true) => ScrollAmount_LargeIncrement,
+                (true, false) => ScrollAmount_LargeDecrement,
+                (false, true) => ScrollAmount_SmallIncrement,
+                (false, false) => ScrollAmount_SmallDecrement,
+            };
+            let (horizontal, vertical) = if direction.horizontal() {
+                (amount, ScrollAmount_NoAmount)
+            } else {
+                (ScrollAmount_NoAmount, amount)
+            };
+            unsafe { pattern.Scroll(horizontal, vertical) }
+                .map_err(|_| "Native scroll delivery uncertain")?;
+        }
+        Ok(token)
     }
 
     /// Consumes the generation on any verification attempt. Returns
     /// evidence only, not dispatch authority. The supervisor must also
     /// enforce a cumulative request deadline and daemon-side scope.
     pub fn verify(&mut self, token: SelectionToken) -> Result<SelectionToken, String> {
-        let generation = self
+        self.verify_mode(token, false)
+    }
+
+    /// First click check retains the generation only on success. The
+    /// second check is the normal one-shot verify, after pointer movement.
+    pub fn prepare_click(&mut self, token: SelectionToken) -> Result<SelectionToken, String> {
+        self.verify_mode(token, true)
+    }
+
+    fn verify_mode(
+        &mut self,
+        token: SelectionToken,
+        prepare_click: bool,
+    ) -> Result<SelectionToken, String> {
+        let mut generation = self
             .retained
             .take()
             .ok_or("No active discovery generation")?;
-        if token.worker_epoch != generation.epoch
+        if generation.scroll_mode
+            || (prepare_click && generation.click_prepared)
+            || token.worker_epoch != generation.epoch
             || token.generation != generation.generation
             || token.window != generation.snapshot_window
         {
@@ -899,6 +1238,10 @@ impl ProbeSession {
             {
                 self.guard(window, started, revision)?;
                 self.check_fixture_scope(window)?;
+                if prepare_click {
+                    generation.click_prepared = true;
+                    self.retained = Some(generation);
+                }
                 return Ok(token);
             }
             let role =

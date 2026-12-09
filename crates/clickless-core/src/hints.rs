@@ -6,11 +6,14 @@ use std::collections::HashSet;
 // Bounded, UI-independent lifecycle for asynchronous discovery. A caller
 // owns the clock and invalidates scope on foreground, permission or display
 // changes. The native provider must still revalidate at dispatch time.
+pub mod aliases;
 pub mod allocator;
 pub mod geometry;
 pub mod key_ownership;
 pub mod lifecycle;
 pub mod presentation;
+pub mod scroll;
+pub mod search;
 pub mod snapshot;
 pub mod wire;
 
@@ -53,6 +56,7 @@ pub struct HintSession {
     hints: Vec<Hint>,
     prefix: String,
     active: bool,
+    filtered: Option<HashSet<u64>>,
 }
 
 impl HintSession {
@@ -107,6 +111,7 @@ impl HintSession {
             hints,
             prefix: String::new(),
             active: true,
+            filtered: None,
         })
     }
 
@@ -126,9 +131,33 @@ impl HintSession {
     }
 
     pub fn visible(&self) -> impl Iterator<Item = &Hint> {
-        self.hints
-            .iter()
-            .filter(move |h| self.active && h.label.starts_with(&self.prefix))
+        self.hints.iter().filter(move |h| {
+            self.active
+                && h.label.starts_with(&self.prefix)
+                && self
+                    .filtered
+                    .as_ref()
+                    .is_none_or(|ids| ids.contains(&h.target.id))
+        })
+    }
+
+    /// Keep the immutable labels; a search can only narrow the current
+    /// snapshot. Unknown or duplicate IDs invalidate the request.
+    pub fn filter(&mut self, ids: &[u64]) -> bool {
+        if !self.active || ids.len() > self.hints.len() {
+            return false;
+        }
+        let set: HashSet<_> = ids.iter().copied().collect();
+        if set.len() != ids.len()
+            || !set
+                .iter()
+                .all(|id| self.hints.iter().any(|h| h.target.id == *id))
+        {
+            return false;
+        }
+        self.prefix.clear();
+        self.filtered = Some(set);
+        true
     }
 
     /// Call on cancel, focus change, permission loss, or snapshot invalidation.
@@ -159,7 +188,13 @@ impl HintSession {
         let exact = self
             .hints
             .iter()
-            .find(|h| h.label == self.prefix)
+            .find(|h| {
+                h.label == self.prefix
+                    && self
+                        .filtered
+                        .as_ref()
+                        .is_none_or(|ids| ids.contains(&h.target.id))
+            })
             .map(|h| h.target);
         if let Some(target) = exact {
             self.cancel();
@@ -233,6 +268,31 @@ mod tests {
         );
         assert_eq!(session.visible().count(), 0);
         assert_eq!(session.press('a', 7), Outcome::Closed);
+    }
+
+    #[test]
+    fn search_keeps_original_labels_and_rejects_hidden_targets() {
+        let mut session = HintSession::new(7, targets(3)).unwrap();
+        assert!(!session.filter(&[1, 1]));
+        assert!(!session.filter(&[99]));
+        assert!(session.filter(&[2]));
+        assert_eq!(
+            session
+                .visible()
+                .map(|h| h.label.as_str())
+                .collect::<Vec<_>>(),
+            ["d"]
+        );
+        assert_eq!(session.press('a', 7), Outcome::NoMatch);
+        assert_eq!(session.press('s', 7), Outcome::NoMatch);
+        assert_eq!(
+            session.press('d', 7),
+            Outcome::Selected {
+                generation: 7,
+                target: targets(3)[2],
+            }
+        );
+        assert_eq!(session.press('d', 7), Outcome::Closed);
     }
 
     #[test]
