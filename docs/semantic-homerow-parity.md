@@ -61,3 +61,7 @@ Run 48334078168 at a0a4ffd passed core and Windows fixture preflights; fmt rejec
 ## Consolidated engineering handoff — 2026-12-10
 
 See [current engineering handoff](semantic-engineering-handoff.md) for exact branch history, refreshed CI failures, actual native evidence, complete parity audit inventory, roadmap and specialist review needs. The earlier chronological entries are historical, not current certification status.
+
+## Expanded audit and implementation package
+
+Read [execution playbook](semantic-execution-playbook.md), [acceptance matrix](semantic-acceptance-matrix.md) and [research register](semantic-research-register.md) before next implementation. Latest native baseline/Edge pass on 28edd013 is narrower than earlier certification because upstream workflow merge removed mandatory gates. Windows Clippy failure confirmed; restore gates and fix lint first. Full status in [handoff](semantic-engineering-handoff.md).
