@@ -102,3 +102,7 @@ Staged on a separate candidate branch while corrected staged-CI run 48287781619 
 ### P0 persisted activation foundation (candidate)
 
 Add optional top-level `semantic_hotkey = "F8"` or `"F9"` in TOML for the feature-enabled Windows binary; absent or `"off"` is disabled. Explicit environment override remains for existing fixture/developer workflows; invalid input fails closed. Both allowed keys are outside legacy LogicalKey and hint alphabet; OS/app shortcut conflicts remain user opt-in concerns, not a guarantee that F8/F9 are unused. Config roundtrip, invalid values and F9-versus-F8 capture regression added. Runtime reads configured key at startup and uses it consistently for activation/repeat/cancel/modifier guards. This slice deliberately rejects live Apply of changed semantic activation rather than dropping a runtime that still owns physical releases; edit TOML and restart for now. GUI capability-aware live enable/disable, recording, full apply/rollback and production packaging are not completed. Candidate native validation pending; do not integrate into #14 while current exact-head staged run is queued.
+
+### Candidate compile preflight repair
+
+Run 48290499802 passed core, native fixture and fmt but failed no-default all-target compile (job 148256572732) because gpui_sample references the feature-gated UI module. Declare its existing gpui-settings requirement in Cargo.toml. All-feature builds still compile the example; no-default all-target check remains mandatory. Same fix on PR #14. Re-certification pending.
