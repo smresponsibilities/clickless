@@ -909,13 +909,15 @@ impl Runtime {
             }
         }
         #[cfg(feature = "test-fixture-target")]
-        if self.session.as_ref().is_some_and(|session| {
-            match session.fixture_fault {
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|session| match session.fixture_fault {
                 Some(FixtureFault::HoldDiscovery) => session.scope.is_none(),
                 Some(FixtureFault::HoldVerification) => session.verify_until.is_some(),
                 _ => false,
-            }
-        }) {
+            })
+        {
             // Keep the real reply in its bounded channel. The normal deadline
             // and cancellation checks above still run on every pump.
             return Ok(());
