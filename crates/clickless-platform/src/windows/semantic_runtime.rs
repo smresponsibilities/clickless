@@ -4,6 +4,7 @@ use super::hint_probe::daemon_scope::{DaemonScope, DaemonWatch};
 use super::hint_probe::transport::Worker;
 use super::overlay::WindowsOverlay;
 use clickless_core::backend::OutputBackend;
+use clickless_core::config::SemanticHotkey;
 use clickless_core::hints::Outcome;
 use clickless_core::hints::key_ownership::{KeyOwnership, Owner, PhysicalKeyId};
 use clickless_core::hints::lifecycle::{Controller, Request, Scope};
@@ -18,7 +19,15 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows_sys::Win32::UI::WindowsAndMessaging::KBDLLHOOKSTRUCT;
 
-const ACTIVATION: u32 = 0x77; // F8, only with explicit opt-in.
+#[cfg(test)]
+const ACTIVATION: u32 = 0x77; // F8 fixture default.
+
+fn activation_vk(hotkey: SemanticHotkey) -> u32 {
+    match hotkey {
+        SemanticHotkey::F8 => 0x77,
+        SemanticHotkey::F9 => 0x78,
+    }
+}
 const ESC: u32 = 0x1b;
 const BACKSPACE: u32 = 0x08;
 const QUEUE_CAP: usize = 16;
@@ -48,6 +57,7 @@ struct HookKey {
 }
 
 struct Capture {
+    activation: u32,
     owners: KeyOwnership,
     queue: VecDeque<Intent>,
     active: bool,
@@ -56,8 +66,9 @@ struct Capture {
 }
 
 impl Capture {
-    fn new() -> Self {
+    fn new(activation: u32) -> Self {
         Self {
+            activation,
             owners: KeyOwnership::default(),
             queue: VecDeque::with_capacity(QUEUE_CAP),
             active: false,
@@ -75,6 +86,21 @@ impl Capture {
         self.queue.clear();
     }
 
+    // An empty/unavailable result is informational, not an input mode.
+    // Keep ownership of earlier captured key-ups but never capture a new
+    // key because a status banner is visible.
+    fn key_during_status(
+        &mut self,
+        key: HookKey,
+        allowed: bool,
+        modifiers_held: bool,
+    ) -> Option<bool> {
+        if key.down && !key.injected {
+            self.cancelled = true;
+        }
+        self.key(key, allowed, false, modifiers_held)
+    }
+
     fn key(
         &mut self,
         key: HookKey,
@@ -89,7 +115,10 @@ impl Capture {
             }
             return None;
         }
-        if !allowed {
+        // A modifier chord must not resolve a label, including when the
+        // modifier was held before the hook observed its down event.
+        // Cancelling does not discard ownership of previously held keys.
+        if !allowed || (key.down && modifiers_held) {
             self.cancel();
         }
         if !key.down {
@@ -99,11 +128,13 @@ impl Capture {
             && can_start
             && !self.active
             && !self.cancelled
-            && key.vk == ACTIVATION
+            && key.vk == self.activation
             && self.owners.is_empty()
             && !modifiers_held;
         let semantic_key = self.active
-            && (matches!(key.vk, ACTIVATION | ESC | BACKSPACE) || label(key.vk).is_some());
+            && (key.vk == self.activation
+                || matches!(key.vk, ESC | BACKSPACE)
+                || label(key.vk).is_some());
         let owner = if activation || semantic_key {
             Owner::Captured
         } else {
@@ -122,7 +153,10 @@ impl Capture {
         if activation {
             self.active = true;
             self.queue.push_back(Intent::Activate);
-        } else if matches!(key.vk, ESC | ACTIVATION) || !self.ready || self.queue.len() >= QUEUE_CAP
+        } else if key.vk == ESC
+            || key.vk == self.activation
+            || !self.ready
+            || self.queue.len() >= QUEUE_CAP
         {
             self.cancel();
         } else {
@@ -162,7 +196,82 @@ enum Reply {
     Verified(Result<SelectionToken, String>),
 }
 
+// Check the exact boundary between UI presentation and worker replies.
+// A reply never creates permission to dispatch just by arriving on a channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplyPhase {
+    Discovery,
+    Verification,
+}
+
+#[derive(Clone, Copy)]
+struct ReplyBoundary {
+    active: bool,
+    cancelled: bool,
+    ready: bool,
+    queued: bool,
+    scoped: bool,
+    presented: bool,
+    verification_until: Option<Instant>,
+    discovery_until: Instant,
+    session_until: Instant,
+}
+
+impl ReplyBoundary {
+    fn permits(self, phase: ReplyPhase, now: Instant) -> bool {
+        if !self.active || self.cancelled || self.ready || self.queued || now >= self.session_until
+        {
+            return false;
+        }
+        match phase {
+            ReplyPhase::Discovery => {
+                !self.scoped
+                    && !self.presented
+                    && self.verification_until.is_none()
+                    && now < self.discovery_until
+            }
+            ReplyPhase::Verification => {
+                self.scoped
+                    && !self.presented
+                    && self.verification_until.is_some_and(|until| now < until)
+            }
+        }
+    }
+}
+
+// Fault controls exist only in the separately compiled, scoped fixture.
+// They delay daemon reply acceptance, never bypass the real provider.
+#[cfg(feature = "test-fixture-target")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FixtureFault {
+    HoldDiscovery,
+    HoldVerification,
+    HideFailure,
+}
+
+#[cfg(feature = "test-fixture-target")]
+fn take_fixture_fault() -> Result<Option<FixtureFault>, String> {
+    let Some(path) = std::env::var_os("CLICKLESS_SEMANTIC_TEST_FAULT_FILE") else {
+        return Ok(None);
+    };
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("Cannot read fixture fault: {error}")),
+    };
+    std::fs::remove_file(&path)
+        .map_err(|error| format!("Cannot consume fixture fault: {error}"))?;
+    match raw.trim() {
+        "hold-discovery" => Ok(Some(FixtureFault::HoldDiscovery)),
+        "hold-verification" => Ok(Some(FixtureFault::HoldVerification)),
+        "hide-failure" => Ok(Some(FixtureFault::HideFailure)),
+        _ => Err("Unknown fixture fault".into()),
+    }
+}
+
 struct Session {
+    #[cfg(feature = "test-fixture-target")]
+    fixture_fault: Option<FixtureFault>,
     local: DaemonScope,
     request: Request,
     scope: Option<Scope>,
@@ -199,18 +308,28 @@ pub(super) struct Runtime {
 }
 
 impl Runtime {
-    pub(super) fn from_env() -> Result<Option<Self>, String> {
-        let Some(value) = std::env::var_os("CLICKLESS_SEMANTIC_HOTKEY") else {
+    pub(super) fn from_config(configured: Option<SemanticHotkey>) -> Result<Option<Self>, String> {
+        // Explicit environment override retained for existing fixture and
+        // developer use. Invalid input fails closed, never picks a default.
+        let hotkey = match std::env::var_os("CLICKLESS_SEMANTIC_HOTKEY") {
+            Some(value) => {
+                SemanticHotkey::parse(value.to_str().ok_or("Invalid semantic activation key")?)
+                    .map_err(|error| error.to_string())?
+            }
+            None => configured,
+        };
+        let Some(hotkey) = hotkey else {
             return Ok(None);
         };
-        if value.to_str() != Some("F8") || super::scancode::vk_to_logical(ACTIVATION).is_some() {
-            return Err("Unsupported semantic activation key".into());
+        let activation = activation_vk(hotkey);
+        if super::scancode::vk_to_logical(activation).is_some() {
+            return Err("Semantic activation conflicts with a legacy key".into());
         }
         super::hint_probe::verify_startup_dpi()?;
         #[cfg(feature = "test-fixture-target")]
         let fixture_input = fixture_input()?;
         Ok(Some(Self {
-            capture: Capture::new(),
+            capture: Capture::new(activation),
             controller: Controller::default(),
             watch: DaemonWatch::start()?,
             overlay: None,
@@ -238,7 +357,7 @@ impl Runtime {
             return Some(false);
         };
         let modifiers = down
-            && key.vkCode == ACTIVATION
+            && (self.capture.active || key.vkCode == self.capture.activation)
             && [0x10, 0x11, 0x12, 0x5b, 0x5c]
                 .iter()
                 .any(|vk| unsafe { GetAsyncKeyState(*vk) } < 0);
@@ -256,17 +375,22 @@ impl Runtime {
                         == hwnd
             });
         let was_active = self.capture.active;
-        let outcome = self.capture.key(
-            HookKey {
-                id: PhysicalKeyId::from_windows(scan, key.flags & 1 != 0, key.vkCode),
-                vk: key.vkCode,
-                down,
-                injected,
-            },
-            allowed,
-            self.session.is_none() && self.retired.is_none() && self.status_until.is_none(),
-            modifiers,
-        );
+        let hook_key = HookKey {
+            id: PhysicalKeyId::from_windows(scan, key.flags & 1 != 0, key.vkCode),
+            vk: key.vkCode,
+            down,
+            injected,
+        };
+        let outcome = if self.status_until.is_some() {
+            self.capture.key_during_status(hook_key, allowed, modifiers)
+        } else {
+            self.capture.key(
+                hook_key,
+                allowed,
+                self.session.is_none() && self.retired.is_none(),
+                modifiers,
+            )
+        };
         if !was_active && self.capture.active {
             // Record native foreground identity at key time, not after
             // a later message-loop drain may have changed focus.
@@ -386,8 +510,8 @@ impl Runtime {
     fn status(&mut self, status: SemanticStatus) -> Result<(), String> {
         let frame = status_frame(&crate::display::monitor_rects(), status)?;
         self.show(&frame)?;
-        self.capture.active = true;
-        self.capture.ready = false;
+        self.capture.cancel();
+        self.capture.cancelled = false;
         self.status_until = Some(Instant::now() + Duration::from_secs(2));
         Ok(())
     }
@@ -473,6 +597,12 @@ impl Runtime {
         {
             return Err("Fixture foreground scope changed".into());
         }
+        #[cfg(feature = "test-fixture-target")]
+        let fixture_fault = if self.fixture_input.is_some() {
+            take_fixture_fault()?
+        } else {
+            None
+        };
         self.warm_worker()?;
         if self.warm.is_none() {
             return Err("Semantic worker unavailable".into());
@@ -504,6 +634,8 @@ impl Runtime {
             until,
         });
         self.session = Some(Session {
+            #[cfg(feature = "test-fixture-target")]
+            fixture_fault,
             local,
             request,
             scope: None,
@@ -516,7 +648,12 @@ impl Runtime {
             last_check: started,
             verify_until: None,
         });
-        sent.map_err(|_| "Semantic discovery unavailable".into())
+        sent.map_err(|_| "Semantic discovery unavailable".to_string())?;
+        #[cfg(feature = "test-fixture-target")]
+        if fixture_fault == Some(FixtureFault::HoldDiscovery) {
+            crate::gui_error::log_event("semantic fault: discovery dispatched; reply held");
+        }
+        Ok(())
     }
 
     fn redraw(&mut self) -> Result<(), String> {
@@ -569,6 +706,10 @@ impl Runtime {
                 self.capture.ready = false;
                 // Synchronous native presentation acknowledgment precedes
                 // the verification request. A failed hide never dispatches.
+                #[cfg(feature = "test-fixture-target")]
+                if session.fixture_fault == Some(FixtureFault::HideFailure) {
+                    return Err("semantic fault: simulated selection hide failure".into());
+                }
                 self.hide()?;
                 let session = self.session.as_mut().ok_or("No semantic session")?;
                 session.presentation = None;
@@ -577,7 +718,14 @@ impl Runtime {
                 session
                     .commands
                     .try_send(Verify { token, until })
-                    .map_err(|_| "Semantic verification unavailable".into())
+                    .map_err(|_| "Semantic verification unavailable".to_string())?;
+                #[cfg(feature = "test-fixture-target")]
+                if session.fixture_fault == Some(FixtureFault::HoldVerification) {
+                    crate::gui_error::log_event(
+                        "semantic fault: verification dispatched; reply held",
+                    );
+                }
+                Ok(())
             }
             Outcome::Closed => Err("Semantic selection expired".into()),
         }
@@ -590,6 +738,24 @@ impl Runtime {
         out: &mut impl OutputBackend,
     ) -> Result<(), String> {
         let session = self.session.as_mut().ok_or("No semantic session")?;
+        let phase = match &reply {
+            Reply::Discovered(_) => ReplyPhase::Discovery,
+            Reply::Verified(_) => ReplyPhase::Verification,
+        };
+        let boundary = ReplyBoundary {
+            active: self.capture.active,
+            cancelled: self.capture.cancelled,
+            ready: self.capture.ready,
+            queued: !self.capture.queue.is_empty(),
+            scoped: session.scope.is_some(),
+            presented: session.presentation.is_some(),
+            verification_until: session.verify_until,
+            discovery_until: session.discovery_until,
+            session_until: session.expires,
+        };
+        if !boundary.permits(phase, Instant::now()) {
+            return Err("Semantic reply arrived outside its presentation phase".into());
+        }
         match reply {
             Reply::Discovered(result) => {
                 let snapshot = result?;
@@ -612,6 +778,9 @@ impl Runtime {
                         candidates.len(),
                         snapshot.candidates().len()
                     ));
+                }
+                if !boundary.permits(phase, Instant::now()) {
+                    return Err("Semantic discovery expired before presentation".into());
                 }
                 if candidates.is_empty() {
                     self.stop();
@@ -647,9 +816,8 @@ impl Runtime {
                 let until = session
                     .verify_until
                     .ok_or("Unexpected semantic verification")?;
-                if Instant::now() >= until || self.capture.ready || !self.capture.queue.is_empty() {
-                    return Err("Semantic verification expired or interrupted".into());
-                }
+                // The phase gate above requires successful hide and a live
+                // verification deadline. Recheck time after the native oracle.
                 let requested = self
                     .controller
                     .selection()
@@ -659,8 +827,13 @@ impl Runtime {
                     .take_verified(requested, scope, millis(clock), Some(observed))
                     .ok_or("Semantic verification did not match")?;
                 let point = self.watch.checked_point(&session.local, token)?;
-                if Instant::now() >= until {
-                    return Err("Semantic point expired before output".into());
+                if Instant::now() >= until
+                    || !boundary.permits(phase, Instant::now())
+                    || [0x10, 0x11, 0x12, 0x5b, 0x5c]
+                        .iter()
+                        .any(|vk| unsafe { GetAsyncKeyState(*vk) } < 0)
+                {
+                    return Err("Semantic point expired or interrupted before output".into());
                 }
                 // Exactly one existing absolute pointer move. No click,
                 // invocation, inferred center, retry or automatic next mode.
@@ -680,15 +853,39 @@ impl Runtime {
         self.reap();
         if !allowed {
             self.capture.cancel();
-            if self.warm.is_some() {
+            if self.warm.is_some() || self.capture.cancelled {
                 self.stop();
             }
-        } else if self.session.is_none() && self.status_until.is_none() && !self.capture.active {
-            self.warm_worker()?;
+            return Ok(());
         }
+        // Cancellation wins over both worker warming and queued replies.
         if self.capture.cancelled {
+            #[cfg(feature = "test-fixture-target")]
+            if let Some(session) = self.session.as_ref() {
+                let now = Instant::now();
+                match session.fixture_fault {
+                    Some(FixtureFault::HoldDiscovery)
+                        if session.scope.is_none() && now < session.discovery_until =>
+                    {
+                        crate::gui_error::log_event(
+                            "semantic fault: pending discovery cancelled before deadline",
+                        );
+                    }
+                    Some(FixtureFault::HoldVerification)
+                        if session.verify_until.is_some_and(|until| now < until) =>
+                    {
+                        crate::gui_error::log_event(
+                            "semantic fault: pending verification cancelled before deadline",
+                        );
+                    }
+                    _ => {}
+                }
+            }
             self.stop();
             return Ok(());
+        }
+        if self.session.is_none() && self.status_until.is_none() && !self.capture.active {
+            self.warm_worker()?;
         }
         if let Some(until) = self.status_until {
             if Instant::now() >= until {
@@ -730,6 +927,20 @@ impl Runtime {
             } else {
                 self.handle_key(intent, clock)?;
             }
+        }
+        #[cfg(feature = "test-fixture-target")]
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|session| match session.fixture_fault {
+                Some(FixtureFault::HoldDiscovery) => session.scope.is_none(),
+                Some(FixtureFault::HoldVerification) => session.verify_until.is_some(),
+                _ => false,
+            })
+        {
+            // Keep the real reply in its bounded channel. The normal deadline
+            // and cancellation checks above still run on every pump.
+            return Ok(());
         }
         let reply = self
             .session
@@ -796,9 +1007,109 @@ mod tests {
         }
     }
 
+    fn boundary(now: Instant) -> ReplyBoundary {
+        ReplyBoundary {
+            active: true,
+            cancelled: false,
+            ready: false,
+            queued: false,
+            scoped: false,
+            presented: false,
+            verification_until: None,
+            discovery_until: now + IPC_BUDGET,
+            session_until: now + SESSION_BUDGET,
+        }
+    }
+
+    #[test]
+    fn discovery_reply_requires_current_pending_phase() {
+        let now = Instant::now();
+        let pending = boundary(now);
+        assert!(pending.permits(ReplyPhase::Discovery, now));
+        assert!(!pending.permits(ReplyPhase::Verification, now));
+        assert!(!pending.permits(ReplyPhase::Discovery, pending.discovery_until));
+        for changed in [
+            ReplyBoundary {
+                cancelled: true,
+                ..pending
+            },
+            ReplyBoundary {
+                active: false,
+                ..pending
+            },
+            ReplyBoundary {
+                ready: true,
+                ..pending
+            },
+            ReplyBoundary {
+                queued: true,
+                ..pending
+            },
+            ReplyBoundary {
+                scoped: true,
+                ..pending
+            },
+            ReplyBoundary {
+                presented: true,
+                ..pending
+            },
+        ] {
+            assert!(!changed.permits(ReplyPhase::Discovery, now));
+        }
+    }
+
+    #[test]
+    fn verification_reply_requires_hidden_presentation_and_live_deadline() {
+        let now = Instant::now();
+        let pending = ReplyBoundary {
+            scoped: true,
+            verification_until: Some(now + IPC_BUDGET),
+            ..boundary(now)
+        };
+        assert!(pending.permits(ReplyPhase::Verification, now));
+        assert!(!pending.permits(ReplyPhase::Discovery, now));
+        assert!(!pending.permits(ReplyPhase::Verification, now + IPC_BUDGET));
+        for changed in [
+            ReplyBoundary {
+                cancelled: true,
+                ..pending
+            },
+            ReplyBoundary {
+                active: false,
+                ..pending
+            },
+            ReplyBoundary {
+                ready: true,
+                ..pending
+            },
+            ReplyBoundary {
+                queued: true,
+                ..pending
+            },
+            ReplyBoundary {
+                scoped: false,
+                ..pending
+            },
+            ReplyBoundary {
+                presented: true,
+                ..pending
+            },
+            ReplyBoundary {
+                verification_until: None,
+                ..pending
+            },
+            ReplyBoundary {
+                session_until: now,
+                ..pending
+            },
+        ] {
+            assert!(!changed.permits(ReplyPhase::Verification, now));
+        }
+    }
+
     #[test]
     fn activation_repeat_cancel_and_release_are_balanced() {
-        let mut capture = Capture::new();
+        let mut capture = Capture::new(ACTIVATION);
         assert_eq!(
             capture.key(key(ACTIVATION, true, false), true, true, false),
             Some(true)
@@ -825,6 +1136,62 @@ mod tests {
     }
 
     #[test]
+    fn passive_status_restores_typing_and_balances_prior_keys() {
+        let mut capture = Capture::new(ACTIVATION);
+        assert_eq!(
+            capture.key(key(ACTIVATION, true, false), true, true, false),
+            Some(true)
+        );
+        // Stop the failed activation, retaining ownership until release.
+        capture.cancel();
+        capture.cancelled = false;
+        assert!(!capture.active);
+        assert_eq!(
+            capture.key_during_status(key(ACTIVATION, false, false), true, false),
+            Some(true)
+        );
+        assert!(!capture.cancelled);
+        // A home-row letter must reach the foreground on its first press.
+        assert_eq!(
+            capture.key_during_status(key(0x41, true, false), true, false),
+            None
+        );
+        assert!(capture.cancelled);
+        assert!(capture.queue.is_empty());
+        assert_eq!(
+            capture.key_during_status(key(0x41, false, false), true, false),
+            None
+        );
+        assert!(capture.owners.is_empty());
+        capture.cancelled = false;
+        assert_eq!(
+            capture.key(key(ACTIVATION, true, false), true, true, false),
+            Some(true)
+        );
+        assert!(capture.active);
+    }
+
+    #[test]
+    fn configured_f9_does_not_capture_f8() {
+        let f9 = activation_vk(SemanticHotkey::F9);
+        let mut capture = Capture::new(f9);
+        assert_eq!(
+            capture.key(key(ACTIVATION, true, false), true, true, false),
+            None
+        );
+        capture.key(key(ACTIVATION, false, false), true, true, false);
+        assert_eq!(
+            capture.key(key(f9, true, false), true, true, false),
+            Some(true)
+        );
+        assert!(capture.active);
+        assert_eq!(
+            capture.key(key(f9, false, false), true, false, false),
+            Some(true)
+        );
+    }
+
+    #[test]
     fn labels_accept_only_letter_virtual_keys() {
         assert_eq!(label(0x41), Some('a'));
         assert_eq!(label(0x4c), Some('l'));
@@ -835,7 +1202,7 @@ mod tests {
 
     #[test]
     fn injected_or_modified_activation_does_not_start() {
-        let mut capture = Capture::new();
+        let mut capture = Capture::new(ACTIVATION);
         assert_eq!(
             capture.key(key(ACTIVATION, true, true), true, true, false),
             None
@@ -848,8 +1215,114 @@ mod tests {
     }
 
     #[test]
+    fn modifier_held_without_observed_down_cancels_before_label() {
+        let mut capture = Capture::new(ACTIVATION);
+        capture.key(key(ACTIVATION, true, false), true, true, false);
+        capture.key(key(ACTIVATION, false, false), true, true, false);
+        capture.queue.clear();
+        capture.ready = true;
+        assert_eq!(capture.key(key(0x41, true, false), true, false, true), None);
+        assert!(capture.cancelled);
+        assert!(capture.queue.is_empty());
+        assert_eq!(
+            capture.key(key(0x41, false, false), false, false, false),
+            None
+        );
+        assert!(capture.owners.is_empty());
+    }
+
+    #[test]
+    fn unknown_key_cancels_and_keeps_held_captured_key_owned() {
+        let mut capture = Capture::new(ACTIVATION);
+        capture.key(key(ACTIVATION, true, false), true, true, false);
+        capture.queue.clear();
+        capture.ready = true;
+        assert_eq!(
+            capture.key(key(0x41, true, false), true, false, false),
+            Some(true)
+        );
+        assert_eq!(capture.queue.len(), 1);
+        assert_eq!(
+            capture.key(key(0x7b, true, false), true, false, false),
+            None
+        );
+        assert!(capture.cancelled);
+        assert!(capture.queue.is_empty());
+        assert_eq!(
+            capture.key(key(0x41, true, false), false, false, false),
+            Some(true)
+        );
+        assert_eq!(
+            capture.key(key(0x7b, false, false), false, false, false),
+            None
+        );
+        assert_eq!(
+            capture.key(key(0x41, false, false), false, false, false),
+            Some(true)
+        );
+        assert_eq!(
+            capture.key(key(ACTIVATION, false, false), false, false, false),
+            Some(true)
+        );
+        assert!(capture.owners.is_empty());
+        // Model the pump completing cancellation; a new activation is allowed.
+        capture.cancelled = false;
+        assert_eq!(
+            capture.key(key(ACTIVATION, true, false), true, true, false),
+            Some(true)
+        );
+        assert_eq!(capture.queue.pop_front(), Some(Intent::Activate));
+    }
+
+    #[test]
+    fn injected_release_does_not_clear_physical_ownership() {
+        let mut capture = Capture::new(ACTIVATION);
+        capture.key(key(ACTIVATION, true, false), true, true, false);
+        assert_eq!(
+            capture.key(key(ACTIVATION, false, true), true, false, false),
+            Some(false)
+        );
+        assert!(capture.cancelled);
+        assert!(!capture.owners.is_empty());
+        assert_eq!(
+            capture.key(key(ACTIVATION, false, false), false, false, false),
+            Some(true)
+        );
+        assert!(capture.owners.is_empty());
+    }
+
+    #[test]
+    fn ordinary_held_key_and_blocked_scope_prevent_activation() {
+        let mut capture = Capture::new(ACTIVATION);
+        capture.key(key(0x7b, true, false), true, true, false);
+        assert_eq!(
+            capture.key(key(ACTIVATION, true, false), true, true, false),
+            None
+        );
+        capture.key(key(0x7b, false, false), true, true, false);
+        // A repeated F8 cannot switch ownership after F12 is released.
+        assert_eq!(
+            capture.key(key(ACTIVATION, true, false), true, true, false),
+            None
+        );
+        capture.key(key(ACTIVATION, false, false), true, true, false);
+        assert!(capture.owners.is_empty());
+        assert_eq!(
+            capture.key(key(ACTIVATION, true, false), false, true, false),
+            None
+        );
+        capture.key(key(ACTIVATION, false, false), true, true, false);
+        assert!(!capture.active);
+        assert!(capture.queue.is_empty());
+        assert_eq!(
+            capture.key(key(ACTIVATION, true, false), true, true, false),
+            Some(true)
+        );
+    }
+
+    #[test]
     fn typing_before_presentation_cancels_instead_of_selecting() {
-        let mut capture = Capture::new();
+        let mut capture = Capture::new(ACTIVATION);
         capture.key(key(ACTIVATION, true, false), true, true, false);
         capture.key(key(ACTIVATION, false, false), true, true, false);
         assert_eq!(

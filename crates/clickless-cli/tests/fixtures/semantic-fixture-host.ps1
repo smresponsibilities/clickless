@@ -20,6 +20,8 @@ public sealed class SemanticFixtureHost : IDisposable {
     private IntPtr handle;
     private Exception startupError;
     private int clicks;
+    private int f12Down;
+    private int f12Up;
     private bool disposed;
 
     public SemanticFixtureHost() {
@@ -41,6 +43,13 @@ public sealed class SemanticFixtureHost : IDisposable {
                 window.ClientSize = new Size(440, 250);
                 window.BackColor = Color.White;
                 window.ShowInTaskbar = false;
+                window.KeyPreview = true;
+                window.KeyDown += delegate(object sender, KeyEventArgs args) {
+                    if (args.KeyCode == Keys.F12) Interlocked.Increment(ref f12Down);
+                };
+                window.KeyUp += delegate(object sender, KeyEventArgs args) {
+                    if (args.KeyCode == Keys.F12) Interlocked.Increment(ref f12Up);
+                };
                 window.Shown += delegate { handle = window.Handle; ready.Set(); };
                 Application.Run(window);
             }
@@ -65,6 +74,8 @@ public sealed class SemanticFixtureHost : IDisposable {
 
     public IntPtr Handle { get { return handle; } }
     public int ClickCount { get { return Volatile.Read(ref clicks); } }
+    public int F12DownCount { get { return Volatile.Read(ref f12Down); } }
+    public int F12UpCount { get { return Volatile.Read(ref f12Up); } }
     public void Activate() { OnUi(delegate { form.Activate(); }); }
     public Size ClientSize {
         get {

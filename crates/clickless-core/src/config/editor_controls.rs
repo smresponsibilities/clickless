@@ -37,6 +37,7 @@ fn on_off(value: bool) -> String {
 pub fn draft_value(fields: &Fields, key: &str) -> String {
     match key {
         "enabled" => on_off(fields.enabled),
+        "semantic_hotkey" => fields.semantic_hotkey.clone(),
         "scroll_step" => fields.scroll_step.clone(),
         "nested_keys" => fields.grid_keys.join(" "),
         "column_keys" => fields.column_keys.join(" "),
@@ -87,6 +88,16 @@ pub enum DraftValue {
 /// Labels and draft values behind every `SettingKind::Choice` control, in
 /// display order. Index 0 is the `dense` layout that `draft_value` shows.
 pub const CHOICE_OPTIONS: [(&str, &str); 2] = [("Dense", "dense"), ("Simple", "simple")];
+
+pub const SEMANTIC_HOTKEY_OPTIONS: [(&str, &str); 3] = [("Off", "off"), ("F8", "F8"), ("F9", "F9")];
+
+pub fn choice_options(key: &str) -> &'static [(&'static str, &'static str)] {
+    match key {
+        "layout" => &CHOICE_OPTIONS,
+        "semantic_hotkey" => &SEMANTIC_HOTKEY_OPTIONS,
+        _ => &[],
+    }
+}
 
 /// Sidebar selection to page. An out-of-range index falls back to General, so
 /// a programmatic selection change can never blank the content area.
@@ -177,6 +188,13 @@ pub fn fields_with_draft(
                 fields.grid_rows = rows;
                 fields.grid_cols = cols;
             }
+            ("semantic_hotkey", DraftValue::Choice(index)) => {
+                fields.semantic_hotkey = choice_options(key)
+                    .get(*index)
+                    .ok_or_else(|| format!("Semantic activation: no option {index}"))?
+                    .1
+                    .to_string();
+            }
             ("layout", DraftValue::Choice(index)) => {
                 fields.layout = CHOICE_OPTIONS
                     .get(*index)
@@ -250,6 +268,22 @@ pub fn apply_preset(fields: &mut Fields, preset: &str) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::config::Config;
+
+    #[test]
+    fn semantic_choices_preserve_other_fields() {
+        let base = fields_from_config(&Config::default());
+        let mut values = BTreeMap::new();
+        for (index, (_, token)) in SEMANTIC_HOTKEY_OPTIONS.iter().enumerate() {
+            values.insert("semantic_hotkey", DraftValue::Choice(index));
+            let mut expected = base.clone();
+            expected.semantic_hotkey = token.to_string();
+            assert_eq!(fields_with_draft(&base, &values).unwrap(), expected);
+        }
+        values.insert("semantic_hotkey", DraftValue::Choice(3));
+        assert!(fields_with_draft(&base, &values).is_err());
+        assert!(super::super::parse_logical_key("F8").is_err());
+        assert!(super::super::parse_logical_key("F9").is_err());
+    }
 
     #[test]
     fn presets_and_duplicate_binding_validation() {

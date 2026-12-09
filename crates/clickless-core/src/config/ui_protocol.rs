@@ -212,6 +212,16 @@ mod tests {
     }
 
     #[test]
+    fn semantic_activation_survives_settings_ipc() {
+        for token in ["off", "F8", "F9"] {
+            let config = Config::parse(&format!("semantic_hotkey = \"{token}\"")).unwrap();
+            let mut bytes = Vec::new();
+            write_config(&mut bytes, &config).unwrap();
+            assert_eq!(read_config(&mut bytes.as_slice()).unwrap(), config);
+        }
+    }
+
+    #[test]
     fn roundtrip_and_reject_unbounded_frames() {
         let config = Config::default();
         let mut bytes = Vec::new();

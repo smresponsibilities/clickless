@@ -73,3 +73,101 @@ try {
 } finally {
     $hostFixture.Dispose()
 }
+
+# Validate identity oracle without launching Clickless or injecting input.
+# A hardlink is the same file; a byte-identical copy is not.
+$identityRoot = Join-Path $env:RUNNER_TEMP ('semantic-file-identity-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $identityRoot | Out-Null
+try {
+    $original = Join-Path $identityRoot 'original long name.txt'
+    $alias = Join-Path $identityRoot 'alias.txt'
+    $copy = Join-Path $identityRoot 'copy.txt'
+    [IO.File]::WriteAllText($original,'identity witness')
+    New-Item -ItemType HardLink -Path $alias -Target $original | Out-Null
+    Copy-Item -LiteralPath $original -Destination $copy
+    if (-not [SemanticOracle]::SameFile($original,$alias)) { throw 'Same-file alias rejected' }
+    if ([SemanticOracle]::SameFile($original,$copy)) { throw 'Separate copy accepted as same file' }
+    $current = [Diagnostics.Process]::GetCurrentProcess()
+    try {
+        $image = [SemanticOracle]::ProcessImage($current.Handle)
+        if (-not [SemanticOracle]::SameFile($current.MainModule.FileName,$image)) { throw 'Process image identity disagrees' }
+    } finally { $current.Dispose() }
+    Write-Host 'Native process/file identity preflight passed'
+} finally {
+    Remove-Item -LiteralPath $identityRoot -Recurse -Force
+}
+
+# Check the same evidence validator used by both real package managers.
+# This is a synthetic report contract test, not a package install.
+. (Join-Path $PSScriptRoot 'semantic-package-evidence.ps1')
+$testSha = 'a' * 40
+$testHash = 'b' * 64
+function New-TestPackageReport {
+    $members = @('clickless.exe','clicklessctl.exe','clickless-settings.exe','README.md','LICENSE-MIT','LICENSE-APACHE') | ForEach-Object {
+        [pscustomobject]@{name=$_; bytes=42; sha256=('c' * 64)}
+    }
+    [pscustomobject]@{
+        source_sha=$testSha; archive_sha256=$testHash; version='0.1.3'
+        extracted_launch_passed=$true; extracted_files_removed=$true; members=@($members)
+    }
+}
+function Assert-RejectsReport($report,[string]$name) {
+    $rejected = $false
+    try { Assert-SemanticPackageEvidence $report $testSha $testHash } catch { $rejected = $true }
+    if (-not $rejected) { throw "Invalid package report accepted: $name" }
+}
+Assert-SemanticPackageEvidence (New-TestPackageReport) $testSha $testHash
+$report = New-TestPackageReport
+$report.source_sha = 'd' * 40
+Assert-RejectsReport $report 'stale commit'
+$report = New-TestPackageReport
+$report.archive_sha256 = 'd' * 64
+Assert-RejectsReport $report 'wrong archive hash'
+$report = New-TestPackageReport
+$report.extracted_launch_passed = $false
+Assert-RejectsReport $report 'failed launch'
+$report = New-TestPackageReport
+$report.extracted_files_removed = 'false'
+Assert-RejectsReport $report 'string masquerading as Boolean'
+$report = New-TestPackageReport
+$report.members = @($report.members | Select-Object -First 5)
+Assert-RejectsReport $report 'missing member'
+$report = New-TestPackageReport
+$report.members[5].name = $report.members[0].name
+Assert-RejectsReport $report 'duplicate member'
+$report = New-TestPackageReport
+$report.members[0].name = '../clickless.exe'
+Assert-RejectsReport $report 'unsafe member name'
+$report = New-TestPackageReport
+$report.members[0].sha256 = 'bad'
+Assert-RejectsReport $report 'malformed member hash'
+$report = New-TestPackageReport
+$report.members[0].bytes = 0
+Assert-RejectsReport $report 'empty file'
+$report = New-TestPackageReport
+$report.members[0].bytes = '42'
+Assert-RejectsReport $report 'string byte count'
+$report = New-TestPackageReport
+$report.version = 'unknown'
+Assert-RejectsReport $report 'invalid version'
+Write-Host 'Package evidence validator preflight passed: 1 valid and 11 invalid reports'
+
+# Synthetic contract checks only, not a substitute for UIA or TOML validation.
+. (Join-Path $PSScriptRoot 'semantic-settings-evidence.ps1')
+if (-not (Test-SemanticSerializedMode 'semantic_hotkey = "off"' 'Off')) { throw 'Explicit off not recognized' }
+if (-not (Test-SemanticSerializedMode 'enabled = true' 'Off')) { throw 'Canonical omitted off not recognized' }
+if (-not (Test-SemanticSerializedMode 'semantic_hotkey = "F8"' 'F8')) { throw 'F8 not recognized' }
+if (-not (Test-SemanticSerializedMode 'semantic_hotkey = "F9"' 'F9')) { throw 'F9 not recognized' }
+foreach ($invalid in @('semantic_hotkey = "bogus"','semantic_hotkey =','semantic_hotkey = "F9"','semantic_hotkey = "off" extra',"semantic_hotkey = `"off`"`nsemantic_hotkey = `"F8`"")) {
+    if (Test-SemanticSerializedMode $invalid 'Off') { throw 'Invalid or active assignment accepted as Off' }
+}
+$validReport = [pscustomobject]@{host='WinUI';settings_pid=42;previous='Off';next='F8';readback=$true;save_invoked=$true}
+Assert-SemanticSettingsEvidence $validReport 'WinUI' 42 'Off' 'F8'
+$rejected = $false
+try { Assert-SemanticSettingsEvidence $validReport 'WinUI' 43 'Off' 'F8' } catch { $rejected = $true }
+if (-not $rejected) { throw 'Wrong UIA report PID accepted' }
+$validReport.save_invoked = $false
+$rejected = $false
+try { Assert-SemanticSettingsEvidence $validReport 'WinUI' 42 'Off' 'F8' } catch { $rejected = $true }
+if (-not $rejected) { throw 'Missing UIA save accepted' }
+Write-Host 'Settings evidence contract preflight passed'

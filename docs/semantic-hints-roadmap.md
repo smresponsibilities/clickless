@@ -142,3 +142,61 @@ No fabricated benchmark, subjective design score, physical parity claim or green
 ## 7. Next-agent handoff (execute, not plan-only)
 
 Read #14 exact HEAD, this roadmap and MVP contract. Inspect latest exact-head CI and failure logs. W0.1 is first unclosed gate; if dense scan fails, locate timing stage and make smallest safety-preserving repair. If passes, record raw 50-control samples and continue W0.3/W0.4, then W1 and W2. Do not reimplement verified parent infrastructure. Keep #14 draft, no force push, no edit to #10/main, no release or external package changes. Preserve active certification unless concrete failure requires repair. Check historical checkpoint before trusting old status. Always distinguish actual evidence from proposed acceptance. Stop at blocked physical tests with concrete reproduction steps and no false claim.
+
+## 8. Dec 9 certification checkpoint (candidate, not promoted)
+
+See the [execution contract](semantic-windows-mvp-execution.md#dec-9-exact-evidence-and-containment-follow-up) for exact job logs and latency distributions. Historical run 48286308038 passed all six jobs. Both current tips passed staged preflight; candidate 30deae79 measured 319.596 ms warm 50-control activation p95, 19.3 us own hook p99, 20/20 dense selections and 100/100 resource interactions with zero fixture clicks. These meet the measured hosted targets but do not certify a subsequent commit or physical desktop. Full matrices were active at inspection. Candidate-only follow-up strengthens persisted activation, delayed invariants, worker identification and exit evidence; do not integrate until certified. W0 resource containment is still open pending new evidence; GUI activation and packaging are next product gates. No automatic action, changed deadline or default activation. See [independent competitor audit](semantic-competitor-audit-20261209.md).
+
+### Settings candidate progress
+
+Original resource candidate 30deae79 passed all four platform jobs and staged preflight; universal macOS pending at inspection. The later candidate adds shared restart-only activation selectors across GPUI, WinUI and Win32, persisted activation IPC checks, and standalone-save serialization with runtime startup via the existing session-local guard. Current daemon must be quit before standalone Save, and then restarted. Do not claim live activation change, physical GUI acceptance or full P0 certification until new exact-head CI and installation tests complete.
+
+### Interruption candidate progress
+
+New held-key and modifier cancellation tests plus native Escape/repeat/unknown/injected input interruption and exact-point recovery evidence are implemented on the candidate, not yet certified. Keep all original timing gates; still require physical modifier/input ownership checks, deterministic pending IPC/verification interruption, shutdown and installation acceptance.
+
+### Reply phase gate progress
+
+Original candidate run 48291035764 completed 9/9. New candidate adds explicit production reply phase/deadline/cancellation checks, modifier recheck before dispatch, and deterministic unit regressions for late/wrong-phase/hidden-state and cancelled verification. The independent 12-task source/hosted rubric is recorded in the competitor audit. Native forced-hide and pending IPC fault injection and production-package acceptance remain P0 gaps; no competitor hands-on result claimed.
+
+### Pending-reply fault gate
+
+Candidate now includes scoped one-shot native fixture tests for pending discovery/verification cancellation before deadline, simulated selection-hide error, and exact-point recovery. Real provider calls remain in place; daemon acceptance is withheld. Physical OS hide failures and actual stalled provider RPC containment are distinct remaining tests. Exact-head CI required.
+
+### Production staging acceptance
+
+Historical target PR #14 passed 9/9. Candidate CI formatting failures addressed using exact diffs. Existing real hung-provider recovery now runs in preflight before full platform matrix. Production-feature non-fixture staged debug launch verifies persisted off/F8/F9/off, worker authentication, injection rejection and observed child cleanup. Actual installer/release archive, physical keyboard and GUI settings restart acceptance remain open. No P0 closure before latest exact-head CI.
+
+### Native settings restart acceptance
+
+Production staging oracle now drives the actual Win32 settings selector and Save across off/F8/F9/off and verifies disk/readback/daemon worker state. This is message-driven native control certification, not physical GUI usability testing. Standalone Apply is disabled, and failed dirty close-save remains visible. Latest exact-head CI required; WinUI/GPUI, actual release installer and physical keyboard/display matrix remain open.
+
+### Release portable candidate gate
+
+Added unpublished release-mode semantic-enabled default-feature Windows ZIP acceptance matching main's current six-member portable layout, with exact member list, extracted hashes, PE architecture, staged production process lifecycle, no-fixture-input rejection, and deletion evidence. No release publishing or existing distribution workflow changes. Main's dependency audit and actual Scoop/WinGet install/uninstall still need reconciliation; release default-host GUI persistence and physical activation remain separate.
+
+### Distribution and host follow-through
+
+Reuse main PE dependency audit and isolated local Scoop acceptance on candidate archive, with checksum/member/shim/uninstall evidence. WinUI standalone Apply disabled; GPUI save branch made explicit. Physical acceptance checklist records blocked hardware, WinGet and full default-host interaction rather than marking them passed. No release publishing; main remains untouched. Latest exact-head CI pending.
+
+Installed-path oracle now directly executes the extracted/Scoop-installed binaries and checks daemon image provenance. GPUI choice accessibility labels distinguish selected states; actual GPUI UIA interaction remains unverified. No P0 completion claim.
+
+Default-feature WinUI/GPUI now have an independent bounded UIA interaction gate, requiring real controls, selected-state readback, Save and persisted reopen. Missing UIA support is a failure, not a substitute for a physical acceptance run. Exact-head CI pending.
+
+Local WinGet install/uninstall gate added for the same audited unpublished ZIP using isolated CI package identity and aliases. Actual runner availability and execution pending; not a published distribution acceptance. Physical Windows acceptance remains BLOCKED until measured on hardware.
+
+Release acceptance now collects independent UIA, PE and package-manager failures without bypassing archive or dependency prerequisites. Target-only Cargo manifest change verified identical on candidate; integration still pending exact-head certification.
+
+Native offline Save oracle now covers guard contention and rejected-draft retention before successful offline restart. Default settings hosts collect independent failures rather than suppressing the second host. Both remain mandatory.
+
+All Windows standalone settings hosts now reject stale parsed configuration baselines under the startup/save guard. Lifecycle regressions cover conflicts, invalid files, deletion and refreshed save. No claim of cross-session or arbitrary external-writer atomicity.
+
+Production injected-input rejection now samples every 15 ms requested interval during each 750 ms trial, with foreground and daemon-liveness checks. Actual sampling cadence is scheduler-dependent; continuous hardware trace remains outside hosted evidence.
+
+### Integration compatibility checkpoint
+
+See [three-way integration audit](semantic-integration-audit-20261209.md): seven shared changed paths, three byte-identical script additions; preserve main's locked dependency pins, Linux tray/registration fixes and release/distribution/security gates. Candidate full matrix uses locked build/check/test/Clippy commands. No merge performed.
+
+Settings and installed-package gates now require owned-window PNG evidence with checksums; phase and configuration regressions run earlier. Screenshots are not substituted for independent interaction, and physical acceptance remains open.
+
+Observed earlier Windows matrix failure: WinUI all-card write-back test omitted semantic activation. Test now exercises F9 and all three valid values plus invalid index; original exhaustive assertion retained. Exact-head re-certification required.

@@ -449,6 +449,20 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_during_verification_rejects_late_matching_reply() {
+        let mut c = Controller::default();
+        let old = select(&mut c, 0);
+        c.cancel();
+        assert_eq!(c.take_verified(old, SCOPE, 3, Some(old)), None);
+        assert_eq!(c.selection(), None);
+        assert_eq!(c.visible().count(), 0);
+        let fresh = select(&mut c, 4);
+        assert_eq!(c.take_verified(old, SCOPE, 7, Some(old)), None);
+        assert_eq!(c.selection(), Some(fresh));
+        assert_eq!(c.take_verified(fresh, SCOPE, 8, Some(fresh)), Some(fresh));
+    }
+
+    #[test]
     fn old_validation_does_not_consume_new_selection() {
         let mut c = Controller::default();
         let old = select(&mut c, 0);

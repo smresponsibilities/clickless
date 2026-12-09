@@ -13,7 +13,8 @@ New-Item -ItemType Directory -Path $Evidence -Force | Out-Null
 $fixtureDir = Join-Path $env:RUNNER_TEMP ('clickless-semantic-oracle-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $fixtureDir | Out-Null
 $config = Join-Path $fixtureDir 'config.toml'
-[IO.File]::WriteAllText($config, '')
+# Exercise persisted activation rather than the developer override.
+[IO.File]::WriteAllText($config, 'semantic_hotkey = "F8"')
 $nonce = [uint32](Get-Random -Minimum 1000000 -Maximum 2000000000)
 $form = $null
 $button = $null
@@ -21,6 +22,8 @@ $daemon = $null
 $before = [SemanticOracle]::Cursor()
 $oldHotkey = $env:CLICKLESS_SEMANTIC_HOTKEY
 $oldFixture = $env:CLICKLESS_SEMANTIC_TEST_INPUT
+$oldFault = $env:CLICKLESS_SEMANTIC_TEST_FAULT_FILE
+$faultFile = Join-Path $fixtureDir 'one-shot-fault.txt'
 $oldUi = $env:CLICKLESS_SETTINGS_UI
 $oldLocal = $env:LOCALAPPDATA
 $oldDialog = $env:CLICKLESS_NO_DIALOG
@@ -28,6 +31,7 @@ $isolatedLocal = Join-Path $fixtureDir 'local'
 New-Item -ItemType Directory -Path $isolatedLocal -Force | Out-Null
 $script:overlayObserved = $false
 $script:labelPolls = 0
+$script:resourceStressActive = $false
 $labelTitle = 'Clickless semantic overlay'
 function Pump([int]$milliseconds) {
     # Only the auxiliary focus-loss window lives on this thread.
@@ -87,7 +91,8 @@ function Has-Label {
     $script:labelPolls++
     $bmp = Capture-Fixture
     try {
-        if ($script:labelPolls -eq 1 -or $script:labelPolls % 5 -eq 0) {
+        if (-not $script:resourceStressActive -and
+            ($script:labelPolls -eq 1 -or $script:labelPolls % 5 -eq 0)) {
             $bmp.Save((Join-Path $Evidence ('native-observed-' + $script:labelPolls + '.png')), [Drawing.Imaging.ImageFormat]::Png)
         }
         # The single real button is independently located by WinForms.
@@ -208,8 +213,9 @@ try {
     $button = $form.AddButton('Test target')
     $button.SetBounds(120, 70, 200, 80)
     Pump 100
-    $env:CLICKLESS_SEMANTIC_HOTKEY = 'F8'
+    Remove-Item Env:CLICKLESS_SEMANTIC_HOTKEY -ErrorAction SilentlyContinue
     $env:CLICKLESS_SEMANTIC_TEST_INPUT = "$($form.Handle.ToInt64()):$nonce"
+    $env:CLICKLESS_SEMANTIC_TEST_FAULT_FILE = $faultFile
     $env:CLICKLESS_SETTINGS_UI = 'native'
     $env:LOCALAPPDATA = $isolatedLocal
     $env:CLICKLESS_NO_DIALOG = '1'
@@ -428,6 +434,186 @@ try {
         click_count = $form.ClickCount
     } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'abort-result.json')
 
+    # Independent interruption cases outside the timed benchmark. Immediate
+    # Escape is intentionally race-tolerant: the unit test proves cancellation
+    # before presentation; this desktop test proves no eventual move/overlay.
+    if (-not [SemanticOracle]::SetCursorPos($start.X, $start.Y)) {
+        throw 'Cannot reset interruption fixture cursor'
+    }
+    Pump 800
+    [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+    [SemanticOracle]::Key($form.Handle, 0x1b, $nonce)
+    Pump 800
+    Assert-Cursor $start.X $start.Y
+    if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) {
+        throw 'Immediate Escape left a semantic overlay'
+    }
+
+    # Repeated activation downs must not cancel or begin a second session.
+    Pump 800
+    [SemanticOracle]::RepeatKey($form.Handle, 0x77, $nonce)
+    Until 'one visible session after activation repeats' 2000 { Has-Label }
+    Assert-Cursor $start.X $start.Y
+    $unknownDown = $form.F12DownCount
+    $unknownUp = $form.F12UpCount
+    [SemanticOracle]::Key($form.Handle, 0x7b, $nonce)
+    Until 'unknown key delivered and semantic overlay hidden' 1000 {
+        ($form.F12DownCount - $unknownDown) -eq 1 -and
+        ($form.F12UpCount - $unknownUp) -eq 1 -and
+        -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+    }
+    [SemanticOracle]::Key($form.Handle, 0x41, $nonce)
+    Pump 800
+    Assert-Cursor $start.X $start.Y
+    if (($form.F12DownCount - $unknownDown) -ne 1 -or
+        ($form.F12UpCount - $unknownUp) -ne 1) {
+        throw 'Unknown cancellation key delivery was duplicated'
+    }
+    if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) {
+        throw 'Unknown key cancellation resurrected a semantic overlay'
+    }
+
+    $unknownDeliveredDown = $form.F12DownCount - $unknownDown
+    $unknownDeliveredUp = $form.F12UpCount - $unknownUp
+
+    # Unmarked synthetic input must cancel an already visible session.
+    [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+    Until 'visible label before injected interruption' 2000 { Has-Label }
+    $injectedDown = $form.F12DownCount
+    $injectedUp = $form.F12UpCount
+    [SemanticOracle]::Key($form.Handle, 0x7b, 0)
+    Until 'injected key passed through and overlay hidden' 1000 {
+        ($form.F12DownCount - $injectedDown) -eq 1 -and
+        ($form.F12UpCount - $injectedUp) -eq 1 -and
+        -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+    }
+    [SemanticOracle]::Key($form.Handle, 0x41, $nonce)
+    Pump 800
+    Assert-Cursor $start.X $start.Y
+    if (($form.F12DownCount - $injectedDown) -ne 1 -or
+        ($form.F12UpCount - $injectedUp) -ne 1) {
+        throw 'Injected cancellation key delivery was duplicated'
+    }
+    if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) {
+        throw 'Injected cancellation resurrected a semantic overlay'
+    }
+
+    # Fresh provider-correlated selection must still work on the same daemon.
+    $reported = Get-IndependentPoint $button
+    [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+    Until 'visible label after interruption cases' 2000 { Has-Label }
+    [SemanticOracle]::Key($form.Handle, 0x41, $nonce)
+    Until 'fresh exact move after interruptions' 1500 {
+        $point = [SemanticOracle]::Cursor()
+        $point.X -eq $reported.X -and $point.Y -eq $reported.Y
+    }
+    Pump 250
+    Assert-Cursor $reported.X $reported.Y
+    Assert-Foreground
+    if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) {
+        throw 'Recovery left a semantic overlay'
+    }
+    @{
+        immediate_escape_no_move = $true
+        activation_repeat_visible = $true
+        unknown_key_down_delivered = $unknownDeliveredDown
+        unknown_key_up_delivered = $unknownDeliveredUp
+        injected_key_down_delivered = ($form.F12DownCount - $injectedDown)
+        injected_key_up_delivered = ($form.F12UpCount - $injectedUp)
+        stale_label_after_cancel_no_move = $true
+        fresh_exact_move = $true
+        click_count = $form.ClickCount
+    } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'interruption-result.json')
+
+    # Scoped fault-only trials, separate from measured transactions.
+    # The daemon logs dispatch and the before-deadline cancellation boundary.
+    # A timeout alone cannot satisfy either cancellation assertion.
+    $faultLog = Join-Path $isolatedLocal 'clickless\clickless.log'
+    function Fault-Logged([string]$marker) {
+        (Test-Path -LiteralPath $faultLog) -and
+            [bool](Select-String -LiteralPath $faultLog -SimpleMatch $marker)
+    }
+    function Reset-FaultCursor {
+        Pump 800
+        Assert-Foreground
+        if (-not [SemanticOracle]::SetCursorPos($start.X, $start.Y)) {
+            throw 'Cannot reset fault fixture cursor'
+        }
+        Assert-Cursor $start.X $start.Y
+    }
+
+    Reset-FaultCursor
+    [IO.File]::WriteAllText($faultFile, 'hold-discovery')
+    [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+    Until 'actual discovery dispatch held at daemon' 1500 {
+        Fault-Logged 'semantic fault: discovery dispatched; reply held'
+    }
+    [SemanticOracle]::Key($form.Handle, 0x1b, $nonce)
+    Until 'pending discovery cancelled before deadline' 1000 {
+        Fault-Logged 'semantic fault: pending discovery cancelled before deadline'
+    }
+    Pump 800
+    Assert-Cursor $start.X $start.Y
+    if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) {
+        throw 'Discovery cancellation left an overlay'
+    }
+
+    Reset-FaultCursor
+    [IO.File]::WriteAllText($faultFile, 'hold-verification')
+    [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+    Until 'label before held verification' 2000 { Has-Label }
+    [SemanticOracle]::Key($form.Handle, 0x41, $nonce)
+    Until 'actual verification dispatch held at daemon' 1500 {
+        Fault-Logged 'semantic fault: verification dispatched; reply held'
+    }
+    [SemanticOracle]::Key($form.Handle, 0x1b, $nonce)
+    Until 'pending verification cancelled before deadline' 1000 {
+        Fault-Logged 'semantic fault: pending verification cancelled before deadline'
+    }
+    Pump 800
+    Assert-Cursor $start.X $start.Y
+    if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) {
+        throw 'Verification cancellation left an overlay'
+    }
+
+    Reset-FaultCursor
+    [IO.File]::WriteAllText($faultFile, 'hide-failure')
+    [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+    Until 'label before simulated selection hide failure' 2000 { Has-Label }
+    [SemanticOracle]::Key($form.Handle, 0x41, $nonce)
+    Until 'simulated hide error reached cancellation path' 1500 {
+        Fault-Logged 'semantic session cancelled: semantic fault: simulated selection hide failure'
+    }
+    Until 'hide-failure status expires' 3500 {
+        -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+    }
+    Assert-Cursor $start.X $start.Y
+    if (Test-Path -LiteralPath $faultFile) { throw 'One-shot fixture fault was not consumed' }
+
+    Reset-FaultCursor
+    $reported = Get-IndependentPoint $button
+    [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+    Until 'fresh visible label after fault cases' 2000 { Has-Label }
+    [SemanticOracle]::Key($form.Handle, 0x41, $nonce)
+    Until 'fresh exact move after fault cases' 1500 {
+        $point = [SemanticOracle]::Cursor()
+        $point.X -eq $reported.X -and $point.Y -eq $reported.Y
+    }
+    Pump 250
+    Assert-Cursor $reported.X $reported.Y
+    Assert-Foreground
+    if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) {
+        throw 'Fault recovery left an overlay'
+    }
+    @{
+        discovery_dispatch_cancelled_before_deadline = $true
+        verification_dispatch_cancelled_before_deadline = $true
+        simulated_hide_failure_no_move = $true
+        fresh_exact_recovery = $true
+        click_count = $form.ClickCount
+        scope = 'real provider dispatch; daemon reply acceptance held; simulated hide error, not OS failure'
+    } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'fault-result.json')
+
     # Measure actual visible 50-control presentation and exact verified
     # pointer movement. Every sample is a separate activation, never a retry.
     $workArea = [Windows.Forms.Screen]::FromHandle($form.Handle).WorkingArea
@@ -538,11 +724,21 @@ try {
     # Semantic activation/selection/abort samples are already included.
     # No key identities or individual durations are written to disk.
     $position = [SemanticOracle]::Cursor()
+    $ordinaryDownBefore = $form.F12DownCount
+    $ordinaryUpBefore = $form.F12UpCount
     for ($batch = 0; $batch -lt 60; $batch++) {
         for ($key = 0; $key -lt 10; $key++) {
             [SemanticOracle]::Key($form.Handle, 0x7b, $nonce)
         }
         Pump 20
+    }
+    Until 'all ordinary key events delivered to native fixture' 3000 {
+        ($form.F12DownCount - $ordinaryDownBefore) -ge 600 -and
+        ($form.F12UpCount - $ordinaryUpBefore) -ge 600
+    }
+    if (($form.F12DownCount - $ordinaryDownBefore) -ne 600 -or
+        ($form.F12UpCount - $ordinaryUpBefore) -ne 600) {
+        throw 'Ordinary key delivery duplicated or unbalanced'
     }
     $hookLog = Join-Path $isolatedLocal 'clickless\clickless.log'
     Until 'bounded hook metrics published outside callback' 3000 {
@@ -560,6 +756,9 @@ try {
     }
     $hookResult = @{
         n = 1024
+        ordinary_pairs_expected = 600
+        ordinary_down_delivered = ($form.F12DownCount - $ordinaryDownBefore)
+        ordinary_up_delivered = ($form.F12UpCount - $ordinaryUpBefore)
         consumed = [int]$Matches[1]
         passthrough = [int]$Matches[2]
         p50_ns = [long]$Matches[3]
@@ -579,7 +778,136 @@ try {
         throw 'Hook latency percentiles are inconsistent'
     }
     $hookResult | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'hook-metrics.json')
+    Get-Content -LiteralPath (Join-Path $Evidence 'hook-metrics.json')
     Write-Host $line
+
+    # Separate resource stress phase; never include WMI enumeration in
+    # latency measurements. Exercise real activate/cancel and verify/move
+    # paths with one native control rather than repeat the dense benchmark.
+    foreach ($control in $benchControls[1..49]) { $form.RemoveButton($control) }
+    $button.SetBounds(120, 70, 200, 80)
+    Pump 800
+    $reported = Get-IndependentPoint $button
+    $start = $form.PointToScreen((New-Object Drawing.Point(5, 5)))
+    $script:resourceStressActive = $true
+    $resourceSamples = @()
+    $resourceCompleted = 0
+    $daemonExitObserved = $false
+    $workerExitObserved = $false
+    $expectedCursor = $null
+    $resourcePath = Join-Path $Evidence 'semantic-resource-stress.json'
+    $workerName = [IO.Path]::GetFileName($Executable)
+    function Get-ResourceSample([int]$iteration) {
+        $daemon.Refresh()
+        if ($daemon.HasExited) { throw 'Daemon exited during resource stress' }
+        $workers = @(Get-CimInstance -ClassName Win32_Process -Filter "ParentProcessId = $($daemon.Id)" |
+            Where-Object { $_.Name -ieq $workerName })
+        if ($workers.Count -gt 1) { throw 'More than one same-image child exists' }
+        foreach ($worker in $workers) {
+            # Never log command lines: authentication arguments are private.
+            if ($worker.CommandLine -notmatch '(?:^|\s)--a11y-worker(?:\s|$)') {
+                throw 'Same-image child could not be identified as an accessibility worker'
+            }
+        }
+        return [pscustomobject]@{
+            iteration = $iteration
+            daemon_handles = $daemon.HandleCount
+            daemon_threads = $daemon.Threads.Count
+            daemon_working_set_bytes = $daemon.WorkingSet64
+            daemon_private_bytes = $daemon.PrivateMemorySize64
+            daemon_cpu_ms = $daemon.TotalProcessorTime.TotalMilliseconds
+            worker_count = $workers.Count
+            worker_pid = $(if ($workers.Count -eq 1) { [int]$workers[0].ProcessId } else { $null })
+        }
+    }
+    try {
+        $resourceSamples += Get-ResourceSample 0
+        for ($iteration = 1; $iteration -le 100; $iteration++) {
+            Pump 800
+            Assert-Foreground
+            if ($null -ne $expectedCursor) {
+                Assert-Cursor $expectedCursor.X $expectedCursor.Y
+                if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) {
+                    throw 'Semantic overlay reappeared after a completed transaction'
+                }
+            }
+            if (-not [SemanticOracle]::SetCursorPos($start.X, $start.Y)) {
+                throw 'Cannot reset resource fixture cursor'
+            }
+            [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+            Until "resource iteration $iteration visible label" 2000 { Has-Label }
+            Assert-Cursor $start.X $start.Y
+            if ($iteration % 2 -eq 0) {
+                [SemanticOracle]::Key($form.Handle, 0x41, $nonce)
+                Until "resource iteration $iteration exact selection" 1500 {
+                    $point = [SemanticOracle]::Cursor()
+                    $point.X -eq $reported.X -and $point.Y -eq $reported.Y
+                }
+                Assert-Cursor $reported.X $reported.Y
+                $expectedCursor = $reported
+            } else {
+                [SemanticOracle]::Key($form.Handle, 0x1b, $nonce)
+                Until "resource iteration $iteration cancelled" 1500 {
+                    -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+                }
+                Assert-Cursor $start.X $start.Y
+                $expectedCursor = $start
+            }
+            if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) {
+                throw 'Resource stress overlay survived completed transaction'
+            }
+            $resourceCompleted++
+            if ($iteration % 10 -eq 0) {
+                Pump 800
+                Assert-Cursor $expectedCursor.X $expectedCursor.Y
+                if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) {
+                    throw 'Semantic overlay survived resource sampling delay'
+                }
+                $resourceSamples += Get-ResourceSample $iteration
+            }
+        }
+        # Compare two post-warm-up sample windows, not a cold process with
+        # an initialized provider. Allow bounded OS/allocator variance.
+        $early = @($resourceSamples | Where-Object { $_.iteration -ge 20 -and $_.iteration -le 50 })
+        $late = @($resourceSamples | Where-Object { $_.iteration -ge 70 })
+        $earlyHandles = ($early | Measure-Object -Property daemon_handles -Maximum).Maximum
+        $lateHandles = ($late | Measure-Object -Property daemon_handles -Maximum).Maximum
+        if ($lateHandles -gt ($earlyHandles + 8)) {
+            throw "Resource stress daemon handle count grew: $earlyHandles to $lateHandles"
+        }
+        # Retain a live process handle before terminating the daemon.
+        $lastSample = $resourceSamples[-1]
+        if ($lastSample.worker_count -ne 1) {
+            throw 'No identified warm worker available for containment check'
+        }
+        $workerProcess = [Diagnostics.Process]::GetProcessById($lastSample.worker_pid)
+        try {
+            $null = $workerProcess.Handle
+            Stop-Process -Id $daemon.Id -Force
+            $daemonExitObserved = $daemon.WaitForExit(3000)
+            if (-not $daemonExitObserved) { throw 'Daemon did not exit after termination' }
+            $workerExitObserved = $workerProcess.WaitForExit(3000)
+            if (-not $workerExitObserved) { throw 'Observed worker survived daemon termination' }
+            Assert-Cursor $expectedCursor.X $expectedCursor.Y
+            if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) {
+                throw 'Semantic overlay survived daemon termination'
+            }
+        } finally {
+            $workerProcess.Dispose()
+        }
+    } finally {
+        @{
+            planned = 100
+            completed = $resourceCompleted
+            click_count = $form.ClickCount
+            handle_growth_budget = 8
+            daemon_exit_observed = $daemonExitObserved
+            worker_exit_observed = $workerExitObserved
+            scope = 'sampled daemon metrics and identified direct worker count; final observed worker exit, not continuous leak proof'
+            samples = $resourceSamples
+        } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $resourcePath
+        Get-Content -LiteralPath $resourcePath
+    }
 } catch {
     @{
         error = $_.Exception.Message
@@ -605,6 +933,7 @@ try {
     [void][SemanticOracle]::SetCursorPos($before.X, $before.Y)
     $env:CLICKLESS_SEMANTIC_HOTKEY = $oldHotkey
     $env:CLICKLESS_SEMANTIC_TEST_INPUT = $oldFixture
+    $env:CLICKLESS_SEMANTIC_TEST_FAULT_FILE = $oldFault
     $env:CLICKLESS_SETTINGS_UI = $oldUi
     $env:LOCALAPPDATA = $oldLocal
     $env:CLICKLESS_NO_DIALOG = $oldDialog
