@@ -1,0 +1,146 @@
+name: WinGet submission preflight
+
+on:
+  pull_request:
+    paths:
+      - 'scripts/prepare_winget.py'
+      - 'scripts/test_prepare_winget.py'
+      - 'scripts/validate_winget_output.py'
+      - 'scripts/validate_winget_schema.py'
+      - '.github/workflows/winget-preflight.yml'
+  schedule:
+    - cron: '17 5 * * *'
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Published stable version without v prefix (blank means latest)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: clickless-winget-${{ github.event_name == 'pull_request' && github.ref || 'stable' }}
+  cancel-in-progress: false
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 scripts/test_prepare_winget.py
+  native-fixture:
+    if: github.event_name == 'pull_request'
+    needs: tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate synthetic manifests without claiming a real release
+        shell: pwsh
+        run: |
+          python -m pip install PyYAML==6.0.2 jsonschema==4.23.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/validate_winget_schema.py fixture --fixture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $client = (winget --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $result = winget validate --manifest fixture 2>&1
+          $code = $LASTEXITCODE
+          $result | Tee-Object -FilePath native-validation.txt
+          python scripts/validate_winget_output.py $code native-validation.txt $client
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          exit 0
+  published-release:
+    if: github.event_name != 'pull_request' && (github.event_name != 'release' || !github.event.release.prerelease)
+    needs: tests
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Discover published stable version
+        id: release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version || github.event.release.tag_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:VERSION -replace '^v',''
+          if (!$version) {
+            $tags = gh api --paginate 'repos/smresponsibilities/clickless/releases?per_page=100' --jq '.[] | select(.draft == false and .prerelease == false and .published_at != null) | .tag_name'
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $latest = @($tags | Where-Object { $_ -match '^v\d+\.\d+\.\d+$' } | Sort-Object { [version]($_.Substring(1)) } -Descending | Select-Object -First 1)
+            if ($latest.Count -eq 0) { Write-Host 'No published stable release; nothing to package'; exit 0 }
+            $version = $latest[0].Substring(1)
+          }
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid stable version' }
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - name: Generate from public stable release and validate
+        if: steps.release.outputs.version != ''
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:VERSION
+          python scripts/prepare_winget.py $version --out winget-out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $directory = "winget-out/manifests/s/smresponsibilities/clickless/$version"
+          python -m pip install PyYAML==6.0.2 jsonschema==4.23.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/validate_winget_schema.py $directory
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $client = (winget --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $result = winget validate --manifest $directory 2>&1
+          $code = $LASTEXITCODE
+          $result | Tee-Object -FilePath native-validation.txt
+          python scripts/validate_winget_output.py $code native-validation.txt $client
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          exit 0
+      - name: Install real published package and capture desktop
+        if: steps.release.outputs.version != ''
+        shell: powershell
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $evidence = Join-Path $env:RUNNER_TEMP 'clickless-winget-desktop'
+          New-Item -ItemType Directory -Force -Path $evidence | Out-Null
+          winget settings --enable LocalManifestFiles
+          if ($LASTEXITCODE -ne 0) { throw 'Local manifest setting failed' }
+          winget install --manifest "winget-out/manifests/s/smresponsibilities/clickless/$env:VERSION" --scope user --silent --accept-package-agreements --accept-source-agreements --disable-interactivity
+          if ($LASTEXITCODE -ne 0) { throw "WinGet install failed: $LASTEXITCODE" }
+          try {
+            $root = Join-Path $env:LOCALAPPDATA 'Microsoft/WinGet/Packages'
+            $dirs = @(Get-ChildItem -LiteralPath $root -Directory | Where-Object { $_.Name -like 'smresponsibilities.clickless*' })
+            $installed = @($dirs | ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Recurse -File -Filter clickless.exe })
+            if ($installed.Count -ne 1) { throw "Expected exactly one installed Clickless executable" }
+            $dir = $installed[0].DirectoryName
+            & ./scripts/capture_windows_desktop.ps1 -App clickless -InstallDir $dir -OutputDir $evidence
+          } finally {
+            winget uninstall --id smresponsibilities.clickless --exact --scope user --disable-interactivity --silent
+            if ($LASTEXITCODE -ne 0) { throw "WinGet uninstall failed: $LASTEXITCODE" }
+            if ($dir -and (Test-Path (Join-Path $dir 'clickless.exe'))) { throw 'Installed executable remains after removal' }
+          }
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.release.outputs.version != ''
+        with:
+          name: clickless-winget-desktop
+          path: ${{ runner.temp }}/clickless-winget-desktop
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        if: steps.release.outputs.version != ''
+        with:
+          name: verified-winget-manifests
+          path: winget-out/manifests
+          if-no-files-found: error

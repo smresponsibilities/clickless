@@ -32,8 +32,8 @@ cargo test --workspace --all-targets --all-features -- --skip bfs_covers_canonic
 Run the slow explorer separately when changing input, lifecycle, Settings focus, overlay ordering, config application, or cleanup. Check current test attributes before using `--ignored`:
 
 ```powershell
-cargo test -p clickless-windows --test app_explorer bfs_covers_canonical_states -- --nocapture
-cargo test -p clickless-windows --test app_explorer seeded_fuzz_reports_every_failure -- --nocapture
+cargo test -p clickless-platform --test win_app_explorer bfs_covers_canonical_states -- --nocapture
+cargo test -p clickless-platform --test win_app_explorer seeded_fuzz_reports_every_failure -- --nocapture
 ```
 
 Run cross-target check and Clippy for `x86_64-unknown-linux-gnu` and `x86_64-apple-darwin` when shared/platform code changes. Cross-compilation is not native verification.
@@ -62,7 +62,7 @@ Build fresh release binaries and use exactly one GUI instance:
 
 ```powershell
 cargo build --release -p clickless
-cargo run --release -p clickless-backend-api --example grid_bench -- --check-budget
+cargo run --release -p clickless-core --example grid_bench -- --check-budget
 ```
 
 Verify no GUI console, readable `clicklessctl`, single instance, foreground Settings reopen at top, capture-safe typing, nested grid after 2 letters, Apply/Save/Cancel, failed-save preservation, screenshot chords, and complete Quit cleanup. Record binary paths and screenshots.

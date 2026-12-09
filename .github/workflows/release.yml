@@ -1,0 +1,143 @@
+name: Release assets
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+      - '.github/workflows/distribution-prepublication.yml'
+      - '.github/workflows/ubuntu-deb.yml'
+      - 'scripts/release_candidate.py'
+      - 'scripts/test_release_candidate.py'
+      - 'scripts/prepare_prepublication.py'
+      - 'scripts/build_ubuntu_deb.py'
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: clickless-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Test candidate integrity checks
+        run: python3 scripts/test_release_candidate.py
+      - name: Validate version and tagged commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os, re, tomllib
+          from pathlib import Path
+          version = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"]["version"]
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+              raise SystemExit("Expected stable semantic version")
+          if os.environ["GITHUB_REF_TYPE"] == "tag" and os.environ["GITHUB_REF_NAME"] != "v" + version:
+              raise SystemExit("Tag does not match workspace version")
+          PY
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          fi
+
+  tested-builds:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    needs: validate
+    uses: ./.github/workflows/ci.yml
+
+  assemble:
+    needs: tested-builds
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: clickless-release-Windows
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: clickless-release-Linux
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: clickless-macos-universal
+          path: macos
+      - name: Verify exact package set and generate checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd macos && sha256sum -c Clickless-macos.zip.sha256)
+          cp macos/Clickless-macos.zip dist/
+          cd dist
+          test "$(find . -maxdepth 1 -type f | wc -l)" -eq 3
+          for f in Clickless-windows-x64.zip Clickless-linux-x64.tar.gz Clickless-macos.zip; do
+            test -s "$f"
+          done
+          sha256sum Clickless-windows-x64.zip Clickless-linux-x64.tar.gz Clickless-macos.zip > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clickless-release-candidate
+          path: dist/*
+          if-no-files-found: error
+
+  installed-packages:
+    needs: assemble
+    uses: ./.github/workflows/distribution-prepublication.yml
+    with:
+      candidate: true
+
+  ubuntu-deb:
+    needs: assemble
+    uses: ./.github/workflows/ubuntu-deb.yml
+
+  draft-release:
+    if: github.ref_type == 'tag' && github.event_name == 'push'
+    needs: [assemble, installed-packages, ubuntu-deb]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: clickless-release-candidate
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: clickless-ubuntu-deb-release
+          path: deb
+      - name: Create draft release without overwriting an existing release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release_candidate.py dist
+          (cd deb && sha256sum -c *.sha256)
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+            --title "Clickless $TAG" \
+            --notes "Release candidate. Windows portable x64, Linux x64 (experimental X11 backend), and ad-hoc-signed macOS universal app (not notarized). Native input/permission tests required before publishing. Verify archives using SHA256SUMS.txt." \
+            dist/Clickless-windows-x64.zip dist/Clickless-linux-x64.tar.gz dist/Clickless-macos.zip dist/SHA256SUMS.txt deb/*.deb deb/*.sha256
+      - name: Read back exact unpublished draft assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: python3 scripts/release_candidate.py dist --deb deb --repo "$GITHUB_REPOSITORY" --tag "$TAG" --report draft-evidence.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clickless-draft-readback
+          path: draft-evidence.json
+          if-no-files-found: error

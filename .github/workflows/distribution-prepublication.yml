@@ -1,0 +1,197 @@
+name: Prepublication installed-package validation
+on:
+  workflow_call:
+    inputs:
+      candidate:
+        required: true
+        type: boolean
+  workflow_dispatch:
+    inputs:
+      source_run:
+        description: Completed successful first-party ci run ID
+        required: true
+        type: string
+      source_sha:
+        description: Exact source CI commit SHA
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: prepublication-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  installed:
+    # The release workflow passes the exact assembled artifact; manual mode accepts an explicit CI run.
+    if: inputs.candidate == true || github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            archive: Clickless-windows-x64.zip
+          - os: ubuntu-24.04
+            archive: Clickless-linux-x64.tar.gz
+          - os: macos-latest
+            archive: Clickless-macos.zip
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_ANALYTICS: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        if: inputs.candidate == true
+        with:
+          name: clickless-release-candidate
+          path: exact-candidate
+      - name: Verify same-run release archive and generate local-only recipe
+        if: inputs.candidate == true
+        shell: bash
+        env:
+          ARCHIVE: ${{ matrix.archive }}
+        run: python scripts/prepare_prepublication.py --candidate-dir exact-candidate --sha "$GITHUB_SHA" --archive "$ARCHIVE" --out prepub/archives
+      - name: Verify real source CI artifact and generate local-only recipe
+        if: inputs.candidate != true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN: ${{ inputs.source_run }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          ARCHIVE: ${{ matrix.archive }}
+        run: |
+          python scripts/prepare_prepublication.py --run "$SOURCE_RUN" --sha "$SOURCE_SHA" --archive "$ARCHIVE" --out prepub/archives
+      - name: Install Linux runtime and private desktop dependencies
+        if: runner.os == 'Linux'
+        run: |
+          bash scripts/install_ci_linux_desktop_deps.sh
+          test -x /home/linuxbrew/.linuxbrew/bin/brew
+          echo /home/linuxbrew/.linuxbrew/bin >> "$GITHUB_PATH"
+      - name: Install real archive via Homebrew and capture native evidence
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/prepub-desktop"
+          mkdir -p "$evidence"
+          root="$PWD/prepub/local-packages/homebrew"
+          python scripts/serve_prepublication.py prepub/archives > "$evidence/http.log" 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          for i in $(seq 1 30); do
+            if curl -fsS -I http://127.0.0.1:8765/${{ matrix.archive }} >/dev/null; then break; fi
+            sleep 1
+          done
+          curl -fsS -I http://127.0.0.1:8765/${{ matrix.archive }} >/dev/null
+          git -C "$root" init -q
+          git -C "$root" add .
+          git -C "$root" -c user.name=CI -c user.email=ci@example.invalid commit -qm "Isolated prepublication tap"
+          brew tap clickless-ci/prepublication "$root"
+          if [ "$RUNNER_OS" = Linux ]; then
+            kind=formula
+            package=clickless-ci/prepublication/clickless-linux
+          else
+            kind=cask
+            package=clickless-ci/prepublication/clickless
+          fi
+          trap 'brew uninstall "--$kind" "$package" || true; kill "$server" 2>/dev/null || true' EXIT
+          if brew help trust >/dev/null 2>&1; then brew trust "--$kind" "$package"; fi
+          brew install "--$kind" "$package"
+          if [ "$kind" = formula ]; then
+            brew test "$package"
+            bin="$(brew --prefix "$package")/bin"
+            for name in clickless clicklessctl clickless-settings; do
+              test -x "$bin/$name"
+              ldd "$bin/$name" > "$evidence/$name.ldd" 2>&1
+              if grep -q 'not found' "$evidence/$name.ldd"; then cat "$evidence/$name.ldd"; exit 1; fi
+            done
+            bash scripts/ci_package_linux_desktop.sh "$bin" "$evidence"
+          else
+            bin=/Applications/Clickless.app/Contents/MacOS
+            codesign --verify --deep --strict /Applications/Clickless.app
+            for name in Clickless clicklessctl clickless-settings; do
+              lipo "$bin/$name" -verify_arch arm64 x86_64
+            done
+            python -m venv "$RUNNER_TEMP/prepub-venv"
+            "$RUNNER_TEMP/prepub-venv/bin/pip" install Pillow==12.0.0
+            "$RUNNER_TEMP/prepub-venv/bin/python" scripts/capture_unix_desktop.py --app clickless --bin-dir "$bin" --out "$evidence" --allow-unavailable-macos
+          fi
+          version=$(python -c 'import json; print(json.load(open("prepub/source-evidence.json"))["version"])')
+          test "$("$bin/clicklessctl" --version)" = "clickless $version"
+          brew uninstall "--$kind" "$package"
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          if [ "$kind" = cask ]; then test ! -e /Applications/Clickless.app; fi
+          for name in clickless clicklessctl clickless-settings; do test ! -e "$(brew --prefix)/bin/$name"; done
+          python - "$evidence/desktop-evidence.json" <<'PY'
+          import json, sys
+          report = json.load(open(sys.argv[1]))
+          if report["status"] != "passed":
+              raise SystemExit("Native desktop NOT certified: " + str(report))
+          PY
+      - name: Install real archive via Scoop and capture native evidence
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $evidence = Join-Path $env:RUNNER_TEMP 'prepub-desktop'
+          New-Item -ItemType Directory -Force $evidence | Out-Null
+          $env:SCOOP = Join-Path $env:RUNNER_TEMP 'prepub-scoop'
+          $installer = Join-Path $env:RUNNER_TEMP 'scoop-install.ps1'
+          Invoke-WebRequest 'https://raw.githubusercontent.com/ScoopInstaller/Install/e983215f03f87e63e341337fe106fb5fc9c35bd1/install.ps1' -OutFile $installer
+          & $installer -ScoopDir $env:SCOOP -RunAsAdmin
+          if ($LASTEXITCODE -ne 0) { throw 'Scoop bootstrap failed' }
+          $scoop = Join-Path $env:SCOOP 'apps/scoop/current/bin/scoop.ps1'
+          $runtime = Join-Path $env:RUNNER_TEMP 'WindowsAppRuntimeInstall-x64.exe'
+          Invoke-WebRequest 'https://aka.ms/windowsappsdk/2.0/latest/windowsappruntimeinstall-x64.exe' -OutFile $runtime
+          $sig = Get-AuthenticodeSignature -LiteralPath $runtime
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Microsoft Corporation') { throw 'Invalid Windows App SDK signature' }
+          $p = Start-Process -FilePath $runtime -ArgumentList '--quiet' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Windows App SDK install failed: $($p.ExitCode)" }
+          $server = Start-Process -FilePath python -ArgumentList @('scripts/serve_prepublication.py','prepub/archives') -PassThru -RedirectStandardOutput "$evidence/http-out.txt" -RedirectStandardError "$evidence/http-err.txt"
+          try {
+            $ready = $false
+            for ($i = 0; $i -lt 30; $i++) {
+              try { $r = Invoke-WebRequest 'http://127.0.0.1:8765/Clickless-windows-x64.zip' -Method Head; if ($r.StatusCode -eq 200) { $ready = $true; break } } catch { Start-Sleep -Seconds 1 }
+            }
+            if (!$ready) { throw 'Local archive server not ready' }
+            & $scoop install (Resolve-Path prepub/local-packages/scoop/bucket/clickless.json).Path
+            if ($LASTEXITCODE -ne 0) { throw 'Scoop package install failed' }
+            $version = (Get-Content prepub/source-evidence.json -Raw | ConvertFrom-Json).version
+            $bin = Join-Path $env:SCOOP "apps/clickless/$version"
+            foreach ($name in @('clickless','clicklessctl','clickless-settings')) {
+              if (!(Test-Path "$bin/$name.exe" -PathType Leaf)) { throw "Missing installed $name" }
+              if (!(Test-Path "$env:SCOOP/shims/$name.exe" -PathType Leaf)) { throw "Missing shim $name" }
+            }
+            $actual = (& "$bin/clicklessctl.exe" --version | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0 -or $actual -ne "clickless $version") { throw "Incorrect version: $actual" }
+            & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/capture_windows_desktop.ps1 -App clickless -InstallDir $bin -OutputDir $evidence
+            if ($LASTEXITCODE -ne 0) { throw 'Installed desktop verification failed' }
+          } finally {
+            try {
+              if (Test-Path "$env:SCOOP/apps/clickless/current") {
+                & $scoop uninstall clickless
+                if ($LASTEXITCODE -ne 0) { throw 'Scoop uninstall failed' }
+              }
+            } finally { if (!$server.HasExited) { Stop-Process -Id $server.Id -Force } }
+          }
+          if (Test-Path "$env:SCOOP/apps/clickless/current") { throw 'Scoop installation remains' }
+          foreach ($name in @('clickless','clicklessctl','clickless-settings')) {
+            if (Test-Path "$env:SCOOP/shims/$name.exe") { throw "Scoop shim remains: $name" }
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: prepublication-evidence-${{ runner.os }}
+          path: |
+            prepub/source-evidence.json
+            ${{ runner.temp }}/prepub-desktop/
+          if-no-files-found: warn
