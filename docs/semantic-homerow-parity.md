@@ -23,3 +23,7 @@ The owner expanded scope to all six features. Keep the Windows move-only P0 cand
 ## Evidence requirements
 
 Use fixed task rubric, 20 repeats, 100-cycle stress, actual cursor/click/scroll counters, matched physical hardware for any competitor latency comparison. Run full existing regression suite and new tests, retain exact-head screenshots and logs. Keep tickets open until native integration and acceptance pass. First core tests are authored, not yet executed (local Rust unavailable); no native functionality claimed from them. No merge or release authorized.
+
+## #16 first native click implementation
+
+Each activation begins move-only. Enter while labels are ready toggles an explicitly displayed click mode; Enter again returns to move. Selection still requires visible badge, current generation, hide acknowledgement, worker verification, daemon-side scope, deadline and no held modifiers. For click, move to the verified point, recheck native scope/point, then use a Windows SendInput pair only if cursor is still exact and no physical button/modifier is held. A partial down-only delivery attempts release only, reports uncertainty, and never retries the click. Other backends fail closed. Added capture/renderer/default-backend unit regressions. Native click counter, stale-hover geometry, physical acceptance, documentation in settings and exact-head compilation remain outstanding. The worker still has no input authority. See Microsoft SendInput documentation linked above.

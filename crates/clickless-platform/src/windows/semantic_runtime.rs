@@ -9,7 +9,7 @@ use clickless_core::hints::Outcome;
 use clickless_core::hints::key_ownership::{KeyOwnership, Owner, PhysicalKeyId};
 use clickless_core::hints::lifecycle::{Controller, Request, Scope};
 use clickless_core::hints::presentation::{
-    SemanticFrame, SemanticStatus, semantic_frame, status_frame,
+    SemanticFrame, SemanticStatus, semantic_frame_with_click, status_frame,
 };
 use clickless_core::hints::snapshot::{DiscoverySnapshot, PointOrigin, SelectionToken};
 use std::collections::VecDeque;
@@ -30,6 +30,7 @@ fn activation_vk(hotkey: SemanticHotkey) -> u32 {
 }
 const ESC: u32 = 0x1b;
 const BACKSPACE: u32 = 0x08;
+const ENTER: u32 = 0x0d;
 const QUEUE_CAP: usize = 16;
 const IPC_BUDGET: Duration = Duration::from_millis(500);
 const SESSION_BUDGET: Duration = Duration::from_secs(20);
@@ -39,6 +40,7 @@ enum Intent {
     Activate,
     Letter(char),
     Backspace,
+    ToggleClick,
 }
 
 fn label(vk: u32) -> Option<char> {
@@ -133,7 +135,7 @@ impl Capture {
             && !modifiers_held;
         let semantic_key = self.active
             && (key.vk == self.activation
-                || matches!(key.vk, ESC | BACKSPACE)
+                || matches!(key.vk, ESC | BACKSPACE | ENTER)
                 || label(key.vk).is_some());
         let owner = if activation || semantic_key {
             Owner::Captured
@@ -162,6 +164,8 @@ impl Capture {
         } else {
             let intent = if key.vk == BACKSPACE {
                 Intent::Backspace
+            } else if key.vk == ENTER {
+                Intent::ToggleClick
             } else if let Some(letter) = label(key.vk) {
                 Intent::Letter(letter)
             } else {
@@ -283,6 +287,7 @@ struct Session {
     discovery_until: Instant,
     last_check: Instant,
     verify_until: Option<Instant>,
+    click_armed: bool,
 }
 
 pub(super) struct Runtime {
@@ -648,6 +653,7 @@ impl Runtime {
             discovery_until: until,
             last_check: started,
             verify_until: None,
+            click_armed: false,
         });
         sent.map_err(|_| "Semantic discovery unavailable".to_string())?;
         #[cfg(feature = "test-fixture-target")]
@@ -663,7 +669,13 @@ impl Runtime {
             .snapshot()
             .ok_or("No active semantic snapshot")?;
         let monitors: Vec<_> = snapshot.monitors().iter().map(|m| m.bounds).collect();
-        let frame = semantic_frame(self.controller.visible(), &monitors, snapshot.truncated())?;
+        let click = self.session.as_ref().ok_or("No semantic session")?.click_armed;
+        let frame = semantic_frame_with_click(
+            self.controller.visible(),
+            &monitors,
+            snapshot.truncated(),
+            click,
+        )?;
         self.show(&frame)?;
         self.session
             .as_mut()
@@ -686,6 +698,10 @@ impl Runtime {
             Intent::Letter(key) => self.controller.press(key, scope, now),
             Intent::Backspace => self.controller.backspace(scope, now),
             Intent::Activate => return Err("Unexpected semantic activation".into()),
+            Intent::ToggleClick => {
+                session.click_armed = !session.click_armed;
+                return self.redraw();
+            }
         };
         match outcome {
             Outcome::Pending | Outcome::NoMatch => self.redraw(),
@@ -836,9 +852,17 @@ impl Runtime {
                 {
                     return Err("Semantic point expired or interrupted before output".into());
                 }
-                // Exactly one existing absolute pointer move. No click,
-                // invocation, inferred center, retry or automatic next mode.
+                let click = session.click_armed;
+                // Move-only remains the default. A separately displayed and
+                // explicitly armed click is allowed only for this generation.
                 out.move_abs_physical(point.0, point.1)?;
+                if click {
+                    let fresh = self.watch.checked_point(&session.local, token)?;
+                    if fresh != point || Instant::now() >= until {
+                        return Err("Semantic click interrupted after move".into());
+                    }
+                    out.click_verified_physical(point.0, point.1)?;
+                }
                 self.stop();
                 Ok(())
             }
@@ -1170,6 +1194,35 @@ mod tests {
             Some(true)
         );
         assert!(capture.active);
+    }
+
+    #[test]
+    fn enter_is_explicit_click_intent_only_during_ready_capture() {
+        let mut capture = Capture::new(ACTIVATION);
+        assert_eq!(
+            capture.key(key(ENTER, true, false), true, true, false),
+            None
+        );
+        capture.key(key(ENTER, false, false), true, true, false);
+        capture.key(key(ACTIVATION, true, false), true, true, false);
+        capture.key(key(ACTIVATION, false, false), true, false, false);
+        capture.queue.clear();
+        capture.ready = true;
+        assert_eq!(
+            capture.key(key(ENTER, true, false), true, false, false),
+            Some(true)
+        );
+        assert_eq!(
+            capture.key(key(ENTER, true, false), true, false, false),
+            Some(true)
+        );
+        assert_eq!(capture.queue.pop_front(), Some(Intent::ToggleClick));
+        assert!(capture.queue.is_empty());
+        assert_eq!(
+            capture.key(key(ENTER, false, false), true, false, false),
+            Some(true)
+        );
+        assert!(capture.owners.is_empty());
     }
 
     #[test]

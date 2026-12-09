@@ -46,6 +46,11 @@ pub trait OutputBackend {
     fn move_abs_physical(&mut self, _x: i32, _y: i32) -> Result<(), String> {
         Err("Physical pointer output unavailable".into())
     }
+    /// Explicit semantic click at an already positioned, independently
+    /// verified physical point. No legacy fallback or automatic retry.
+    fn click_verified_physical(&mut self, _x: i32, _y: i32) -> Result<(), String> {
+        Err("Verified physical click unavailable".into())
+    }
     fn button(&mut self, b: Button, d: Dir) -> Result<(), String>;
     fn click(&mut self, b: Button) -> Result<(), String> {
         self.button(b, Dir::Down)?;
@@ -65,6 +70,10 @@ impl<T: OutputBackend + ?Sized> OutputBackend for Box<T> {
 
     fn move_abs_physical(&mut self, x: i32, y: i32) -> Result<(), String> {
         (**self).move_abs_physical(x, y)
+    }
+
+    fn click_verified_physical(&mut self, x: i32, y: i32) -> Result<(), String> {
+        (**self).click_verified_physical(x, y)
     }
 
     fn button(&mut self, b: Button, d: Dir) -> Result<(), String> {
@@ -145,6 +154,7 @@ mod tests {
     fn physical_move_fails_closed_on_legacy_backend() {
         let mut backend: Box<dyn OutputBackend> = Box::new(MockBackend::new());
         assert!(backend.move_abs_physical(-10, 20).is_err());
+        assert!(backend.click_verified_physical(-10, 20).is_err());
     }
 
     #[test]

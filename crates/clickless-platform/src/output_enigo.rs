@@ -81,6 +81,50 @@ impl OutputBackend for EnigoAdapter {
         Ok(())
     }
 
+    #[cfg(all(windows, feature = "semantic-hints"))]
+    fn click_verified_physical(&mut self, x: i32, y: i32) -> Result<(), String> {
+        use windows_sys::Win32::Foundation::POINT;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            GetAsyncKeyState, INPUT, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+            SendInput,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+        let mut point = POINT::default();
+        if unsafe { GetCursorPos(&mut point) } == 0
+            || (point.x, point.y) != (x, y)
+            || [1, 2, 4, 5, 6, 0x10, 0x11, 0x12, 0x5b, 0x5c]
+                .iter()
+                .any(|vk| unsafe { GetAsyncKeyState(*vk) } < 0)
+        {
+            return Err("Verified click interrupted before injection".into());
+        }
+        let make = |flags| {
+            let mut input = INPUT {
+                r#type: INPUT_MOUSE,
+                ..Default::default()
+            };
+            input.Anonymous.mi.dwFlags = flags;
+            input
+        };
+        let pair = [make(MOUSEEVENTF_LEFTDOWN), make(MOUSEEVENTF_LEFTUP)];
+        let size = std::mem::size_of::<INPUT>() as i32;
+        let sent = unsafe { SendInput(2, pair.as_ptr(), size) };
+        if sent == 2 {
+            return Ok(());
+        }
+        // Only release a down event known to have been inserted. Never
+        // retry a click or substitute another action after partial delivery.
+        if sent == 1 {
+            let released = unsafe { SendInput(1, &pair[1], size) };
+            if released != 1 {
+                return Err("Semantic click partial delivery; release unconfirmed".into());
+            }
+            return Err("Semantic click partial delivery; release attempted successfully".into());
+        }
+        Err("Semantic click delivery failed".into())
+    }
+
     fn button(&mut self, b: Button, d: Dir) -> Result<(), String> {
         self.enigo
             .button(map_button(b), map_dir(d))
