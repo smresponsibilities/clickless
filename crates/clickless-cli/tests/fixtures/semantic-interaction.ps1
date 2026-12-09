@@ -537,6 +537,48 @@ try {
         } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $benchmarkPath
         Get-Content -LiteralPath $benchmarkPath
     }
+
+    # Complete the bounded 1,024-event own-hook sample set with benign
+    # marked F12 key pairs in this WinForms window (not a browser).
+    # Semantic activation/selection/abort samples are already included.
+    # No key identities or individual durations are written to disk.
+    $position = [SemanticOracle]::Cursor()
+    for ($batch = 0; $batch -lt 60; $batch++) {
+        for ($key = 0; $key -lt 10; $key++) {
+            [SemanticOracle]::Key($form.Handle, 0x7b, $nonce)
+        }
+        Pump 20
+    }
+    $hookLog = Join-Path $isolatedLocal 'clickless\clickless.log'
+    Until 'bounded hook metrics published outside callback' 3000 {
+        (Test-Path -LiteralPath $hookLog) -and
+        [bool](Select-String -LiteralPath $hookLog -Pattern 'semantic hook metrics: n=1024')
+    }
+    Assert-Foreground
+    Assert-Cursor $position.X $position.Y
+    if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) {
+        throw 'Ordinary hook benchmark activated semantic overlay'
+    }
+    $line = (Select-String -LiteralPath $hookLog -Pattern 'semantic hook metrics: n=1024' | Select-Object -Last 1).Line
+    if ($line -notmatch 'consumed=(\d+) passthrough=(\d+) p50_ns=(\d+) p95_ns=(\d+) p99_ns=(\d+) max_ns=(\d+)') {
+        throw 'Malformed hook metrics'
+    }
+    $hookResult = @{
+        n = 1024
+        consumed = [int]$Matches[1]
+        passthrough = [int]$Matches[2]
+        p50_ns = [long]$Matches[3]
+        p95_ns = [long]$Matches[4]
+        p99_ns = [long]$Matches[5]
+        max_ns = [long]$Matches[6]
+        meets_1ms_p99_goal = ([long]$Matches[5] -lt 1000000)
+        scope = 'Own callback processing for marked synthetic fixture events; excludes chained hooks'
+    }
+    if ($hookResult.consumed -lt 1 -or $hookResult.passthrough -lt 1) {
+        throw 'Hook sample must include both consumed and passthrough events'
+    }
+    $hookResult | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'hook-metrics.json')
+    Write-Host $line
 } catch {
     @{
         error = $_.Exception.Message

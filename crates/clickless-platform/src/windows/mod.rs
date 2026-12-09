@@ -704,6 +704,58 @@ pub fn run_event_loop<O: OutputBackend + Send + 'static>(
         }
     }
 
+    // Return only our own suppression decision. Chained hooks run after
+    // this function, outside our fixture-only timing interval.
+    fn process_keyboard_event(
+        state: &mut WindowsHookState,
+        kbd: KBDLLHOOKSTRUCT,
+        w_param: WPARAM,
+    ) -> bool {
+        let settings_focused = state
+            .settings_window
+            .as_ref()
+            .is_some_and(|window| window.has_focus());
+        let is_down = w_param as u32 == WM_KEYDOWN || w_param as u32 == WM_SYSKEYDOWN;
+        let is_up = w_param as u32 == WM_KEYUP || w_param as u32 == WM_SYSKEYUP;
+        #[cfg(feature = "semantic-hints")]
+        if (is_down || is_up)
+            && let Some(runtime) = state.semantic.as_mut()
+        {
+            let allowed = !settings_focused
+                && state.error.is_none()
+                && !state.hook.sm().is_paused()
+                && !state.hook.sm().is_leader_armed()
+                && state.hook.sm().layer() == clickless_core::Layer::Initial
+                && !state.home_window.as_ref().is_some_and(|w| w.has_focus())
+                && !state
+                    .practice_window
+                    .as_ref()
+                    .is_some_and(|w| w.has_focus());
+            if let Some(consumed) = runtime.key(kbd, is_down, allowed) {
+                return consumed;
+            }
+        }
+        if settings_focused {
+            return false;
+        }
+        if (is_down || is_up) && state.error.is_none() {
+            let now_ms = state.start_time.elapsed().as_millis() as u64;
+            match state.hook.process_key(kbd.vkCode, is_down, now_ms) {
+                // Suppress only what the engine consumed; every other
+                // key reaches the focused application unchanged.
+                Ok(outcome) if outcome.consumed => {
+                    if kbd.vkCode == 0x14 {
+                        clear_capslock_toggle();
+                    }
+                    return true;
+                }
+                Ok(_) => {}
+                Err(e) => state.fail(e),
+            }
+        }
+        false
+    }
+
     unsafe extern "system" fn low_level_keyboard_proc(
         n_code: i32,
         w_param: WPARAM,
@@ -713,52 +765,21 @@ pub fn run_event_loop<O: OutputBackend + Send + 'static>(
             let state_ptr = HOOK_PTR.load(Ordering::SeqCst);
             if !state_ptr.is_null() {
                 let state = unsafe { &mut *state_ptr };
-                let settings_focused = state
-                    .settings_window
-                    .as_ref()
-                    .is_some_and(|window| window.has_focus());
                 let kbd = unsafe { *(l_param as *const KBDLLHOOKSTRUCT) };
-                let is_down = w_param as u32 == WM_KEYDOWN || w_param as u32 == WM_SYSKEYDOWN;
-                let is_up = w_param as u32 == WM_KEYUP || w_param as u32 == WM_SYSKEYUP;
-                #[cfg(feature = "semantic-hints")]
-                if (is_down || is_up)
+                #[cfg(all(feature = "semantic-hints", feature = "test-fixture-target"))]
+                let timing = state
+                    .semantic
+                    .as_ref()
+                    .and_then(|runtime| runtime.fixture_hook_start(&kbd));
+                let consumed = process_keyboard_event(state, kbd, w_param);
+                #[cfg(all(feature = "semantic-hints", feature = "test-fixture-target"))]
+                if let Some(started) = timing
                     && let Some(runtime) = state.semantic.as_mut()
                 {
-                    let allowed = !settings_focused
-                        && state.error.is_none()
-                        && !state.hook.sm().is_paused()
-                        && !state.hook.sm().is_leader_armed()
-                        && state.hook.sm().layer() == clickless_core::Layer::Initial
-                        && !state.home_window.as_ref().is_some_and(|w| w.has_focus())
-                        && !state
-                            .practice_window
-                            .as_ref()
-                            .is_some_and(|w| w.has_focus());
-                    if let Some(consumed) = runtime.key(kbd, is_down, allowed) {
-                        return if consumed {
-                            1
-                        } else {
-                            unsafe { CallNextHookEx(null_mut(), n_code, w_param, l_param) }
-                        };
-                    }
+                    runtime.fixture_hook_sample(started, consumed);
                 }
-                if settings_focused {
-                    return unsafe { CallNextHookEx(null_mut(), n_code, w_param, l_param) };
-                }
-                if (is_down || is_up) && state.error.is_none() {
-                    let now_ms = state.start_time.elapsed().as_millis() as u64;
-                    match state.hook.process_key(kbd.vkCode, is_down, now_ms) {
-                        // Suppress only what the engine consumed; every other
-                        // key reaches the focused application unchanged.
-                        Ok(outcome) if outcome.consumed => {
-                            if kbd.vkCode == 0x14 {
-                                clear_capslock_toggle();
-                            }
-                            return 1;
-                        }
-                        Ok(_) => {}
-                        Err(e) => state.fail(e),
-                    }
+                if consumed {
+                    return 1;
                 }
             }
         }

@@ -190,6 +190,12 @@ pub(super) struct Runtime {
     activation_stamp: Option<(usize, u64)>,
     #[cfg(feature = "test-fixture-target")]
     fixture_input: Option<(usize, usize)>,
+    #[cfg(feature = "test-fixture-target")]
+    hook_samples: Vec<u64>,
+    #[cfg(feature = "test-fixture-target")]
+    hook_consumed: usize,
+    #[cfg(feature = "test-fixture-target")]
+    hook_reported: bool,
 }
 
 impl Runtime {
@@ -217,6 +223,12 @@ impl Runtime {
             activation_stamp: None,
             #[cfg(feature = "test-fixture-target")]
             fixture_input,
+            #[cfg(feature = "test-fixture-target")]
+            hook_samples: Vec::with_capacity(1024),
+            #[cfg(feature = "test-fixture-target")]
+            hook_consumed: 0,
+            #[cfg(feature = "test-fixture-target")]
+            hook_reported: false,
         }))
     }
 
@@ -264,6 +276,51 @@ impl Runtime {
             }
         }
         outcome
+    }
+
+    #[cfg(feature = "test-fixture-target")]
+    pub(super) fn fixture_hook_start(&self, key: &KBDLLHOOKSTRUCT) -> Option<Instant> {
+        if self.hook_samples.len() == 1024 {
+            return None;
+        }
+        self.fixture_input
+            .filter(|(hwnd, nonce)| {
+                key.flags & 0x12 == 0x10
+                    && key.dwExtraInfo == *nonce
+                    && unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }
+                        as usize
+                        == *hwnd
+            })
+            .map(|_| Instant::now())
+    }
+
+    #[cfg(feature = "test-fixture-target")]
+    pub(super) fn fixture_hook_sample(&mut self, started: Instant, consumed: bool) {
+        if self.hook_samples.len() < 1024 {
+            self.hook_samples.push(
+                u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            );
+            self.hook_consumed += usize::from(consumed);
+        }
+    }
+
+    #[cfg(feature = "test-fixture-target")]
+    fn report_hook_samples(&mut self) {
+        if self.hook_reported || self.hook_samples.len() != 1024 {
+            return;
+        }
+        self.hook_reported = true;
+        self.hook_samples.sort_unstable();
+        let samples = &self.hook_samples;
+        crate::gui_error::log_event(&format!(
+            "semantic hook metrics: n=1024 consumed={} passthrough={} p50_ns={} p95_ns={} p99_ns={} max_ns={}",
+            self.hook_consumed,
+            1024 - self.hook_consumed,
+            samples[511],
+            samples[972],
+            samples[1013],
+            samples[1023]
+        ));
     }
 
     pub(super) fn request_cancel(&mut self) {
@@ -687,6 +744,8 @@ impl Runtime {
     }
 
     pub(super) fn pump(&mut self, clock: Instant, allowed: bool, out: &mut impl OutputBackend) {
+        #[cfg(feature = "test-fixture-target")]
+        self.report_hook_samples();
         if let Err(error) = self.pump_inner(clock, allowed, out) {
             self.stop();
             crate::gui_error::log_event(&format!("semantic session cancelled: {error}"));
