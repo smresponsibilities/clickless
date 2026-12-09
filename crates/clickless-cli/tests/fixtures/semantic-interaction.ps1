@@ -583,8 +583,14 @@ try {
         meets_1ms_p99_goal = ([long]$Matches[5] -lt 1000000)
         scope = 'Own callback processing for marked synthetic fixture events; excludes chained hooks'
     }
-    if ($hookResult.consumed -lt 1 -or $hookResult.passthrough -lt 1) {
-        throw 'Hook sample must include both consumed and passthrough events'
+    if ($hookResult.consumed -lt 1 -or $hookResult.passthrough -lt 1 -or
+        ($hookResult.consumed + $hookResult.passthrough) -ne $hookResult.n) {
+        throw 'Hook sample accounting must include both event categories and exactly 1024 events'
+    }
+    if ($hookResult.p50_ns -gt $hookResult.p95_ns -or
+        $hookResult.p95_ns -gt $hookResult.p99_ns -or
+        $hookResult.p99_ns -gt $hookResult.max_ns) {
+        throw 'Hook latency percentiles are inconsistent'
     }
     $hookResult | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'hook-metrics.json')
     Write-Host $line
