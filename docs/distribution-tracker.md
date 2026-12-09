@@ -1,6 +1,6 @@
 # Distribution tracker
 
-Snapshot: 2026-12-08 IST. Historical research sections retain their original dates. Refresh live state before taking action.
+Snapshot: 2026-12-08 IST; branch/status refresh 2026-12-10 UTC. Historical research sections retain their original dates. Refresh live state before taking action.
 
 ## Already submitted — monitor, never duplicate
 
@@ -107,3 +107,34 @@ Repeat competitor-link discovery across exact domain, canonical repository and k
 4. Use truthful, concise descriptions; disclose project affiliation, distinguish experimental Linux/macOS from primary Windows backend, and distinguish public downloads from source builds.
 5. Submit at most one new listing per target, only when compliant. If permission fails, record the branch, commit, diff, compare link, copyable title/body and blocker. Owner can submit manually.
 6. Report actionable changes with direct links, exact SHA, tests actually observed, remaining blockers and counts separated into opened PRs, issues and prepared branches. Do not manufacture activity or report zero-change checks as new submissions.
+
+## Platform expansion backlog
+
+Recorded 2026-12-08 IST. This is an ordered work queue, not a list of accepted packages. Recheck live PRs, upstream eligibility and release availability before acting. Do not widen release scope or delay already-ready releases merely to finish all rows.
+
+### Existing work — merged 2026-12-09
+
+- [#11](https://github.com/smresponsibilities/clickless/pull/11), head `a266830b44053062ed94aaaca6e4b1bba6d01a81`: prepublication real Windows Scoop, Linux Homebrew and macOS Homebrew installation, native settings screenshot and uninstall all passed in [run 48091464782](https://github.com/smresponsibilities/clickless/actions/runs/48091464782). [Distribution checks](https://github.com/smresponsibilities/clickless/actions/runs/48091464464) passed. MERGED into main by the owner on 2026-12-09. Public v0.1.3 publication and catalog submissions remain distinct.
+- [#12](https://github.com/smresponsibilities/clickless/pull/12), the Ubuntu 24.04 amd64 .deb draft stacked on #11, MERGED into main by the owner on 2026-12-09. Do not create another .deb PR. Post-merge follow-up commit `0fca789549a74ce8a649049fd7af328e3add414a` ("Add native Ubuntu deb installation candidate": `.github/workflows/ubuntu-deb.yml`, `docs/ubuntu-deb.md`, `scripts/build_ubuntu_deb.py`) is preserved on local backup refs `backup/ci-ubuntu-deb-candidate` and `backup/ci-distribution-candidates` and in the bundle `clickless-divergent-branch-backup-20261210.bundle`; it is not on main. Promote it only through a fresh branch off current main with owner approval.
+
+### Ordered additional channels
+
+| Batch | Target | Acceptance and implementation gate |
+|---|---|---|
+| 1 | Ubuntu/Debian .deb | Finish existing draft. Ubuntu 24.04 amd64 clean-container apt install of declared dependencies, native desktop screenshot, purge, version and ABI checks. Debian releases require separately verified compatibility; do not claim Ubuntu 22.04 or Debian support from GLIBC 2.39. |
+| 2 | [Chocolatey](https://docs.chocolatey.org/en-us/create/create-packages/) | Free community package eligibility; exact public Windows archive and checksums, noninteractive install/uninstall/upgrade, native screenshot; verify moderation and dependencies. Assess [Chocolatey AU](https://github.com/chocolatey-community/chocolatey-au) only after initial acceptance. |
+| 3 | [AUR binary package](https://wiki.archlinux.org/title/AUR_submission_guidelines) | Check package name/ownership and existing drafts; PKGBUILD + .SRCINFO, checksums, non-root makepkg, namcap, clean Arch installation and GUI test; verify upstream submission/account rules. |
+| 4 | [Pacstall](https://github.com/pacstall/pacstall) and [AM/AppMan](https://am.osowoso.org/) | Verify official intake, supported archive type, metadata and update conventions; no package if incompatible. Actual install/uninstall in supported Linux environment; avoid duplicated or misrepresented listings. |
+| 5 | [Open Build Service](https://build.opensuse.org/) | Investigate free project eligibility and supported target distributions, repository hosting and account requirements; build independent Ubuntu/Debian, Fedora and openSUSE packages with native acceptance per target. Never assume hosted packages or permission. |
+| 6 | [AppImage](https://docs.appimage.org/) and Fedora/openSUSE RPM | Portable artifact plus genuine native package; test dependencies, ABI baseline, desktop entry/icon, FUSE/extraction fallback for AppImage; RPM install/upgrade/removal and rpmlint on target distro. No unsupported cross-distro claims. |
+| 7 | Additional CPU architectures | Test actual arm64 Linux, x86-64/arm64 macOS and Windows architectures as appropriate. Build, inspect architecture, install and run on real target or explicitly qualified emulation. |
+| 8 | [Flathub](https://docs.flathub.org/docs/for-app-authors/submission/) and [Snap](https://snapcraft.io/docs) | Assess sandbox and desktop integration first. No broad permission escalation or classic confinement bypass. Require genuine user benefit and compliance, actual native launch and uninstall. Hold Clickless if global input/uinput cannot be supported safely. |
+| Parallel low-cost | [cargo-binstall](https://github.com/cargo-bins/cargo-binstall), [Nixpkgs](https://github.com/NixOS/nixpkgs) | Verify binstall metadata and exact compatible binary distribution before claim; Nix uses actual package closure, runtime dependencies and launch test, not just build. Resume existing work rather than duplicate. |
+
+### User acquisition alongside packaging
+
+Clickless: accessibility software directories, keyboard productivity communities, Vim ecosystems and mouseless-computing alternatives. Compare exact competitor listings and upstream submission rules. Both: AlternativeTo-style independent software directories, native package search pages, and truthful platform-specific download/SEO pages after actual availability. Only approved submission routes; no automated community posts, fake reviews, votes, competitor-thread promotion or unsolicited contact. Track accepted listings, actual release downloads, crate downloads and CI-generated/repeated downloads separately; none is a unique-user count.
+
+### Explicitly deferred
+
+Signing/notarization, SBOM, attestations, Dependabot grouping and shared distribution workflow consolidation are later improvements, not the immediate platform-expansion goal. Mandatory upstream signing or safety requirements remain release gates; do not bypass them. Do not create additional infrastructure-only PRs ahead of the current channel backlog without a concrete blocker or owner approval.
