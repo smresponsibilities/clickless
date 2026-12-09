@@ -158,3 +158,7 @@ New held-key and modifier cancellation tests plus native Escape/repeat/unknown/i
 ### Reply phase gate progress
 
 Original candidate run 48291035764 completed 9/9. New candidate adds explicit production reply phase/deadline/cancellation checks, modifier recheck before dispatch, and deterministic unit regressions for late/wrong-phase/hidden-state and cancelled verification. The independent 12-task source/hosted rubric is recorded in the competitor audit. Native forced-hide and pending IPC fault injection and production-package acceptance remain P0 gaps; no competitor hands-on result claimed.
+
+### Pending-reply fault gate
+
+Candidate now includes scoped one-shot native fixture tests for pending discovery/verification cancellation before deadline, simulated selection-hide error, and exact-point recovery. Real provider calls remain in place; daemon acceptance is withheld. Physical OS hide failures and actual stalled provider RPC containment are distinct remaining tests. Exact-head CI required.

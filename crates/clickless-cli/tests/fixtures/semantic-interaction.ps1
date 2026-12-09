@@ -22,6 +22,8 @@ $daemon = $null
 $before = [SemanticOracle]::Cursor()
 $oldHotkey = $env:CLICKLESS_SEMANTIC_HOTKEY
 $oldFixture = $env:CLICKLESS_SEMANTIC_TEST_INPUT
+$oldFault = $env:CLICKLESS_SEMANTIC_TEST_FAULT_FILE
+$faultFile = Join-Path $fixtureDir 'one-shot-fault.txt'
 $oldUi = $env:CLICKLESS_SETTINGS_UI
 $oldLocal = $env:LOCALAPPDATA
 $oldDialog = $env:CLICKLESS_NO_DIALOG
@@ -213,6 +215,7 @@ try {
     Pump 100
     Remove-Item Env:CLICKLESS_SEMANTIC_HOTKEY -ErrorAction SilentlyContinue
     $env:CLICKLESS_SEMANTIC_TEST_INPUT = "$($form.Handle.ToInt64()):$nonce"
+    $env:CLICKLESS_SEMANTIC_TEST_FAULT_FILE = $faultFile
     $env:CLICKLESS_SETTINGS_UI = 'native'
     $env:LOCALAPPDATA = $isolatedLocal
     $env:CLICKLESS_NO_DIALOG = '1'
@@ -521,6 +524,95 @@ try {
         fresh_exact_move = $true
         click_count = $form.ClickCount
     } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'interruption-result.json')
+
+    # Scoped fault-only trials, separate from measured transactions.
+    # The daemon logs dispatch and the before-deadline cancellation boundary.
+    # A timeout alone cannot satisfy either cancellation assertion.
+    $faultLog = Join-Path $isolatedLocal 'clickless\clickless.log'
+    function Fault-Logged([string]$marker) {
+        (Test-Path -LiteralPath $faultLog) -and
+            [bool](Select-String -LiteralPath $faultLog -SimpleMatch $marker)
+    }
+    function Reset-FaultCursor {
+        Pump 800
+        Assert-Foreground
+        if (-not [SemanticOracle]::SetCursorPos($start.X, $start.Y)) {
+            throw 'Cannot reset fault fixture cursor'
+        }
+        Assert-Cursor $start.X $start.Y
+    }
+
+    Reset-FaultCursor
+    [IO.File]::WriteAllText($faultFile, 'hold-discovery')
+    [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+    Until 'actual discovery dispatch held at daemon' 1500 {
+        Fault-Logged 'semantic fault: discovery dispatched; reply held'
+    }
+    [SemanticOracle]::Key($form.Handle, 0x1b, $nonce)
+    Until 'pending discovery cancelled before deadline' 1000 {
+        Fault-Logged 'semantic fault: pending discovery cancelled before deadline'
+    }
+    Pump 800
+    Assert-Cursor $start.X $start.Y
+    if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) {
+        throw 'Discovery cancellation left an overlay'
+    }
+
+    Reset-FaultCursor
+    [IO.File]::WriteAllText($faultFile, 'hold-verification')
+    [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+    Until 'label before held verification' 2000 { Has-Label }
+    [SemanticOracle]::Key($form.Handle, 0x41, $nonce)
+    Until 'actual verification dispatch held at daemon' 1500 {
+        Fault-Logged 'semantic fault: verification dispatched; reply held'
+    }
+    [SemanticOracle]::Key($form.Handle, 0x1b, $nonce)
+    Until 'pending verification cancelled before deadline' 1000 {
+        Fault-Logged 'semantic fault: pending verification cancelled before deadline'
+    }
+    Pump 800
+    Assert-Cursor $start.X $start.Y
+    if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) {
+        throw 'Verification cancellation left an overlay'
+    }
+
+    Reset-FaultCursor
+    [IO.File]::WriteAllText($faultFile, 'hide-failure')
+    [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+    Until 'label before simulated selection hide failure' 2000 { Has-Label }
+    [SemanticOracle]::Key($form.Handle, 0x41, $nonce)
+    Until 'simulated hide error reached cancellation path' 1500 {
+        Fault-Logged 'semantic session cancelled: semantic fault: simulated selection hide failure'
+    }
+    Until 'hide-failure status expires' 3500 {
+        -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+    }
+    Assert-Cursor $start.X $start.Y
+    if (Test-Path -LiteralPath $faultFile) { throw 'One-shot fixture fault was not consumed' }
+
+    Reset-FaultCursor
+    $reported = Get-IndependentPoint $button
+    [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+    Until 'fresh visible label after fault cases' 2000 { Has-Label }
+    [SemanticOracle]::Key($form.Handle, 0x41, $nonce)
+    Until 'fresh exact move after fault cases' 1500 {
+        $point = [SemanticOracle]::Cursor()
+        $point.X -eq $reported.X -and $point.Y -eq $reported.Y
+    }
+    Pump 250
+    Assert-Cursor $reported.X $reported.Y
+    Assert-Foreground
+    if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) {
+        throw 'Fault recovery left an overlay'
+    }
+    @{
+        discovery_dispatch_cancelled_before_deadline = $true
+        verification_dispatch_cancelled_before_deadline = $true
+        simulated_hide_failure_no_move = $true
+        fresh_exact_recovery = $true
+        click_count = $form.ClickCount
+        scope = 'real provider dispatch; daemon reply acceptance held; simulated hide error, not OS failure'
+    } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'fault-result.json')
 
     # Measure actual visible 50-control presentation and exact verified
     # pointer movement. Every sample is a separate activation, never a retry.
@@ -841,6 +933,7 @@ try {
     [void][SemanticOracle]::SetCursorPos($before.X, $before.Y)
     $env:CLICKLESS_SEMANTIC_HOTKEY = $oldHotkey
     $env:CLICKLESS_SEMANTIC_TEST_INPUT = $oldFixture
+    $env:CLICKLESS_SEMANTIC_TEST_FAULT_FILE = $oldFault
     $env:CLICKLESS_SETTINGS_UI = $oldUi
     $env:LOCALAPPDATA = $oldLocal
     $env:CLICKLESS_NO_DIALOG = $oldDialog

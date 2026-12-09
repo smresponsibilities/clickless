@@ -223,7 +223,38 @@ impl ReplyBoundary {
     }
 }
 
+// Fault controls exist only in the separately compiled, scoped fixture.
+// They delay daemon reply acceptance, never bypass the real provider.
+#[cfg(feature = "test-fixture-target")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FixtureFault {
+    HoldDiscovery,
+    HoldVerification,
+    HideFailure,
+}
+
+#[cfg(feature = "test-fixture-target")]
+fn take_fixture_fault() -> Result<Option<FixtureFault>, String> {
+    let Some(path) = std::env::var_os("CLICKLESS_SEMANTIC_TEST_FAULT_FILE") else {
+        return Ok(None);
+    };
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("Cannot read fixture fault: {error}")),
+    };
+    std::fs::remove_file(&path).map_err(|error| format!("Cannot consume fixture fault: {error}"))?;
+    match raw.trim() {
+        "hold-discovery" => Ok(Some(FixtureFault::HoldDiscovery)),
+        "hold-verification" => Ok(Some(FixtureFault::HoldVerification)),
+        "hide-failure" => Ok(Some(FixtureFault::HideFailure)),
+        _ => Err("Unknown fixture fault".into()),
+    }
+}
+
 struct Session {
+    #[cfg(feature = "test-fixture-target")]
+    fixture_fault: Option<FixtureFault>,
     local: DaemonScope,
     request: Request,
     scope: Option<Scope>,
@@ -544,6 +575,12 @@ impl Runtime {
         {
             return Err("Fixture foreground scope changed".into());
         }
+        #[cfg(feature = "test-fixture-target")]
+        let fixture_fault = if self.fixture_input.is_some() {
+            take_fixture_fault()?
+        } else {
+            None
+        };
         self.warm_worker()?;
         if self.warm.is_none() {
             return Err("Semantic worker unavailable".into());
@@ -575,6 +612,8 @@ impl Runtime {
             until,
         });
         self.session = Some(Session {
+            #[cfg(feature = "test-fixture-target")]
+            fixture_fault,
             local,
             request,
             scope: None,
@@ -587,7 +626,12 @@ impl Runtime {
             last_check: started,
             verify_until: None,
         });
-        sent.map_err(|_| "Semantic discovery unavailable".into())
+        sent.map_err(|_| "Semantic discovery unavailable".to_string())?;
+        #[cfg(feature = "test-fixture-target")]
+        if fixture_fault == Some(FixtureFault::HoldDiscovery) {
+            crate::gui_error::log_event("semantic fault: discovery dispatched; reply held");
+        }
+        Ok(())
     }
 
     fn redraw(&mut self) -> Result<(), String> {
@@ -640,6 +684,10 @@ impl Runtime {
                 self.capture.ready = false;
                 // Synchronous native presentation acknowledgment precedes
                 // the verification request. A failed hide never dispatches.
+                #[cfg(feature = "test-fixture-target")]
+                if session.fixture_fault == Some(FixtureFault::HideFailure) {
+                    return Err("semantic fault: simulated selection hide failure".into());
+                }
                 self.hide()?;
                 let session = self.session.as_mut().ok_or("No semantic session")?;
                 session.presentation = None;
@@ -648,7 +696,14 @@ impl Runtime {
                 session
                     .commands
                     .try_send(Verify { token, until })
-                    .map_err(|_| "Semantic verification unavailable".into())
+                    .map_err(|_| "Semantic verification unavailable".to_string())?;
+                #[cfg(feature = "test-fixture-target")]
+                if session.fixture_fault == Some(FixtureFault::HoldVerification) {
+                    crate::gui_error::log_event(
+                        "semantic fault: verification dispatched; reply held",
+                    );
+                }
+                Ok(())
             }
             Outcome::Closed => Err("Semantic selection expired".into()),
         }
@@ -783,6 +838,27 @@ impl Runtime {
         }
         // Cancellation wins over both worker warming and queued replies.
         if self.capture.cancelled {
+            #[cfg(feature = "test-fixture-target")]
+            if let Some(session) = self.session.as_ref() {
+                let now = Instant::now();
+                match session.fixture_fault {
+                    Some(FixtureFault::HoldDiscovery)
+                        if session.scope.is_none() && now < session.discovery_until =>
+                    {
+                        crate::gui_error::log_event(
+                            "semantic fault: pending discovery cancelled before deadline",
+                        );
+                    }
+                    Some(FixtureFault::HoldVerification)
+                        if session.verify_until.is_some_and(|until| now < until) =>
+                    {
+                        crate::gui_error::log_event(
+                            "semantic fault: pending verification cancelled before deadline",
+                        );
+                    }
+                    _ => {}
+                }
+            }
             self.stop();
             return Ok(());
         }
@@ -829,6 +905,18 @@ impl Runtime {
             } else {
                 self.handle_key(intent, clock)?;
             }
+        }
+        #[cfg(feature = "test-fixture-target")]
+        if self.session.as_ref().is_some_and(|session| {
+            match session.fixture_fault {
+                Some(FixtureFault::HoldDiscovery) => session.scope.is_none(),
+                Some(FixtureFault::HoldVerification) => session.verify_until.is_some(),
+                _ => false,
+            }
+        }) {
+            // Keep the real reply in its bounded channel. The normal deadline
+            // and cancellation checks above still run on every pump.
+            return Ok(());
         }
         let reply = self
             .session
