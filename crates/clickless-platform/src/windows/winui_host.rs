@@ -330,11 +330,7 @@ pub mod enabled {
                 {
                     return Err(semantic_access().1.into());
                 }
-                crate::lifecycle::save_standalone_config(
-                    editor.draft(),
-                    editor.applied(),
-                    &path,
-                )?;
+                crate::lifecycle::save_standalone_config(editor.draft(), editor.applied(), &path)?;
                 editor.apply()?;
             }
             Ok(path.display().to_string())

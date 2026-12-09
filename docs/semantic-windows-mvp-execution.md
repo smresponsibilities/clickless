@@ -198,3 +198,5 @@ Run 48309364043 failed before job creation. Correct the added config:: test filt
 ### Observed WinUI full-matrix regression
 
 Windows job 148306420329 on ed10519 failed only `windows::winui_host::tests::every_editable_card_has_a_write_back_rule` (182 passed, 1 failed in platform lib): `card semantic_hotkey has no write-back rule`. Build/Clippy passed; source mapping exists in shared editor_controls, but test inventory omitted the new descriptor. Add Choice(2) and require F9 readback; add all three choice roundtrips through the editor and invalid index rejection. Preserve original all-card coverage. Ubuntu and Apple Silicon matrix jobs passed at inspection; Intel pending. Latest fix not yet executed.
+
+Run 48310265337: core/settings tests and Windows fixture preflight passed; fmt failed on exactly two formatting hunks in lifecycle.rs and winui_host.rs. Apply the logged rustfmt output verbatim. Previous ed10519 matrix completed all three non-Windows platforms successfully; Windows had the documented single WinUI card inventory failure. New exact-head runtime remains open.

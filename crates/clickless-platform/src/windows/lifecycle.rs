@@ -96,8 +96,10 @@ pub mod win {
             Err(error) => return Err(format!("Cannot read current configuration: {error}")),
         };
         if &current != expected {
-            return Err("Configuration changed since Settings opened. Reopen Settings before saving."
-                .into());
+            return Err(
+                "Configuration changed since Settings opened. Reopen Settings before saving."
+                    .into(),
+            );
         }
         config.save_to_file(path).map_err(|error| error.to_string())
     }
