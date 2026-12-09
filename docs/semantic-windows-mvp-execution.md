@@ -180,3 +180,7 @@ Add Win32 production-binary regression on the first disabled-daemon launch: open
 ### Stale standalone settings protection
 
 The session guard already prevents saves while the daemon runs, but two standalone editors could previously save sequentially and overwrite newer preferences from a stale baseline. All three Windows settings hosts now pass the applied config to the guarded save; the current file is parsed and compared under the same guard. Refuse divergent, malformed or unreadable disk state and preserve the draft; reopen before retry. Missing file is treated as defaults, so deleting a non-default baseline is rejected. Equivalent formatting-only edits are intentionally not conflicts. Lifecycle regression checks stale save, successful refreshed save, malformed file and deleted non-default file. This protects cooperating same-session Clickless processes, not arbitrary external writers or cross-session concurrent edits. Exact-head CI pending.
+
+### Production injection observation
+
+Observe each F8/F9 fixture-marked key independently for 750 ms, checking cursor, fixture click count, foreground, daemon liveness and visible semantic overlay on each sample. Retain sample count. Read initial cursor after establishing physical DPI context. This closes the previous delayed-only observation gap but remains sampled, not proof that no sub-sample transient occurred. Latest exact-head native gate pending.

@@ -14,8 +14,8 @@ $root = Join-Path $env:RUNNER_TEMP ('clickless production launch ' + [guid]::New
 $stage = Join-Path $root 'installed'
 $local = Join-Path $root 'local'
 New-Item -ItemType Directory -Path $stage,$local -Force | Out-Null
-$before = [SemanticOracle]::Cursor()
 $oldDpi = [SemanticOracle]::SetThreadDpiAwarenessContext([IntPtr](-4))
+$before = [SemanticOracle]::Cursor()
 $envNames = @('LOCALAPPDATA','CLICKLESS_SEMANTIC_HOTKEY','CLICKLESS_SEMANTIC_TEST_INPUT','CLICKLESS_SEMANTIC_TEST_FAULT_FILE','CLICKLESS_NO_DIALOG','CLICKLESS_SETTINGS_UI')
 $oldEnv = @{}
 foreach ($name in $envNames) { $oldEnv[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
@@ -194,12 +194,25 @@ try {
             $workerWitness = [Diagnostics.Process]::GetProcessById([int]$workers[0].ProcessId)
             $null = $workerWitness.Handle
         }
-        [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
-        [SemanticOracle]::Key($form.Handle, 0x78, $nonce)
-        Start-Sleep -Milliseconds 750
-        Assert-Unmoved
-        if ([SemanticOracle]::VisibleOverlay('Clickless semantic overlay', [uint32]$daemon.Id)) {
-            throw 'Production binary accepted fixture-marked input'
+        # Observe rejection immediately and throughout each key trial,
+        # not just after both events and a long sleep. This is sampled
+        # evidence, not a continuous hardware pointer trace.
+        $rejectionSamples = 0
+        foreach ($vk in @(0x77,0x78)) {
+            [SemanticOracle]::Key($form.Handle, [byte]$vk, $nonce)
+            $observation = [Diagnostics.Stopwatch]::StartNew()
+            do {
+                Assert-Unmoved
+                if ($daemon.HasExited) { throw 'Daemon exited during rejection trial' }
+                if ([SemanticOracle]::VisibleOverlay('Clickless semantic overlay', [uint32]$daemon.Id)) {
+                    throw 'Production binary accepted fixture-marked input'
+                }
+                if ([SemanticOracle]::GetForegroundWindow() -ne $form.Handle) {
+                    throw 'Fixture lost foreground during rejection trial'
+                }
+                $rejectionSamples++
+                Start-Sleep -Milliseconds 15
+            } while ($observation.ElapsedMilliseconds -lt 750)
         }
         if (-not (Test-Path -LiteralPath $faultPath)) { throw 'Production consumed fixture-only fault' }
         if ($mode -eq 'off' -and @(Get-Workers).Count -ne 0) { throw 'Disabled mode warmed after injection' }
@@ -212,7 +225,7 @@ try {
             $workerWitness = $null
         }
         Assert-Unmoved
-        $results += [pscustomobject]@{ mode=$mode; settings_readback_verified=(-not $ConfigOnly); settings_save_exercised=(-not $ConfigOnly -and $launchIndex -gt 1); concurrent_save_rejected=$concurrentSaveRejected; worker_observed=$workerObserved; injected_activation_rejected=$true; daemon_exited=$true; observed_worker_exited=$workerObserved; click_count=$form.ClickCount }
+        $results += [pscustomobject]@{ mode=$mode; settings_readback_verified=(-not $ConfigOnly); settings_save_exercised=(-not $ConfigOnly -and $launchIndex -gt 1); concurrent_save_rejected=$concurrentSaveRejected; worker_observed=$workerObserved; injected_activation_rejected=$true; rejection_samples=$rejectionSamples; daemon_exited=$true; observed_worker_exited=$workerObserved; click_count=$form.ClickCount }
         $daemon.Dispose()
         $daemon = $null
     }

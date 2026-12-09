@@ -190,3 +190,5 @@ Release acceptance now collects independent UIA, PE and package-manager failures
 Native offline Save oracle now covers guard contention and rejected-draft retention before successful offline restart. Default settings hosts collect independent failures rather than suppressing the second host. Both remain mandatory.
 
 All Windows standalone settings hosts now reject stale parsed configuration baselines under the startup/save guard. Lifecycle regressions cover conflicts, invalid files, deletion and refreshed save. No claim of cross-session or arbitrary external-writer atomicity.
+
+Production injected-input rejection now samples every 15 ms requested interval during each 750 ms trial, with foreground and daemon-liveness checks. Actual sampling cadence is scheduler-dependent; continuous hardware trace remains outside hosted evidence.
