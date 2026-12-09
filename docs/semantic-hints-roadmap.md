@@ -170,3 +170,7 @@ Historical target PR #14 passed 9/9. Candidate CI formatting failures addressed 
 ### Native settings restart acceptance
 
 Production staging oracle now drives the actual Win32 settings selector and Save across off/F8/F9/off and verifies disk/readback/daemon worker state. This is message-driven native control certification, not physical GUI usability testing. Standalone Apply is disabled, and failed dirty close-save remains visible. Latest exact-head CI required; WinUI/GPUI, actual release installer and physical keyboard/display matrix remain open.
+
+### Release portable candidate gate
+
+Added unpublished release-mode semantic-enabled default-feature Windows ZIP acceptance matching main's current six-member portable layout, with exact member list, extracted hashes, PE architecture, staged production process lifecycle, no-fixture-input rejection, and deletion evidence. No release publishing or existing distribution workflow changes. Main's dependency audit and actual Scoop/WinGet install/uninstall still need reconciliation; release default-host GUI persistence and physical activation remain separate.

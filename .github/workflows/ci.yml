@@ -220,6 +220,21 @@ jobs:
       - name: Slow canonical state and fuzz tests in release mode
         run: cargo test --release --workspace -- bfs_covers_canonical_states seeded_fuzz_reports_every_failure
 
+      - name: Build feature-enabled Windows release archive and test extracted binaries
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          cargo build --release --locked -p clickless --bins --features semantic-hints
+          if ($LASTEXITCODE -ne 0) { throw 'Semantic release candidate build failed' }
+          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-release-archive.ps1" -BinaryDirectory "$env:GITHUB_WORKSPACE\target\release" -Evidence "$env:RUNNER_TEMP\semantic-release-evidence"
+      - name: Retain semantic release candidate and acceptance evidence
+        if: always() && runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-semantic-release-candidate
+          path: ${{ runner.temp }}/semantic-release-evidence
+          if-no-files-found: warn
+
       - name: Retain native macOS bundle
         if: runner.os == 'macOS'
         uses: actions/upload-artifact@v4

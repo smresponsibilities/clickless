@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory=$true)][string]$BinaryDirectory,
-    [Parameter(Mandatory=$true)][string]$Evidence
+    [Parameter(Mandatory=$true)][string]$Evidence,
+    [switch]$ConfigOnly
 )
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true') { throw 'Production launch oracle requires isolated CI' }
@@ -79,6 +80,9 @@ try {
     $launchIndex = 0
     foreach ($mode in @('off','F8','F9','off')) {
         $index = [array]::IndexOf($modes, $mode)
+        if ($ConfigOnly) {
+            [IO.File]::WriteAllText($cfg, ('semantic_hotkey = "' + $mode + '"'))
+        } else {
         $settingsProcess = Start-Process -FilePath $settingsExe -ArgumentList @('--config',('"' + $cfg + '"')) -PassThru
         Wait-Condition 'standalone Win32 settings ready' 10000 {
             $window = [SemanticOracle]::OwnedWindow('Clickless Settings', [uint32]$settingsProcess.Id)
@@ -118,6 +122,7 @@ try {
         }
         $settingsProcess.Dispose()
         $settingsProcess = $null
+        }
         $previousIndex = $index
         $launchIndex++
         & $ctl --check-config --config $cfg
@@ -163,7 +168,7 @@ try {
             $workerWitness = $null
         }
         Assert-Unmoved
-        $results += [pscustomobject]@{ mode=$mode; settings_readback_verified=$true; settings_save_exercised=($launchIndex -gt 1); worker_observed=$workerObserved; injected_activation_rejected=$true; daemon_exited=$true; observed_worker_exited=$workerObserved; click_count=$form.ClickCount }
+        $results += [pscustomobject]@{ mode=$mode; settings_readback_verified=(-not $ConfigOnly); settings_save_exercised=(-not $ConfigOnly -and $launchIndex -gt 1); worker_observed=$workerObserved; injected_activation_rejected=$true; daemon_exited=$true; observed_worker_exited=$workerObserved; click_count=$form.ClickCount }
         $daemon.Dispose()
         $daemon = $null
     }
@@ -189,7 +194,7 @@ try {
     [void][SemanticOracle]::SetCursorPos($before.X,$before.Y)
     if ($oldDpi -ne [IntPtr]::Zero) { [void][SemanticOracle]::SetThreadDpiAwarenessContext($oldDpi) }
     @{
-        scope='non-fixture debug build, staged binaries, native Win32 message-driven settings, no installer or physical activation claim'
+        scope=$(if ($ConfigOnly) { 'non-fixture staged release binaries, direct configuration only; no GUI persistence or physical activation claim' } else { 'non-fixture debug build, staged binaries, native Win32 message-driven settings, no installer or physical activation claim' })
         launches=$results
         staged_binaries_removed=$removed
     } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $Evidence 'production-launch-result.json')
