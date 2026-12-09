@@ -110,8 +110,12 @@ pub mod enabled {
     /// the runtime could not start.
     static XAML_DISPATCHER: OnceLock<Result<DispatcherQueue, String>> = OnceLock::new();
     static XAML_SPAWN: Once = Once::new();
+    // Cold Windows App SDK initialization can exceed five seconds on a busy
+    // host. Keep the first-start budget bounded; ordinary UI requests retain
+    // their existing five-second deadline.
+    const XAML_STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
-    /// Starts the XAML thread on first use and waits briefly for its dispatcher queue.
+    /// Starts the XAML thread on first use and waits for its bounded startup budget.
     /// A bare `Application::new()` plus a manually created dispatcher queue is
     /// not a valid WinUI 3 host: `Window::new` fails with RPC_E_WRONG_THREAD
     /// (0x8001010E). The working sequence is STA apartment, bootstrap
@@ -126,13 +130,16 @@ pub mod enabled {
                 let _ = XAML_DISPATCHER.set(Err(format!("XAML thread spawn failed: {error}")));
             }
         });
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + XAML_STARTUP_TIMEOUT;
         loop {
             if let Some(result) = XAML_DISPATCHER.get() {
                 return result.clone();
             }
             if std::time::Instant::now() >= deadline {
-                return Err("WinUI settings startup timed out".to_string());
+                return Err(format!(
+                    "WinUI settings startup timed out after {} seconds",
+                    XAML_STARTUP_TIMEOUT.as_secs()
+                ));
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
