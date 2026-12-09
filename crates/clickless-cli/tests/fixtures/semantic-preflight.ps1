@@ -96,3 +96,58 @@ try {
 } finally {
     Remove-Item -LiteralPath $identityRoot -Recurse -Force
 }
+
+# Check the same evidence validator used by both real package managers.
+# This is a synthetic report contract test, not a package install.
+. (Join-Path $PSScriptRoot 'semantic-package-evidence.ps1')
+$testSha = 'a' * 40
+$testHash = 'b' * 64
+function New-TestPackageReport {
+    $members = @('clickless.exe','clicklessctl.exe','clickless-settings.exe','README.md','LICENSE-MIT','LICENSE-APACHE') | ForEach-Object {
+        [pscustomobject]@{name=$_; bytes=42; sha256=('c' * 64)}
+    }
+    [pscustomobject]@{
+        source_sha=$testSha; archive_sha256=$testHash; version='0.1.3'
+        extracted_launch_passed=$true; extracted_files_removed=$true; members=@($members)
+    }
+}
+function Assert-RejectsReport($report,[string]$name) {
+    $rejected = $false
+    try { Assert-SemanticPackageEvidence $report $testSha $testHash } catch { $rejected = $true }
+    if (-not $rejected) { throw "Invalid package report accepted: $name" }
+}
+Assert-SemanticPackageEvidence (New-TestPackageReport) $testSha $testHash
+$report = New-TestPackageReport
+$report.source_sha = 'd' * 40
+Assert-RejectsReport $report 'stale commit'
+$report = New-TestPackageReport
+$report.archive_sha256 = 'd' * 64
+Assert-RejectsReport $report 'wrong archive hash'
+$report = New-TestPackageReport
+$report.extracted_launch_passed = $false
+Assert-RejectsReport $report 'failed launch'
+$report = New-TestPackageReport
+$report.extracted_files_removed = 'false'
+Assert-RejectsReport $report 'string masquerading as Boolean'
+$report = New-TestPackageReport
+$report.members = @($report.members | Select-Object -First 5)
+Assert-RejectsReport $report 'missing member'
+$report = New-TestPackageReport
+$report.members[5].name = $report.members[0].name
+Assert-RejectsReport $report 'duplicate member'
+$report = New-TestPackageReport
+$report.members[0].name = '../clickless.exe'
+Assert-RejectsReport $report 'unsafe member name'
+$report = New-TestPackageReport
+$report.members[0].sha256 = 'bad'
+Assert-RejectsReport $report 'malformed member hash'
+$report = New-TestPackageReport
+$report.members[0].bytes = 0
+Assert-RejectsReport $report 'empty file'
+$report = New-TestPackageReport
+$report.members[0].bytes = '42'
+Assert-RejectsReport $report 'string byte count'
+$report = New-TestPackageReport
+$report.version = 'unknown'
+Assert-RejectsReport $report 'invalid version'
+Write-Host 'Package evidence validator preflight passed: 1 valid and 11 invalid reports'

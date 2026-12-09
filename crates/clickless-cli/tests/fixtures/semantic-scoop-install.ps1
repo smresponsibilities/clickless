@@ -8,22 +8,8 @@ $archive = Join-Path $Evidence $archiveName
 $report = Get-Content -LiteralPath (Join-Path $Evidence 'windows-dependencies.json') -Raw | ConvertFrom-Json
 $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
 if ($hash -ne $report.sha256) { throw 'Archive changed after dependency audit' }
-$archiveResult = Get-Content -LiteralPath (Join-Path $Evidence 'semantic-release-archive-result.json') -Raw | ConvertFrom-Json
-if ($archiveResult.source_sha -cne $env:GITHUB_SHA -or $archiveResult.archive_sha256 -ine $hash -or
-    -not $archiveResult.extracted_launch_passed -or -not $archiveResult.extracted_files_removed) {
-    throw 'Archive evidence does not match successful acceptance of this workflow commit'
-}
-if ($archiveResult.version -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$') { throw 'Invalid candidate version evidence' }
-$expected = @('clickless.exe','clicklessctl.exe','clickless-settings.exe','README.md','LICENSE-MIT','LICENSE-APACHE')
-$members = @($archiveResult.members)
-if ($members.Count -ne $expected.Count -or
-    @($members.name | Sort-Object -Unique).Count -ne $expected.Count -or
-    @(Compare-Object ($expected | Sort-Object) ($members.name | Sort-Object) -CaseSensitive).Count -ne 0) {
-    throw 'Incomplete archive member evidence'
-}
-foreach ($member in $members) {
-    if ($member.sha256 -notmatch '^[0-9a-fA-F]{64}$' -or $member.bytes -le 0) { throw 'Invalid archive member hash or byte count' }
-}
+. (Join-Path $PSScriptRoot 'semantic-package-evidence.ps1')
+$archiveResult = Read-SemanticPackageEvidence $Evidence $hash
 $root = Join-Path $env:RUNNER_TEMP ('semantic-scoop-' + [guid]::NewGuid().ToString('N'))
 $oldScoop = $env:SCOOP
 $oldPath = $env:PATH
