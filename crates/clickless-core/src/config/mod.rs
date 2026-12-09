@@ -749,7 +749,10 @@ impl Config {
         let mut out = String::new();
         out.push_str(&format!("enabled = {}\n", self.enabled));
         if let Some(hotkey) = self.semantic_hotkey {
-            out.push_str(&format!("semantic_hotkey = {}\n", toml_string(hotkey.name())));
+            out.push_str(&format!(
+                "semantic_hotkey = {}\n",
+                toml_string(hotkey.name())
+            ));
         }
         out.push_str(&format!(
             "practice_completed_version = {}\n",
@@ -1018,12 +1021,13 @@ esc = "initial"
     fn semantic_hotkey_is_explicit_and_roundtrips() {
         assert_eq!(Config::parse("").unwrap().semantic_hotkey, None);
         assert_eq!(
-            Config::parse("semantic_hotkey = \"off\"").unwrap().semantic_hotkey,
+            Config::parse("semantic_hotkey = \"off\"")
+                .unwrap()
+                .semantic_hotkey,
             None
         );
         for hotkey in [SemanticHotkey::F8, SemanticHotkey::F9] {
-            let cfg = Config::parse(&format!("semantic_hotkey = \"{}\"", hotkey.name()))
-                .unwrap();
+            let cfg = Config::parse(&format!("semantic_hotkey = \"{}\"", hotkey.name())).unwrap();
             assert_eq!(cfg.semantic_hotkey, Some(hotkey));
             assert_eq!(Config::parse(&cfg.to_toml()).unwrap(), cfg);
         }

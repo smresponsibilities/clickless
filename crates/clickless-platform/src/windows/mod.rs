@@ -899,7 +899,10 @@ pub fn run_event_loop<O: OutputBackend + Send + 'static>(
                         let result = if config.semantic_hotkey
                             != state.hook.current_config().semantic_hotkey
                         {
-                            Err("Edit semantic_hotkey in TOML and restart Clickless to change it".into())
+                            Err(
+                                "Edit semantic_hotkey in TOML and restart Clickless to change it"
+                                    .into(),
+                            )
                         } else {
                             state.hook.apply_config(*config)
                         };

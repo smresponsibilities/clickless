@@ -219,10 +219,10 @@ impl Runtime {
         // Explicit environment override retained for existing fixture and
         // developer use. Invalid input fails closed, never picks a default.
         let hotkey = match std::env::var_os("CLICKLESS_SEMANTIC_HOTKEY") {
-            Some(value) => SemanticHotkey::parse(
-                value.to_str().ok_or("Invalid semantic activation key")?,
-            )
-            .map_err(|error| error.to_string())?,
+            Some(value) => {
+                SemanticHotkey::parse(value.to_str().ok_or("Invalid semantic activation key")?)
+                    .map_err(|error| error.to_string())?
+            }
             None => configured,
         };
         let Some(hotkey) = hotkey else {
