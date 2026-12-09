@@ -139,6 +139,9 @@ pub fn worker_entry() -> Option<Result<(), String>> {
                     if let Some(session) = &mut provider {
                         session.cancel();
                     }
+                    // The wire payload stays a text-free allowlist code; record the
+                    // full local reason here so CI evidence keeps the diagnostic.
+                    crate::gui_error::log_event(&format!("worker request rejected: {reason}"));
                     (Kind::Error, failure::encode(&reason).to_vec())
                 }
             };
