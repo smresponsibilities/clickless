@@ -52,7 +52,8 @@ jobs:
         run: |
           cargo test -p clickless-core --locked --lib hints::
       - name: Run core settings regressions
-        run: cargo test -p clickless-core --locked --lib config::
+        run: |
+          cargo test -p clickless-core --locked --lib config::
 
   preflight-windows:
     name: Preflight / Windows fixture

@@ -192,3 +192,5 @@ Compared exact candidate 855471d and main 047bfdc, common ancestor d2fd336: 90 c
 ### Installed-window visual evidence and early regressions
 
 Add process-owned foreground window screenshot capture with physical DPI, screen-bound cropping, PNG hashes and dimensions. Win32 settings transitions, WinUI/GPUI before/after interaction, and directly installed release/Scoop/WinGet Settings launch now retain actual screen-pixel evidence. The installed screenshot is a window-lifecycle smoke, not UIA interaction or physical semantic activation. Refuse missing/foreign/changed foreground rather than fabricating evidence. Move core configuration and native phase/lifecycle unit tests into preflight; retain all matrix tests. Hosted execution pending.
+
+Run 48309364043 failed before job creation. Correct the added config:: test filter's YAML plain scalar to a block scalar, as required for a trailing colon. Static scan confirms no remaining colon-ended inline run scalars. No tests changed. Earlier active matrix preserved; GitHub replaces superseded pending runs within the branch concurrency group.
