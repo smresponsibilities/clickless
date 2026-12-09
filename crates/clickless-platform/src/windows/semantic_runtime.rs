@@ -297,9 +297,8 @@ impl Runtime {
     #[cfg(feature = "test-fixture-target")]
     pub(super) fn fixture_hook_sample(&mut self, started: Instant, consumed: bool) {
         if self.hook_samples.len() < 1024 {
-            self.hook_samples.push(
-                u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
-            );
+            self.hook_samples
+                .push(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
             self.hook_consumed += usize::from(consumed);
         }
     }

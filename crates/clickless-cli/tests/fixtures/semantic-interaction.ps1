@@ -40,8 +40,17 @@ $script:overlayObserved = $false
 $script:labelPolls = 0
 $labelTitle = 'Clickless semantic overlay'
 function Pump([int]$milliseconds) {
+    # This script owns the WinForms provider's UI thread. Keep servicing
+    # native messages for the whole interval, as Application.Run would;
+    # sleeping here stalls cross-process UIA calls to our own controls.
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        [Windows.Forms.Application]::DoEvents()
+        $remaining = $milliseconds - $watch.ElapsedMilliseconds
+        if ($remaining -le 0) { break }
+        [SemanticOracle]::WaitForMessages([uint32]$remaining)
+    } while ($watch.ElapsedMilliseconds -lt $milliseconds)
     [Windows.Forms.Application]::DoEvents()
-    Start-Sleep -Milliseconds $milliseconds
 }
 function Until([string]$description, [int]$milliseconds, [scriptblock]$predicate) {
     $watch = [Diagnostics.Stopwatch]::StartNew()

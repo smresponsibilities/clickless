@@ -4,6 +4,16 @@ using System.Runtime.InteropServices;
 public static class SemanticOracle {
     [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll", SetLastError=true)] private static extern uint MsgWaitForMultipleObjectsEx(
+        uint count, IntPtr handles, uint milliseconds, uint wakeMask, uint flags);
+    // Wake for queued and sent window messages rather than sleeping on
+    // the synthetic application's UI thread while UIA is making RPCs.
+    public static void WaitForMessages(uint milliseconds) {
+        const uint QS_ALLINPUT = 0x04ff;
+        const uint MWMO_INPUTAVAILABLE = 0x0004;
+        uint result = MsgWaitForMultipleObjectsEx(0, IntPtr.Zero, milliseconds, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        if (result == 0xffffffff) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+    }
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
