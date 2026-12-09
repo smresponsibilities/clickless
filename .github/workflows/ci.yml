@@ -221,19 +221,24 @@ jobs:
         run: cargo test --release --workspace -- bfs_covers_canonical_states seeded_fuzz_reports_every_failure
 
       - name: Build feature-enabled Windows release archive and test extracted binaries
+        id: semantic_archive
         if: runner.os == 'Windows'
+        timeout-minutes: 35
         shell: powershell
         run: |
           cargo build --release --locked -p clickless --bins --features semantic-hints
           if ($LASTEXITCODE -ne 0) { throw 'Semantic release candidate build failed' }
           & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-release-archive.ps1" -BinaryDirectory "$env:GITHUB_WORKSPACE\target\release" -Evidence "$env:RUNNER_TEMP\semantic-release-evidence"
       - name: Verify WinUI and GPUI settings through independent UI Automation
-        if: runner.os == 'Windows'
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.semantic_archive.outcome == 'success' }}
+        timeout-minutes: 8
         shell: powershell
         run: |
           & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-settings-hosts.ps1" -BinaryDirectory "$env:GITHUB_WORKSPACE\target\release" -Evidence "$env:RUNNER_TEMP\semantic-release-evidence"
       - name: Audit release PE dependencies and verify archive checksum
-        if: runner.os == 'Windows'
+        id: semantic_pe_audit
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.semantic_archive.outcome == 'success' }}
+        timeout-minutes: 5
         shell: pwsh
         run: |
           python -m pip install pefile==2024.8.26
@@ -245,12 +250,14 @@ jobs:
           python scripts/audit_windows_package.py $archive "$archive.sha256" --prerequisites-doc README.md --report "$evidence/windows-dependencies.json"
           if ($LASTEXITCODE -ne 0) { throw 'Semantic release dependency audit failed' }
       - name: Install and uninstall audited candidate via isolated Scoop
-        if: runner.os == 'Windows'
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.semantic_pe_audit.outcome == 'success' }}
+        timeout-minutes: 12
         shell: pwsh
         run: |
           & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-scoop-install.ps1" -Evidence "$env:RUNNER_TEMP\semantic-release-evidence"
       - name: Install and uninstall audited candidate via local WinGet manifest
-        if: runner.os == 'Windows'
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.semantic_pe_audit.outcome == 'success' }}
+        timeout-minutes: 12
         shell: pwsh
         run: |
           & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-winget-install.ps1" -Evidence "$env:RUNNER_TEMP\semantic-release-evidence"

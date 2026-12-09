@@ -184,3 +184,5 @@ Installed-path oracle now directly executes the extracted/Scoop-installed binari
 Default-feature WinUI/GPUI now have an independent bounded UIA interaction gate, requiring real controls, selected-state readback, Save and persisted reopen. Missing UIA support is a failure, not a substitute for a physical acceptance run. Exact-head CI pending.
 
 Local WinGet install/uninstall gate added for the same audited unpublished ZIP using isolated CI package identity and aliases. Actual runner availability and execution pending; not a published distribution acceptance. Physical Windows acceptance remains BLOCKED until measured on hardware.
+
+Release acceptance now collects independent UIA, PE and package-manager failures without bypassing archive or dependency prerequisites. Target-only Cargo manifest change verified identical on candidate; integration still pending exact-head certification.
