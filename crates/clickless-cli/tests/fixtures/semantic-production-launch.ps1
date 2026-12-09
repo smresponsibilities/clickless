@@ -14,10 +14,11 @@ $local = Join-Path $root 'local'
 New-Item -ItemType Directory -Path $stage,$local -Force | Out-Null
 $before = [SemanticOracle]::Cursor()
 $oldDpi = [SemanticOracle]::SetThreadDpiAwarenessContext([IntPtr](-4))
-$envNames = @('LOCALAPPDATA','CLICKLESS_SEMANTIC_HOTKEY','CLICKLESS_SEMANTIC_TEST_INPUT','CLICKLESS_SEMANTIC_TEST_FAULT_FILE','CLICKLESS_NO_DIALOG')
+$envNames = @('LOCALAPPDATA','CLICKLESS_SEMANTIC_HOTKEY','CLICKLESS_SEMANTIC_TEST_INPUT','CLICKLESS_SEMANTIC_TEST_FAULT_FILE','CLICKLESS_NO_DIALOG','CLICKLESS_SETTINGS_UI')
 $oldEnv = @{}
 foreach ($name in $envNames) { $oldEnv[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
 $daemon = $null
+$settingsProcess = $null
 $form = $null
 $results = @()
 $removed = $false
@@ -68,8 +69,57 @@ try {
     [IO.File]::WriteAllText($faultPath, 'hide-failure')
     $env:CLICKLESS_SEMANTIC_TEST_FAULT_FILE = $faultPath
 
+    # Seed only the initial state. All subsequent changes must go through
+    # the actual standalone Win32 settings host and persist to the same file.
+    [IO.File]::WriteAllText($cfg, 'semantic_hotkey = "off"')
+    $env:CLICKLESS_SETTINGS_UI = 'native'
+    $settingsExe = Join-Path $stage 'clickless-settings.exe'
+    $modes = @('off','F8','F9')
+    $previousIndex = 0
+    $launchIndex = 0
     foreach ($mode in @('off','F8','F9','off')) {
-        [IO.File]::WriteAllText($cfg, ('semantic_hotkey = "' + $mode + '"'))
+        $index = [array]::IndexOf($modes, $mode)
+        $settingsProcess = Start-Process -FilePath $settingsExe -ArgumentList @('--config',('"' + $cfg + '"')) -PassThru
+        Wait-Condition 'standalone Win32 settings ready' 10000 {
+            $window = [SemanticOracle]::OwnedWindow('Clickless Settings', [uint32]$settingsProcess.Id)
+            if ($window -eq [IntPtr]::Zero) { return $false }
+            $combo = [SemanticOracle]::OwnedControl($window, [uint32]$settingsProcess.Id, 157)
+            $combo -ne [IntPtr]::Zero -and [SemanticOracle]::IsWindowEnabled($combo)
+        }
+        $window = [SemanticOracle]::OwnedWindow('Clickless Settings', [uint32]$settingsProcess.Id)
+        $pidSettings = [uint32]$settingsProcess.Id
+        if ([SemanticOracle]::ComboIndex($window, $pidSettings, 157) -ne $previousIndex) {
+            throw 'Reopened standalone settings did not load persisted semantic state'
+        }
+        if ($index -ne $previousIndex) {
+            [void][SemanticOracle]::SetForegroundWindow($window)
+            [SemanticOracle]::ChooseSemantic($window, $pidSettings, $index)
+            $applyControl = [SemanticOracle]::OwnedControl($window, $pidSettings, 121)
+            if ([SemanticOracle]::IsWindowEnabled($applyControl)) {
+                throw 'Standalone settings enabled live Apply'
+            }
+            [SemanticOracle]::ClickSettingsButton($window, $pidSettings, 122)
+            $saveControl = [SemanticOracle]::OwnedControl($window, $pidSettings, 122)
+            if ([SemanticOracle]::IsWindowEnabled($saveControl)) {
+                throw 'Standalone settings Save did not commit draft'
+            }
+            $contents = [IO.File]::ReadAllText($cfg)
+            if ($mode -eq 'off') {
+                if ($contents -match '(?m)^semantic_hotkey\s*=\s*"(F8|F9)"') {
+                    throw 'Settings failed to disable semantic activation'
+                }
+            } elseif ($contents -notmatch ('(?m)^semantic_hotkey\s*=\s*"' + $mode + '"')) {
+                throw "Settings failed to persist $mode"
+            }
+        }
+        [SemanticOracle]::CloseSettings($window, $pidSettings)
+        if (-not $settingsProcess.WaitForExit(3000) -or $settingsProcess.ExitCode -ne 0) {
+            throw 'Standalone Settings failed to exit cleanly'
+        }
+        $settingsProcess.Dispose()
+        $settingsProcess = $null
+        $previousIndex = $index
+        $launchIndex++
         & $ctl --check-config --config $cfg
         if ($LASTEXITCODE -ne 0) { throw "Staged config rejected $mode" }
         $daemon = Start-Process -FilePath $gui -ArgumentList @('--no-tray','--config',('"' + $cfg + '"')) -PassThru
@@ -113,7 +163,7 @@ try {
             $workerWitness = $null
         }
         Assert-Unmoved
-        $results += [pscustomobject]@{ mode=$mode; worker_observed=$workerObserved; injected_activation_rejected=$true; daemon_exited=$true; observed_worker_exited=$workerObserved; click_count=$form.ClickCount }
+        $results += [pscustomobject]@{ mode=$mode; settings_readback_verified=$true; settings_save_exercised=($launchIndex -gt 1); worker_observed=$workerObserved; injected_activation_rejected=$true; daemon_exited=$true; observed_worker_exited=$workerObserved; click_count=$form.ClickCount }
         $daemon.Dispose()
         $daemon = $null
     }
@@ -121,6 +171,13 @@ try {
     $removed = -not (Test-Path -LiteralPath $stage)
     if (-not $removed) { throw 'Staged binaries could not be removed' }
 } finally {
+    if ($settingsProcess) {
+        if (-not $settingsProcess.HasExited) {
+            Stop-Process -Id $settingsProcess.Id -Force
+            [void]$settingsProcess.WaitForExit(3000)
+        }
+        $settingsProcess.Dispose()
+    }
     if ($daemon -and -not $daemon.HasExited) {
         Stop-Process -Id $daemon.Id -Force
         [void]$daemon.WaitForExit(3000)
@@ -132,7 +189,7 @@ try {
     [void][SemanticOracle]::SetCursorPos($before.X,$before.Y)
     if ($oldDpi -ne [IntPtr]::Zero) { [void][SemanticOracle]::SetThreadDpiAwarenessContext($oldDpi) }
     @{
-        scope='non-fixture debug build, staged binaries, no installer or physical activation claim'
+        scope='non-fixture debug build, staged binaries, native Win32 message-driven settings, no installer or physical activation claim'
         launches=$results
         staged_binaries_removed=$removed
     } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $Evidence 'production-launch-result.json')

@@ -62,6 +62,65 @@ public static class SemanticOracle {
             keybd_event(vk, scan, 2, new UIntPtr(nonce));
         }
     }
+    private delegate bool EnumChildProc(IntPtr hwnd, IntPtr data);
+    [DllImport("user32.dll")] private static extern bool EnumChildWindows(IntPtr parent, EnumChildProc callback, IntPtr data);
+    [DllImport("user32.dll")] private static extern int GetDlgCtrlID(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr hwnd);
+    [DllImport("user32.dll", SetLastError=true)] private static extern IntPtr SendMessageTimeout(
+        IntPtr hwnd, uint message, UIntPtr wparam, IntPtr lparam, uint flags, uint timeout, out UIntPtr result);
+    public static IntPtr OwnedWindow(string title, uint pid) {
+        IntPtr hwnd = FindWindow(null, title);
+        uint owner;
+        return hwnd != IntPtr.Zero && GetWindowThreadProcessId(hwnd, out owner) != 0 &&
+            owner == pid && IsWindowVisible(hwnd) ? hwnd : IntPtr.Zero;
+    }
+    public static IntPtr OwnedControl(IntPtr root, uint pid, int id) {
+        uint owner;
+        if (root == IntPtr.Zero || GetWindowThreadProcessId(root, out owner) == 0 || owner != pid)
+            throw new InvalidOperationException("Settings root ownership mismatch");
+        IntPtr found = IntPtr.Zero;
+        EnumChildWindows(root, delegate(IntPtr child, IntPtr ignored) {
+            uint childOwner;
+            if (GetDlgCtrlID(child) == id && GetWindowThreadProcessId(child, out childOwner) != 0 && childOwner == pid) {
+                found = child;
+                return false;
+            }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
+    private static long ControlMessage(IntPtr hwnd, uint pid, uint message, uint wparam, IntPtr lparam) {
+        uint owner;
+        if (hwnd == IntPtr.Zero || GetWindowThreadProcessId(hwnd, out owner) == 0 || owner != pid)
+            throw new InvalidOperationException("Settings control ownership mismatch");
+        UIntPtr result;
+        if (SendMessageTimeout(hwnd, message, new UIntPtr(wparam), lparam, 2, 3000, out result) == IntPtr.Zero)
+            throw new InvalidOperationException("Settings control message timed out");
+        return unchecked((long)result.ToUInt64());
+    }
+    public static long ComboIndex(IntPtr root, uint pid, int id) {
+        return ControlMessage(OwnedControl(root, pid, id), pid, 0x147, 0, IntPtr.Zero);
+    }
+    public static void ChooseSemantic(IntPtr root, uint pid, int index) {
+        const int id = 157;
+        IntPtr combo = OwnedControl(root, pid, id);
+        if (!IsWindowVisible(combo) || !IsWindowEnabled(combo))
+            throw new InvalidOperationException("Semantic selector unavailable");
+        if (ControlMessage(combo, pid, 0x14e, (uint)index, IntPtr.Zero) != index)
+            throw new InvalidOperationException("Semantic selector rejected index");
+        // CB_SETCURSEL does not notify its owner; deliver the native
+        // CBN_SELCHANGE notification the real dropdown produces.
+        ControlMessage(root, pid, 0x111, (1u << 16) | (uint)id, combo);
+    }
+    public static void ClickSettingsButton(IntPtr root, uint pid, int id) {
+        IntPtr button = OwnedControl(root, pid, id);
+        if (!IsWindowVisible(button) || !IsWindowEnabled(button))
+            throw new InvalidOperationException("Settings button unavailable");
+        ControlMessage(button, pid, 0xf5, 0, IntPtr.Zero);
+    }
+    public static void CloseSettings(IntPtr root, uint pid) {
+        ControlMessage(root, pid, 0x10, 0, IntPtr.Zero);
+    }
     public static POINT Cursor() {
         POINT p;
         if (!GetCursorPos(out p)) throw new InvalidOperationException("GetCursorPos failed");

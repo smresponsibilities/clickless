@@ -1870,7 +1870,7 @@ pub mod win {
             });
             let page = CURRENT_PAGE.with(Cell::get);
             for (id, on) in [
-                (ID_APPLY, dirty),
+                (ID_APPLY, dirty && !standalone_settings()),
                 (ID_SAVE, dirty),
                 (ID_RESET_PAGE, page != GROUP_ABOUT),
             ] {
@@ -2072,7 +2072,16 @@ pub mod win {
                         if answer == IDYES {
                             handle_apply(hwnd, true);
                             refresh_footer(hwnd);
-                            ShowWindow(hwnd, SW_HIDE);
+                            // A failed standalone save leaves the draft dirty.
+                            // Keep the window open so it can be retried.
+                            let still_dirty = EDITOR.with(|cell| {
+                                cell.borrow()
+                                    .as_ref()
+                                    .is_some_and(|editor| editor.is_dirty())
+                            });
+                            if !still_dirty {
+                                ShowWindow(hwnd, SW_HIDE);
+                            }
                         } else if answer == IDNO {
                             let draft = EDITOR.with(|cell| {
                                 cell.borrow_mut().as_mut().map(|editor| {

@@ -166,3 +166,7 @@ Candidate now includes scoped one-shot native fixture tests for pending discover
 ### Production staging acceptance
 
 Historical target PR #14 passed 9/9. Candidate CI formatting failures addressed using exact diffs. Existing real hung-provider recovery now runs in preflight before full platform matrix. Production-feature non-fixture staged debug launch verifies persisted off/F8/F9/off, worker authentication, injection rejection and observed child cleanup. Actual installer/release archive, physical keyboard and GUI settings restart acceptance remain open. No P0 closure before latest exact-head CI.
+
+### Native settings restart acceptance
+
+Production staging oracle now drives the actual Win32 settings selector and Save across off/F8/F9/off and verifies disk/readback/daemon worker state. This is message-driven native control certification, not physical GUI usability testing. Standalone Apply is disabled, and failed dirty close-save remains visible. Latest exact-head CI required; WinUI/GPUI, actual release installer and physical keyboard/display matrix remain open.
