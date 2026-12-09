@@ -447,7 +447,16 @@ fn run_with_mode(gui: bool) -> Result<(), String> {
             let tray = if no_tray {
                 None
             } else {
-                Some(clickless_platform::linux::tray::Tray::new(enabled)?)
+                match clickless_platform::linux::tray::Tray::new(enabled) {
+                    Ok(tray) => Some(tray),
+                    Err(reason) => {
+                        note(
+                            gui,
+                            &format!("Tray unavailable, continuing without it: {reason}"),
+                        );
+                        None
+                    }
+                }
             };
             clickless_platform::linux::run_event_loop_with_ui(hook, move |hook| {
                 let mut open_home = false;

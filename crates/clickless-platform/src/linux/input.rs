@@ -55,21 +55,26 @@ fn prepare(devices: &[RawDevice]) -> Result<evdev::uinput::VirtualDevice, String
         let mut axes = evdev::AttributeSet::<evdev::RelativeAxisType>::new();
         let mut switches = evdev::AttributeSet::<evdev::SwitchType>::new();
         for dev in devices {
-            if dev.supported_events().iter().any(|kind| {
-                !matches!(
-                    kind,
-                    EventType::SYNCHRONIZATION
-                        | EventType::KEY
-                        | EventType::MISC
-                        | EventType::RELATIVE
-                        | EventType::SWITCH
-                        | EventType::LED
-                        | EventType::REPEAT
-                )
-            }) {
-                return Err(std::io::Error::other(
-                    "unsupported keyboard event capabilities",
-                ));
+            let unexpected: Vec<_> = dev
+                .supported_events()
+                .iter()
+                .filter(|kind| {
+                    !matches!(
+                        *kind,
+                        EventType::SYNCHRONIZATION
+                            | EventType::KEY
+                            | EventType::MISC
+                            | EventType::RELATIVE
+                            | EventType::SWITCH
+                            | EventType::LED
+                            | EventType::REPEAT
+                    )
+                })
+                .collect();
+            if !unexpected.is_empty() {
+                return Err(std::io::Error::other(format!(
+                    "unsupported keyboard event capabilities: {unexpected:?}"
+                )));
             }
             for key in dev.supported_keys().expect("keyboard checked").iter() {
                 keys.insert(key);
