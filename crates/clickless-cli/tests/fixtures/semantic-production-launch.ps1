@@ -25,6 +25,8 @@ $settingsProcess = $null
 $form = $null
 $results = @()
 $removed = $false
+$finalOffReadback = $false
+$finalOffScreenshot = $null
 $workerWitness = $null
 function Wait-Condition([string]$description, [int]$timeout, [scriptblock]$predicate) {
     $timer = [Diagnostics.Stopwatch]::StartNew()
@@ -86,6 +88,7 @@ try {
     $launchIndex = 0
     foreach ($mode in @('off','F8','F9','off')) {
         $index = [array]::IndexOf($modes, $mode)
+        $readbackBefore = $modes[$previousIndex]
         $settingsScreenshot = $null
         if ($ConfigOnly) {
             [IO.File]::WriteAllText($cfg, ('semantic_hotkey = "' + $mode + '"'))
@@ -260,8 +263,35 @@ try {
             $settingsProcess.Dispose()
             $settingsProcess = $null
         }
-        $results += [pscustomobject]@{ mode=$mode; daemon_image=$daemonImage; image_identity_verified=$true; settings_screenshot=$settingsScreenshot; settings_readback_verified=(-not $ConfigOnly); settings_save_exercised=(-not $ConfigOnly -and $launchIndex -gt 1); concurrent_save_rejected=$concurrentSaveRejected; worker_observed=$workerObserved; injected_activation_rejected=$true; rejection_samples=$rejectionSamples; daemon_exited=$true; observed_worker_exited=$workerObserved; click_count=$form.ClickCount }
+        $results += [pscustomobject]@{ mode=$mode; daemon_image=$daemonImage; image_identity_verified=$true; settings_screenshot=$settingsScreenshot; settings_readback_verified=(-not $ConfigOnly); settings_readback_before=$(if (-not $ConfigOnly) { $readbackBefore } else { $null }); settings_save_exercised=(-not $ConfigOnly -and $launchIndex -gt 1); concurrent_save_rejected=$concurrentSaveRejected; worker_observed=$workerObserved; injected_activation_rejected=$true; rejection_samples=$rejectionSamples; daemon_exited=$true; observed_worker_exited=$workerObserved; click_count=$form.ClickCount }
         if ($daemon) { $daemon.Dispose(); $daemon = $null }
+    }
+    # Off -> F8 -> F9 -> Off previously read the prior selection at each
+    # reopen, but never reopened the final Off state. Close the loop without
+    # rewriting the file or launching another daemon.
+    if (-not $ConfigOnly) {
+        $finalHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $cfg).Hash
+        $settingsProcess = Start-Process -FilePath $settingsExe -WorkingDirectory $launchDir -ArgumentList @('--config',('"' + $cfg + '"')) -PassThru
+        Wait-Condition 'final disabled Win32 settings ready' 10000 {
+            $window = [SemanticOracle]::OwnedWindow('Clickless Settings',[uint32]$settingsProcess.Id)
+            if ($window -eq [IntPtr]::Zero) { return $false }
+            $combo = [SemanticOracle]::OwnedControl($window,[uint32]$settingsProcess.Id,157)
+            $combo -ne [IntPtr]::Zero -and [SemanticOracle]::IsWindowEnabled($combo)
+        }
+        $window = [SemanticOracle]::OwnedWindow('Clickless Settings',[uint32]$settingsProcess.Id)
+        $pidSettings = [uint32]$settingsProcess.Id
+        if ([SemanticOracle]::ComboIndex($window,$pidSettings,157) -ne 0) { throw 'Final disabled setting did not survive reopen' }
+        if ([SemanticOracle]::IsWindowEnabled([SemanticOracle]::OwnedControl($window,$pidSettings,122))) {
+            throw 'Unmodified final settings unexpectedly dirty'
+        }
+        $finalOffScreenshot = Save-SemanticWindowEvidence $window $pidSettings (Join-Path $Evidence 'win32-settings-final-off-readback.png')
+        [SemanticOracle]::CloseSettings($window,$pidSettings)
+        if (-not $settingsProcess.WaitForExit(5000) -or $settingsProcess.ExitCode -ne 0) { throw 'Final settings failed clean close' }
+        $settingsProcess.Dispose()
+        $settingsProcess = $null
+        if ((Get-FileHash -Algorithm SHA256 -LiteralPath $cfg).Hash -ne $finalHash) { throw 'Read-only final Settings reopen changed config' }
+        Assert-Unmoved
+        $finalOffReadback = $true
     }
     Remove-Item -LiteralPath $stage -Recurse -Force
     $removed = -not (Test-Path -LiteralPath $stage)
@@ -287,6 +317,8 @@ try {
     @{
         scope=$(if ($ConfigOnly) { 'non-fixture release binaries, direct configuration only; no GUI persistence or physical activation claim' } else { 'non-fixture debug build, staged binaries, native Win32 message-driven settings, no installer or physical activation claim' })
         launches=$results
+        final_off_readback=$finalOffReadback
+        final_off_screenshot=$finalOffScreenshot
         staged_binaries_removed=$removed
         direct_installed_path=$UseInstalled.IsPresent
     } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $Evidence 'production-launch-result.json')

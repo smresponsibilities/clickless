@@ -216,3 +216,7 @@ Run 48312440724 passed formatting, core/config, fixture preflight, native compil
 ### Shared package acceptance evidence contract
 
 Both local package managers now use the same fail-closed report validator, including actual Boolean success flags, exact source/hash, strict six-member inventory, positive integer lengths and valid member hashes. Fast Windows fixture preflight executes one valid synthetic report and eleven invalid cases (stale source, wrong archive hash, failed launch, string Boolean, missing/duplicate/unsafe member, malformed hash, zero/string size, invalid version). These are report-validation tests only; native package installs remain separate. Latest f6617b9 run 48314319232 was queued at inspection; no new failure logs yet.
+
+### Close final Win32 disabled-state persistence loop
+
+The four launch trials verified prior settings readback before selecting each new value, but did not reopen the final saved Off state. Add one read-only final Win32 reopen after daemon exit; require selected index 0, Save disabled, clean exit, unchanged config SHA256 and unchanged pointer/click count. Retain an owned-window screenshot and explicit final_off_readback evidence. Record which previous value each existing readback actually covered. ConfigOnly installed launch does not claim this UI test. Active earlier 08ac24a run 48312897425 passed all four preflights and Windows Build/Clippy at inspection; latest-head execution pending.
