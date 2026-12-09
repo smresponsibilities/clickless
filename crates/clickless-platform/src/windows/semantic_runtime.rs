@@ -242,6 +242,7 @@ struct Verify {
 
 enum Command {
     Verify(Verify),
+    PrepareClick(Verify),
     DiscoverScroll { generation: u64, until: Instant },
     Scroll { token: SelectionToken, direction: ScrollDirection, until: Instant },
     Search { generation: u64, query: String, until: Instant },
@@ -250,6 +251,7 @@ enum Command {
 enum Reply {
     Discovered(Result<DiscoverySnapshot, String>),
     Verified(Result<SelectionToken, String>),
+    ClickPrepared(Result<SelectionToken, String>),
     Searched(Result<Vec<u64>, String>),
     Scrolled(Result<SelectionToken, String>),
 }
@@ -342,6 +344,7 @@ struct Session {
     last_check: Instant,
     verify_until: Option<Instant>,
     click_armed: bool,
+    click_positioned: bool,
     query: Option<String>,
     search_until: Option<Instant>,
     scroll_mode: bool,
@@ -654,6 +657,13 @@ impl Runtime {
                                 break;
                             }
                         }
+                        Command::PrepareClick(verify) => {
+                            let result = worker.prepare_click(verify.token, verify.until);
+                            let failed = result.is_err();
+                            if reply_tx.send(Reply::ClickPrepared(result)).is_err() || failed {
+                                break;
+                            }
+                        }
                         Command::Verify(verify) => {
                             let result = worker.verify(verify.token, verify.until);
                             let _ = reply_tx.send(Reply::Verified(result));
@@ -736,6 +746,7 @@ impl Runtime {
             last_check: started,
             verify_until: None,
             click_armed: false,
+            click_positioned: false,
             query: None,
             search_until: None,
             scroll_mode: false,
@@ -900,6 +911,8 @@ impl Runtime {
                         direction: session.scroll_direction.ok_or("Scroll direction missing")?,
                         until,
                     }
+                } else if session.click_armed {
+                    Command::PrepareClick(Verify { token, until })
                 } else {
                     Command::Verify(Verify { token, until })
                 };
@@ -953,7 +966,9 @@ impl Runtime {
         }
         let phase = match &reply {
             Reply::Discovered(_) => ReplyPhase::Discovery,
-            Reply::Verified(_) | Reply::Scrolled(_) => ReplyPhase::Verification,
+            Reply::Verified(_) | Reply::Scrolled(_) | Reply::ClickPrepared(_) => {
+                ReplyPhase::Verification
+            }
             Reply::Searched(_) => unreachable!(),
         };
         let boundary = ReplyBoundary {
@@ -1046,6 +1061,32 @@ impl Runtime {
                 self.stop();
                 Ok(())
             }
+            Reply::ClickPrepared(result) => {
+                if session.scroll_mode || !session.click_armed || session.click_positioned {
+                    return Err("Unexpected click preparation".into());
+                }
+                let observed = result?;
+                let token = self.controller.selection().ok_or("Selection token missing")?;
+                if observed != token {
+                    return Err("Click preparation did not match selection".into());
+                }
+                let until = session.verify_until.ok_or("Unexpected click preparation")?;
+                let point = self.watch.checked_point(&session.local, token)?;
+                if !boundary.permits(phase, Instant::now())
+                    || [0x10, 0x11, 0x12, 0x5b, 0x5c]
+                        .iter()
+                        .any(|vk| unsafe { GetAsyncKeyState(*vk) } < 0)
+                {
+                    return Err("Semantic click preparation interrupted".into());
+                }
+                out.move_abs_physical(point.0, point.1)?;
+                self.watch.still_current(&session.local)?;
+                session.click_positioned = true;
+                // Same original deadline; a second UIA check after hover.
+                session.commands.try_send(Command::Verify(Verify { token, until }))
+                    .map_err(|_| "Post-move click verification unavailable".to_string())?;
+                Ok(())
+            }
             Reply::Verified(result) => {
                 if session.scroll_mode {
                     return Err("Unexpected move verification in scroll mode".into());
@@ -1074,16 +1115,13 @@ impl Runtime {
                 {
                     return Err("Semantic point expired or interrupted before output".into());
                 }
-                let click = session.click_armed;
-                // Move-only remains the default. A separately displayed and
-                // explicitly armed click is allowed only for this generation.
-                out.move_abs_physical(point.0, point.1)?;
-                if click {
-                    let fresh = self.watch.checked_point(&session.local, token)?;
-                    if fresh != point || Instant::now() >= until {
-                        return Err("Semantic click interrupted after move".into());
+                if session.click_armed {
+                    if !session.click_positioned {
+                        return Err("Click lacks post-move verification".into());
                     }
                     out.click_verified_physical(point.0, point.1)?;
+                } else {
+                    out.move_abs_physical(point.0, point.1)?;
                 }
                 self.stop();
                 Ok(())
@@ -1445,6 +1483,32 @@ mod tests {
             capture.key(key(ENTER, false, false), true, false, false),
             Some(true)
         );
+        assert!(capture.owners.is_empty());
+    }
+
+    #[test]
+    fn search_and_scroll_keys_are_modal_and_balanced() {
+        let mut capture = Capture::new(ACTIVATION);
+        for vk in [SEARCH, SCROLL, 0x28] {
+            assert_eq!(capture.key(key(vk, true, false), true, true, false), None);
+            assert_eq!(capture.key(key(vk, false, false), true, true, false), None);
+        }
+        capture.key(key(ACTIVATION, true, false), true, true, false);
+        capture.key(key(ACTIVATION, false, false), true, false, false);
+        capture.queue.clear();
+        capture.ready = true;
+        assert_eq!(capture.key(key(SEARCH, true, false), true, false, false), Some(true));
+        capture.key(key(SEARCH, false, false), true, false, false);
+        assert_eq!(capture.queue.pop_front(), Some(Intent::StartSearch));
+        capture.query_mode = true;
+        assert_eq!(capture.key(key(0x5a, true, false), true, false, false), Some(true));
+        capture.key(key(0x5a, false, false), true, false, false);
+        assert_eq!(capture.queue.pop_front(), Some(Intent::QueryChar('z')));
+        capture.query_mode = false;
+        capture.scroll_mode = true;
+        assert_eq!(capture.key(key(0x28, true, false), true, false, false), Some(true));
+        capture.key(key(0x28, false, false), true, false, false);
+        assert_eq!(capture.queue.pop_front(), Some(Intent::ScrollDirection(ScrollDirection::Down)));
         assert!(capture.owners.is_empty());
     }
 

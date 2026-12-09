@@ -265,6 +265,25 @@ mod tests {
     }
 
     #[test]
+    fn search_keeps_original_labels_and_rejects_hidden_targets() {
+        let mut session = HintSession::new(7, targets(3)).unwrap();
+        assert!(!session.filter(&[1, 1]));
+        assert!(!session.filter(&[99]));
+        assert!(session.filter(&[2]));
+        assert_eq!(session.visible().map(|h| h.label.as_str()).collect::<Vec<_>>(), ["d"]);
+        assert_eq!(session.press('a', 7), Outcome::NoMatch);
+        assert_eq!(session.press('s', 7), Outcome::NoMatch);
+        assert_eq!(
+            session.press('d', 7),
+            Outcome::Selected {
+                generation: 7,
+                target: targets(3)[2],
+            }
+        );
+        assert_eq!(session.press('d', 7), Outcome::Closed);
+    }
+
+    #[test]
     fn stale_generation_and_cancel_never_select() {
         let mut session = HintSession::new(7, targets(1)).unwrap();
         assert_eq!(session.press('a', 8), Outcome::Closed);

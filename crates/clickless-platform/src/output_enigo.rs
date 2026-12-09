@@ -85,8 +85,8 @@ impl OutputBackend for EnigoAdapter {
     fn click_verified_physical(&mut self, x: i32, y: i32) -> Result<(), String> {
         use windows_sys::Win32::Foundation::POINT;
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-            GetAsyncKeyState, INPUT, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-            SendInput,
+            GetAsyncKeyState, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN,
+            MOUSEEVENTF_LEFTUP, MOUSEINPUT, SendInput,
         };
         use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
@@ -99,13 +99,14 @@ impl OutputBackend for EnigoAdapter {
         {
             return Err("Verified click interrupted before injection".into());
         }
-        let make = |flags| {
-            let mut input = INPUT {
-                r#type: INPUT_MOUSE,
-                ..Default::default()
-            };
-            input.Anonymous.mi.dwFlags = flags;
-            input
+        let make = |flags| INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dwFlags: flags,
+                    ..Default::default()
+                },
+            },
         };
         let pair = [make(MOUSEEVENTF_LEFTDOWN), make(MOUSEEVENTF_LEFTUP)];
         let size = std::mem::size_of::<INPUT>() as i32;

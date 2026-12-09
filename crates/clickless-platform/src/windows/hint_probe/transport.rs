@@ -113,13 +113,18 @@ pub fn worker_entry() -> Option<Result<(), String>> {
                     let session = provider.as_mut().ok_or("Provider unavailable")?;
                     Ok(encode_token(session.scroll(token, direction, deadline)?))
                 })(),
-                Kind::Verify => (|| {
+                Kind::Verify | Kind::PrepareClick => (|| {
                     let token = decode_token(&payload).map_err(|_| "Invalid verification token")?;
                     if token.worker_epoch != request.epoch {
                         return Err("Stale worker epoch".into());
                     }
                     let session = provider.as_mut().ok_or("Provider unavailable")?;
-                    Ok(encode_token(session.verify(token)?))
+                    let verified = if request.kind == Kind::PrepareClick {
+                        session.prepare_click(token)?
+                    } else {
+                        session.verify(token)?
+                    };
+                    Ok(encode_token(verified))
                 })(),
                 _ => return Err("Unexpected worker message".into()),
             };
@@ -364,12 +369,29 @@ impl Worker {
         })
     }
 
+    pub fn prepare_click(
+        &mut self,
+        token: SelectionToken,
+        until: Instant,
+    ) -> Result<SelectionToken, String> {
+        self.verify_kind(Kind::PrepareClick, token, until)
+    }
+
     pub fn verify(
         &mut self,
         token: SelectionToken,
         until: Instant,
     ) -> Result<SelectionToken, String> {
-        self.transact(Kind::Verify, &encode_token(token), until, |bytes| {
+        self.verify_kind(Kind::Verify, token, until)
+    }
+
+    fn verify_kind(
+        &mut self,
+        kind: Kind,
+        token: SelectionToken,
+        until: Instant,
+    ) -> Result<SelectionToken, String> {
+        self.transact(kind, &encode_token(token), until, |bytes| {
             let observed = decode_token(bytes).map_err(|_| "Invalid verification payload")?;
             if observed != token {
                 return Err("Stale verification reply".into());

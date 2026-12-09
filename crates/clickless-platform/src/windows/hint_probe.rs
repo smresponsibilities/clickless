@@ -438,6 +438,7 @@ struct RetainedGeneration {
     displays: Vec<super::display::Display>,
     candidates: HashMap<u64, RetainedCandidate>,
     scroll_mode: bool,
+    click_prepared: bool,
 }
 
 /// Thread-affine, read-only provider session. COM references are dropped
@@ -817,6 +818,7 @@ impl ProbeSession {
             displays,
             candidates: retained,
             scroll_mode,
+            click_prepared: false,
         });
         Ok((snapshot, visited))
     }
@@ -1021,11 +1023,26 @@ impl ProbeSession {
     /// evidence only, not dispatch authority. The supervisor must also
     /// enforce a cumulative request deadline and daemon-side scope.
     pub fn verify(&mut self, token: SelectionToken) -> Result<SelectionToken, String> {
-        let generation = self
+        self.verify_mode(token, false)
+    }
+
+    /// First click check retains the generation only on success. The
+    /// second check is the normal one-shot verify, after pointer movement.
+    pub fn prepare_click(&mut self, token: SelectionToken) -> Result<SelectionToken, String> {
+        self.verify_mode(token, true)
+    }
+
+    fn verify_mode(
+        &mut self,
+        token: SelectionToken,
+        prepare_click: bool,
+    ) -> Result<SelectionToken, String> {
+        let mut generation = self
             .retained
             .take()
             .ok_or("No active discovery generation")?;
         if generation.scroll_mode
+            || (prepare_click && generation.click_prepared)
             || token.worker_epoch != generation.epoch
             || token.generation != generation.generation
             || token.window != generation.snapshot_window
@@ -1130,6 +1147,10 @@ impl ProbeSession {
             {
                 self.guard(window, started, revision)?;
                 self.check_fixture_scope(window)?;
+                if prepare_click {
+                    generation.click_prepared = true;
+                    self.retained = Some(generation);
+                }
                 return Ok(token);
             }
             let role =
