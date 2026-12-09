@@ -7,14 +7,10 @@ on:
   workflow_dispatch:
   workflow_call:
 
-# Superseded PR checks must not occupy native runners; release calls remain independent.
-concurrency:
-  group: clickless-ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 # Same-repository push and PR events share a source-branch group.
 # Forks, tags, protected branches and manual runs remain isolated.
 # Preserve active semantic certification runs; newer revisions queue instead.
+# Main and release pushes use run-id groups so each gate runs independently.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}-${{ (github.ref_type == 'tag' || github.ref_protected || (github.head_ref || github.ref_name) == 'main' || (github.head_ref || github.ref_name) == 'master' || startsWith(github.head_ref || github.ref_name, 'release')) && github.run_id || 'branch' }}
   cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' && github.ref_type != 'tag' && !github.ref_protected && (github.head_ref || github.ref_name) != 'main' && (github.head_ref || github.ref_name) != 'master' && !startsWith(github.head_ref || github.ref_name, 'release') && (github.head_ref || github.ref_name) != 'feat/semantic-element-hints' }}
