@@ -123,7 +123,35 @@ jobs:
           ruby -c "$GITHUB_WORKSPACE/packaging/homebrew-tap/Casks/clickless.rb"
           ruby -c "$GITHUB_WORKSPACE/packaging/homebrew-tap/Formula/clickless.rb"
       - name: Test
+        env:
+          RUST_BACKTRACE: '1'
         run: cargo test --locked --workspace --all-targets --all-features
+      - name: Ten fresh WinUI cold-start acceptance runs
+        if: runner.os == 'Windows' && (github.workflow == 'Release assets' || github.head_ref == 'fix/winui-cold-start-release-20261210')
+        shell: pwsh
+        env:
+          RUST_BACKTRACE: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $evidence = Join-Path $env:RUNNER_TEMP 'winui-cold-start'
+          New-Item -ItemType Directory -Force -Path $evidence | Out-Null
+          for ($i = 1; $i -le 10; $i++) {
+            Write-Host "Cold-start attempt $i/10 (fresh test process)"
+            $log = Join-Path $evidence "attempt-$i.txt"
+            cargo test --locked -p clickless-platform --lib --all-features 'windows::winui_windows::tests::' -- --test-threads=1 2>&1 | Tee-Object -FilePath $log
+            if ($LASTEXITCODE -ne 0) { throw "WinUI cold-start attempt $i failed" }
+            $result = Get-Content -Raw $log
+            if ($result -notmatch 'test result: ok\. (\d+) passed; 0 failed' -or [int]$Matches[1] -lt 5) {
+              throw "WinUI cold-start attempt $i did not execute all five native tests"
+            }
+          }
+      - name: Retain cold-start regression evidence
+        if: always() && runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: winui-cold-start-evidence
+          path: ${{ runner.temp }}/winui-cold-start
+          if-no-files-found: ignore
       - name: Linux X11 overlay smoke test
         if: runner.os == 'Linux'
         run: xvfb-run -a cargo test -p clickless-platform t03_x11_smoke_maps_and_unmaps_grid --locked -- --ignored
@@ -252,6 +280,7 @@ jobs:
           path: windows-dependencies.json
           if-no-files-found: error
       - name: Install portable Windows archive and capture desktop UI
+        id: windows_desktop
         if: runner.os == 'Windows'
         shell: powershell
         run: |
@@ -271,7 +300,7 @@ jobs:
           }
           & ./scripts/capture_windows_desktop.ps1 -App clickless -InstallDir $install -OutputDir $evidence
       - uses: actions/upload-artifact@v4
-        if: ${{ always() && runner.os == 'Windows' }}
+        if: ${{ always() && runner.os == 'Windows' && (steps.windows_desktop.outcome == 'success' || steps.windows_desktop.outcome == 'failure') }}
         with:
           name: clickless-windows-desktop
           path: ${{ runner.temp }}/clickless-desktop-evidence

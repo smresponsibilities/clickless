@@ -792,9 +792,15 @@ mod tests {
     use super::*;
     static TEST_LOCK: Mutex<()> = Mutex::new(());
 
+    // A failed UI test still fails; do not turn the other four into unrelated
+    // PoisonError panics. This lock serializes tests, not application state.
+    fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+        TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
     #[test]
     fn t01_home_window_creates_with_four_buttons() {
-        let _lock = TEST_LOCK.lock().unwrap();
+        let _lock = test_lock();
         let window = HomeWindow::new(true, LogicalKey::CapsLock, true).expect("create home window");
         assert!(window.is_created());
         let root = window.ui.root.clone();
@@ -809,7 +815,7 @@ mod tests {
 
     #[test]
     fn t02_status_control_exists_and_view_names_the_saved_key() {
-        let _lock = TEST_LOCK.lock().unwrap();
+        let _lock = test_lock();
         let window = HomeWindow::new(true, LogicalKey::Space, true).expect("create home window");
         assert!(
             window
@@ -823,7 +829,7 @@ mod tests {
 
     #[test]
     fn t03_an_action_is_delivered_exactly_once() {
-        let _lock = TEST_LOCK.lock().unwrap();
+        let _lock = test_lock();
         let window = HomeWindow::new(true, LogicalKey::CapsLock, true).expect("create home window");
         assert_eq!(window.take_action(), None);
         *window.pending.lock().expect("Home actions") = Some(HomeAction::OpenSettings);
@@ -833,7 +839,7 @@ mod tests {
 
     #[test]
     fn t04_pause_toggle_updates_the_view_for_the_next_refresh() {
-        let _lock = TEST_LOCK.lock().unwrap();
+        let _lock = test_lock();
         let window = HomeWindow::new(true, LogicalKey::CapsLock, true).expect("create home window");
         window.refresh(false);
         assert!(
@@ -848,7 +854,7 @@ mod tests {
 
     #[test]
     fn practice_window_creates_with_start_skip_finish() {
-        let _lock = TEST_LOCK.lock().unwrap();
+        let _lock = test_lock();
         let window = PracticeWindow::new().expect("create practice window");
         assert!(window.is_created());
         let root = window.ui.root.clone();
