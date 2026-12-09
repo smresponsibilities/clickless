@@ -7,6 +7,7 @@ if ($env:GITHUB_ACTIONS -ne 'true') { throw 'Settings oracle requires isolated C
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 . (Join-Path $PSScriptRoot 'semantic-oracle-win32.ps1')
 . (Join-Path $PSScriptRoot 'semantic-window-evidence.ps1')
+. (Join-Path $PSScriptRoot 'semantic-settings-evidence.ps1')
 New-Item -ItemType Directory -Path $Evidence -Force | Out-Null
 $root = Join-Path $env:RUNNER_TEMP ('semantic-hosts-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $root | Out-Null
@@ -18,6 +19,7 @@ $client = $null
 $cases = @()
 $failures = @()
 $exe = (Resolve-Path -LiteralPath (Join-Path $BinaryDirectory 'clickless-settings.exe')).Path
+$ctl = (Resolve-Path -LiteralPath (Join-Path $BinaryDirectory 'clicklessctl.exe')).Path
 $clientScript = Join-Path $PSScriptRoot 'semantic-settings-uia-client.ps1'
 try {
     $env:LOCALAPPDATA = Join-Path $root 'local'
@@ -37,6 +39,7 @@ try {
             } else {
                 Remove-Item Env:CLICKLESS_SETTINGS_UI -ErrorAction SilentlyContinue
             }
+            $beforeHash = (Get-FileHash -LiteralPath $cfg -Algorithm SHA256).Hash
             $settings = Start-Process -FilePath $exe -ArgumentList @('--config',('"' + $cfg + '"')) -PassThru
             $title = if ($hostName -eq 'WinUI') { 'Clickless Settings' } else { 'Clickless' }
             $wait = [Diagnostics.Stopwatch]::StartNew()
@@ -56,21 +59,24 @@ try {
             if ($client.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $result)) { throw "$hostName UI Automation interaction failed; see $err" }
             $client.Dispose()
             $client = $null
+            $childReport = Get-Content -LiteralPath $result -Raw | ConvertFrom-Json
+            Assert-SemanticSettingsEvidence $childReport $hostName $settings.Id $previous $next
             # Save may run on a background executor (GPUI); require disk
             # evidence before closing, without overwriting the config.
             $watch = [Diagnostics.Stopwatch]::StartNew()
             do {
                 $raw = [IO.File]::ReadAllText($cfg)
-                $matchesMode = if ($next -eq 'Off') {
-                    $raw -notmatch '(?m)^semantic_hotkey\s*=\s*"(F8|F9)"'
-                } else {
-                    $raw -match ('(?m)^semantic_hotkey\s*=\s*"' + $next + '"')
-                }
+                $matchesMode = Test-SemanticSerializedMode $raw $next
                 if ($matchesMode) { break }
                 if ($settings.HasExited) { throw "$hostName exited before persisted Save" }
                 Start-Sleep -Milliseconds 50
             } while ($watch.ElapsedMilliseconds -lt 5000)
             if (-not $matchesMode) { throw "$hostName failed to persist $next" }
+            & $ctl --check-config --config $cfg
+            if ($LASTEXITCODE -ne 0) { throw "$hostName saved invalid configuration" }
+            $afterHash = (Get-FileHash -LiteralPath $cfg -Algorithm SHA256).Hash
+            if ($next -ceq $previous -and $beforeHash -ne $afterHash) { throw "$hostName changed config without Save" }
+            if ($next -cne $previous -and $beforeHash -eq $afterHash) { throw "$hostName Save did not change persisted bytes" }
             $afterScreenshot = Save-SemanticWindowEvidence $window ([uint32]$settings.Id) (Join-Path $Evidence "$hostName-$trial-after.png")
             $settings.Refresh()
             if (-not $settings.CloseMainWindow() -or -not $settings.WaitForExit(5000) -or $settings.ExitCode -ne 0) {
@@ -78,7 +84,8 @@ try {
             }
             $settings.Dispose()
             $settings = $null
-            $cases += [pscustomobject]@{ host=$hostName; previous=$previous; next=$next; readback=$true; persisted=$true; clean_close=$true; before_screenshot=$beforeScreenshot; after_screenshot=$afterScreenshot }
+            if ((Get-FileHash -LiteralPath $cfg -Algorithm SHA256).Hash -ne $afterHash) { throw "$hostName close changed persisted config" }
+            $cases += [pscustomobject]@{ host=$hostName; previous=$previous; next=$next; readback=$true; persisted=$true; config_valid=$true; config_sha256=$afterHash; save_invoked=$childReport.save_invoked; clean_close=$true; before_screenshot=$beforeScreenshot; after_screenshot=$afterScreenshot }
             $previous = $next
         }
         } catch {

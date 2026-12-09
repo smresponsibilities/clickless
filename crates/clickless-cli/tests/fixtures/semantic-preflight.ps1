@@ -151,3 +151,23 @@ $report = New-TestPackageReport
 $report.version = 'unknown'
 Assert-RejectsReport $report 'invalid version'
 Write-Host 'Package evidence validator preflight passed: 1 valid and 11 invalid reports'
+
+# Synthetic contract checks only, not a substitute for UIA or TOML validation.
+. (Join-Path $PSScriptRoot 'semantic-settings-evidence.ps1')
+if (-not (Test-SemanticSerializedMode 'semantic_hotkey = "off"' 'Off')) { throw 'Explicit off not recognized' }
+if (-not (Test-SemanticSerializedMode 'enabled = true' 'Off')) { throw 'Canonical omitted off not recognized' }
+if (-not (Test-SemanticSerializedMode 'semantic_hotkey = "F8"' 'F8')) { throw 'F8 not recognized' }
+if (-not (Test-SemanticSerializedMode 'semantic_hotkey = "F9"' 'F9')) { throw 'F9 not recognized' }
+foreach ($invalid in @('semantic_hotkey = "bogus"','semantic_hotkey =','semantic_hotkey = "F9"','semantic_hotkey = "off" extra',"semantic_hotkey = `"off`"`nsemantic_hotkey = `"F8`"")) {
+    if (Test-SemanticSerializedMode $invalid 'Off') { throw 'Invalid or active assignment accepted as Off' }
+}
+$validReport = [pscustomobject]@{host='WinUI';settings_pid=42;previous='Off';next='F8';readback=$true;save_invoked=$true}
+Assert-SemanticSettingsEvidence $validReport 'WinUI' 42 'Off' 'F8'
+$rejected = $false
+try { Assert-SemanticSettingsEvidence $validReport 'WinUI' 43 'Off' 'F8' } catch { $rejected = $true }
+if (-not $rejected) { throw 'Wrong UIA report PID accepted' }
+$validReport.save_invoked = $false
+$rejected = $false
+try { Assert-SemanticSettingsEvidence $validReport 'WinUI' 42 'Off' 'F8' } catch { $rejected = $true }
+if (-not $rejected) { throw 'Missing UIA save accepted' }
+Write-Host 'Settings evidence contract preflight passed'

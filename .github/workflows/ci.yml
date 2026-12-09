@@ -88,6 +88,12 @@ jobs:
           cargo test -p clickless-platform --locked --no-default-features --features semantic-hints,test-fixture-target --lib semantic_runtime::tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p clickless-platform --locked --no-default-features --features semantic-hints --lib lifecycle::tests
+      - name: Run native fallback settings geometry regressions
+        shell: pwsh
+        run: |
+          cargo test -p clickless-platform --locked --no-default-features --features semantic-hints --lib general_help_stays_inside_content_viewport
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p clickless-platform --locked --no-default-features --features semantic-hints --lib switching_settings_pages_resets_content_position
       - name: Windows semantic hook interaction oracle
         shell: powershell
         run: |
