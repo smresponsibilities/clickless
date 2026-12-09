@@ -13,3 +13,17 @@ Base inspected: 047bfdcbdcbbda3d131dc4a7e60b65f989c99527. PR #7, #11 and #12 are
 7. Confirm the public deb and its sidecar; cargo-binstall, AUR, Nix, Flatpak, official upstream package channels and other targets remain separate acceptance work. Do not claim support, catalog inclusion or unique downloads without evidence.
 
 No tag or release was created by this PR. No package was submitted to external repositories. Existing daily public validation stays intact.
+
+## Cancelled runner recovery (2026-12-10)
+
+Main manual run [48317271304](https://github.com/smresponsibilities/clickless/actions/runs/48317271304), SHA dac62948525c12c4a16694490bd7de1ebafdb018, completed the builds, assembly, Windows/Linux installs and Ubuntu deb. macOS Homebrew acceptance job 148392002042 was cancelled; step logs were unavailable, so the cancellation cause is unconfirmed. Candidate artifact 16294969781 is retained. Do not infer an application defect or native success from this cancellation.
+
+Avoid ref-shared cancellation in independent release runs and reusable package jobs. Never turn a cancellation into a pass. For this exact failure pattern, run the read-only planner:
+
+```bash
+python scripts/release_recovery.py 48317271304 dac62948525c12c4a16694490bd7de1ebafdb018
+````
+
+Review its proposed targeted `gh run rerun --job` command; it refuses a real test failure, wrong SHA, active run, missing or expired candidate, other unsuccessful jobs or any tag event. If approved, retry the single cancelled job using the retained candidate, not all builds. Confirm that all jobs and genuine macOS screenshot evidence are present. The old run certifies only its original SHA. For a new reviewed main commit, run a fresh candidate. A cancelled job still blocks tagging and publication. No screenshots or gates are bypassed.
+
+Local regression: ten consecutive runs of the recovery fixture suite, each testing one permitted and nine rejected scenarios (100 cases total); these are simulated metadata checks, not ten native CI runs.
