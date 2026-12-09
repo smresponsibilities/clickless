@@ -17,6 +17,7 @@ use std::collections::HashMap;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fields {
     pub enabled: bool,
+    pub semantic_hotkey: String,
     pub leader: String,
     pub start_speed_px_s: String,
     pub max_speed_px_s: String,
@@ -51,6 +52,10 @@ pub struct Fields {
 pub fn fields_from_config(config: &Config) -> Fields {
     Fields {
         enabled: config.enabled,
+        semantic_hotkey: config
+            .semantic_hotkey
+            .map_or("off", |key| key.name())
+            .into(),
         leader: logical_key_name(config.settings.leader).to_string(),
         start_speed_px_s: config.settings.start_speed_px_s.to_string(),
         max_speed_px_s: config.settings.max_speed_px_s.to_string(),
@@ -132,6 +137,8 @@ fn parse_i64(name: &str, raw: &str) -> Result<i64, String> {
 /// The only parser from Fields to Config. Keeps the window free of any
 /// duplicate validation; errors name the offending field.
 pub fn apply_fields(config: &mut Config, fields: &Fields) -> Result<(), String> {
+    config.semantic_hotkey = super::SemanticHotkey::parse(&fields.semantic_hotkey)
+        .map_err(|error| error.to_string())?;
     config.enabled = fields.enabled;
     config.settings.leader = parse_logical_key(&fields.leader)
         .map_err(|_| format!("leader key \"{}\" is not a known key", fields.leader))?;
@@ -367,6 +374,9 @@ impl SettingsEditor {
         mut runtime_apply: impl FnMut(&Config) -> Result<(), String>,
     ) -> Result<&Config, String> {
         self.draft.validate().map_err(|e| e.to_string())?;
+        if self.draft.semantic_hotkey != self.applied.semantic_hotkey {
+            return Err("Semantic activation requires restart; use standalone Settings.".into());
+        }
         runtime_apply(&self.draft)?;
         let draft = self.draft.clone();
         self.publish_applied(draft)
@@ -419,6 +429,7 @@ impl SettingsEditor {
     /// Dirty exactly when the defaults differ from the applied config.
     pub fn reset_all(&mut self) {
         self.draft = Config::default();
+        self.draft.semantic_hotkey = self.applied.semantic_hotkey;
         self.dirty = self.draft != self.applied;
     }
 
@@ -444,6 +455,36 @@ pub const DEFAULT_LEADER_FIELD: &str = "capslock";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn semantic_editor_requires_restart() {
+        let mut editor = SettingsEditor::new(Config::default());
+        let mut fields = fields_from_config(editor.draft());
+        assert_eq!(fields.semantic_hotkey, "off");
+        fields.semantic_hotkey = "F9".into();
+        editor.edit(&fields).unwrap();
+        assert!(editor.is_dirty());
+        assert!(
+            editor
+                .apply_to_runtime(|_| panic!("restart-only change reached runtime"))
+                .is_err()
+        );
+        assert_eq!(editor.applied().semantic_hotkey, None);
+        let saved = editor.draft().to_toml();
+        assert_eq!(&Config::parse(&saved).unwrap(), editor.draft());
+        fields.semantic_hotkey = "Ctrl+F9".into();
+        assert!(editor.edit(&fields).is_err());
+        assert_eq!(
+            editor.draft().semantic_hotkey,
+            Some(super::super::SemanticHotkey::F9)
+        );
+        editor.apply().unwrap();
+        editor.reset_all();
+        assert_eq!(
+            editor.draft().semantic_hotkey,
+            Some(super::super::SemanticHotkey::F9)
+        );
+    }
 
     #[test]
     fn fields_from_config_uses_canonical_names() {

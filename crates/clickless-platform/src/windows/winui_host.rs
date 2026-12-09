@@ -16,10 +16,10 @@ pub mod enabled {
     //! Win32 shell instead of leaving the owner without settings.
 
     use super::{
-        CHOICE_OPTIONS, DraftValue, draft_value, fields_from_config, fields_with_draft,
-        page_for_index,
+        DraftValue, draft_value, fields_from_config, fields_with_draft, page_for_index,
     };
     use clickless_core::config::editor::{Fields, SettingsEditor};
+    use clickless_core::config::editor_controls::choice_options;
     use clickless_core::config::{
         Config, SettingDescriptor, SettingKind, SettingsPage, settings_model,
     };
@@ -316,15 +316,25 @@ pub mod enabled {
         /// Save: apply to the runtime, then write through the atomic save. A
         /// failed write keeps the previous file and reports the error.
         fn save(&self) -> Result<String, String> {
+            let path = crate::settings_process::config_path()?;
             if std::env::args().any(|arg| arg == "--runtime") {
                 self.apply()?;
+                let editor = self.editor.lock().map_err(|_| LOCK_FAILED)?;
+                editor.save(&path).map_err(|error| error.to_string())?;
             } else {
                 self.sync_draft()?;
-                self.editor.lock().map_err(|_| LOCK_FAILED)?.apply()?;
+                let mut editor = self.editor.lock().map_err(|_| LOCK_FAILED)?;
+                if editor.draft().semantic_hotkey != editor.applied().semantic_hotkey
+                    && !semantic_access().0
+                {
+                    return Err(semantic_access().1.into());
+                }
+                editor
+                    .draft()
+                    .save_to_file(&path)
+                    .map_err(|e| e.to_string())?;
+                editor.apply()?;
             }
-            let path = crate::settings_process::config_path()?;
-            let editor = self.editor.lock().map_err(|_| LOCK_FAILED)?;
-            editor.save(&path).map_err(|error| error.to_string())?;
             Ok(path.display().to_string())
         }
 
@@ -1213,6 +1223,19 @@ pub mod enabled {
 
     /// Control for one card, matching the kind the shared model declares. These
     /// are the only widgets `read_control` knows how to read back.
+    fn semantic_access() -> (bool, &'static str) {
+        let standalone = std::env::current_exe().ok().is_some_and(|path| {
+            path.file_stem()
+                .is_some_and(|name| name.eq_ignore_ascii_case("clickless-settings"))
+        }) && !std::env::args().any(|arg| arg == "--runtime");
+        clickless_core::config::settings_model::semantic_activation_access(
+            true,
+            cfg!(feature = "semantic-hints"),
+            !standalone,
+            std::env::var_os("CLICKLESS_SEMANTIC_HOTKEY").is_some(),
+        )
+    }
+
     fn make_control(descriptor: &SettingDescriptor, fields: &Fields) -> Result<Control, String> {
         let value = draft_value(fields, descriptor.key);
         if descriptor.key == "leader" {
@@ -1284,8 +1307,8 @@ pub mod enabled {
                 number.cast::<Control>().map_err(|e| e.to_string())
             }
             SettingKind::Choice => {
-                let combo = Interface::cast::<ComboBox>(&winui3::Microsoft::UI::Xaml::Markup::XamlReader::Load(&HSTRING::from(r#"<ComboBox xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" AutomationProperties.Name="Grid style" />"#)).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-                for (label, _draft) in CHOICE_OPTIONS {
+                let combo: ComboBox = named_control("ComboBox", descriptor.title)?;
+                for &(label, _draft) in choice_options(descriptor.key) {
                     let item = ComboBoxItem::new().map_err(|error| error.to_string())?;
                     item.SetContent(&text_block(label, 14.0)?)
                         .map_err(|error| error.to_string())?;
@@ -1295,7 +1318,7 @@ pub mod enabled {
                         .Append(&item)
                         .map_err(|error| error.to_string())?;
                 }
-                let selected = CHOICE_OPTIONS
+                let selected = choice_options(descriptor.key)
                     .iter()
                     .position(|(_label, draft)| *draft == value)
                     .unwrap_or(0);
@@ -1303,7 +1326,13 @@ pub mod enabled {
                     .SetSelectedIndex(selected as i32)
                     .map_err(|error| error.to_string())?;
                 combo.SetWidth(180.0).map_err(|error| error.to_string())?;
-                Interface::cast::<Control>(&combo).map_err(|error| error.to_string())
+                let control = Interface::cast::<Control>(&combo).map_err(|e| e.to_string())?;
+                if descriptor.key == "semantic_hotkey" {
+                    control
+                        .SetIsEnabled(semantic_access().0)
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok(control)
             }
             SettingKind::Color => {
                 let picker: ColorPicker = named_control("ColorPicker", descriptor.title)?;
@@ -1444,6 +1473,8 @@ pub mod enabled {
         description
             .SetText(&HSTRING::from(if descriptor.key == "mouse_bindings" {
                 "Record a key, choose its action, and remove any shortcuts you do not need."
+            } else if descriptor.key == "semantic_hotkey" {
+                semantic_access().1
             } else {
                 descriptor.description
             }))
@@ -1636,13 +1667,15 @@ mod tests {
     fn card_rows_render_general_page_from_draft() {
         let editor = SettingsEditor::new(Config::default());
         let rows = card_rows(&editor, SettingsPage::General);
-        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.len(), 4);
         assert_eq!(rows[0].key, "enabled");
         assert_eq!(rows[0].value, "On");
         assert_eq!(rows[1].key, "leader");
         assert_eq!(rows[1].value, "capslock");
         assert_eq!(rows[2].key, "hold_ms");
         assert_eq!(rows[2].value, "200");
+        assert_eq!(rows[3].key, "semantic_hotkey");
+        assert_eq!(rows[3].value, "off");
     }
 
     #[test]

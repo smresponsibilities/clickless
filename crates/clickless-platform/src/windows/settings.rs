@@ -1409,6 +1409,13 @@ pub mod win {
         unsafe {
             Fields {
                 enabled: get_check(hwnd, ID_ENABLED),
+                semantic_hotkey: EDITOR.with(|cell| {
+                    cell.borrow()
+                        .as_ref()
+                        .and_then(|editor| editor.draft().semantic_hotkey)
+                        .map_or("off", |key| key.name())
+                        .into()
+                }),
                 leader: get_text(hwnd, ID_LEADER),
                 start_speed_px_s: get_text(hwnd, ID_START_SPEED),
                 max_speed_px_s: get_text(hwnd, ID_MAX_SPEED),
