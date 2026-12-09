@@ -184,3 +184,7 @@ The session guard already prevents saves while the daemon runs, but two standalo
 ### Production injection observation
 
 Observe each F8/F9 fixture-marked key independently for 750 ms, checking cursor, fixture click count, foreground, daemon liveness and visible semantic overlay on each sample. Retain sample count. Read initial cursor after establishing physical DPI context. This closes the previous delayed-only observation gap but remains sampled, not proof that no sub-sample transient occurred. Latest exact-head native gate pending.
+
+### Locked build and main reconciliation inventory
+
+Compared exact candidate 855471d and main 047bfdc, common ancestor d2fd336: 90 candidate-only and 43 main-only commits, seven overlapping changed paths (three byte-identical imported scripts). Main-only lockfile, Linux input, release/distribution workflows and security/native package checks must survive reconciliation. Document overlap in semantic-integration-audit-20261209.md. Apply --locked to candidate matrix check/build/Clippy/test/slow explorer, matching main policy without changing tests. No integration or dependency resolution; exact-head CI pending.

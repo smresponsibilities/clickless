@@ -143,7 +143,7 @@ jobs:
           $runtimeInstall = Start-Process -FilePath $runtimeInstaller -ArgumentList '--quiet' -Wait -PassThru -WindowStyle Hidden
           if ($runtimeInstall.ExitCode -ne 0) { throw "Windows App SDK install failed: $($runtimeInstall.ExitCode)" }
       - name: Check clickless-platform without default features
-        run: cargo check -p clickless-platform --no-default-features
+        run: cargo check --locked -p clickless-platform --no-default-features
       - name: Check signing orchestration fixtures
         if: runner.os != 'Windows'
         shell: bash
@@ -153,9 +153,9 @@ jobs:
       - name: Check Homebrew release updates
         run: python scripts/test-homebrew-updaters.py
       - name: Build
-        run: cargo build
+        run: cargo build --locked
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - name: Check desktop installer
         if: runner.os == 'Linux'
         shell: bash
@@ -211,14 +211,14 @@ jobs:
           ruby -c "$GITHUB_WORKSPACE/packaging/homebrew-tap/Casks/clickless.rb"
           ruby -c "$GITHUB_WORKSPACE/packaging/homebrew-tap/Formula/clickless.rb"
       - name: Test
-        run: cargo test --workspace --all-targets --all-features --no-fail-fast -- --show-output
+        run: cargo test --locked --workspace --all-targets --all-features --no-fail-fast -- --show-output
       - name: Linux X11 overlay smoke test
         if: runner.os == 'Linux'
         run: xvfb-run -a cargo test -p clickless-platform t03_x11_smoke_maps_and_unmaps_grid --locked -- --ignored
       - name: Verify crate archives
         run: cargo package --workspace --locked
       - name: Slow canonical state and fuzz tests in release mode
-        run: cargo test --release --workspace -- bfs_covers_canonical_states seeded_fuzz_reports_every_failure
+        run: cargo test --locked --release --workspace -- bfs_covers_canonical_states seeded_fuzz_reports_every_failure
 
       - name: Build feature-enabled Windows release archive and test extracted binaries
         id: semantic_archive

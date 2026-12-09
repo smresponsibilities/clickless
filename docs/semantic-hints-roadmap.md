@@ -192,3 +192,7 @@ Native offline Save oracle now covers guard contention and rejected-draft retent
 All Windows standalone settings hosts now reject stale parsed configuration baselines under the startup/save guard. Lifecycle regressions cover conflicts, invalid files, deletion and refreshed save. No claim of cross-session or arbitrary external-writer atomicity.
 
 Production injected-input rejection now samples every 15 ms requested interval during each 750 ms trial, with foreground and daemon-liveness checks. Actual sampling cadence is scheduler-dependent; continuous hardware trace remains outside hosted evidence.
+
+### Integration compatibility checkpoint
+
+See [three-way integration audit](semantic-integration-audit-20261209.md): seven shared changed paths, three byte-identical script additions; preserve main's locked dependency pins, Linux tray/registration fixes and release/distribution/security gates. Candidate full matrix uses locked build/check/test/Clippy commands. No merge performed.
