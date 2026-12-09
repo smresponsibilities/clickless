@@ -560,8 +560,33 @@ impl ProbeSession {
                     .map_err(|_| "Cannot configure UIA cached property")?;
             }
         }
-        let root = unsafe { automation.ElementFromHandleBuildCache(window, &cache) }
-            .map_err(|_| "Cannot resolve foreground accessibility root")?;
+        // Some UIA providers fail the combined cache request, or resolve the
+        // element but fail its cache build, while the foreground window is
+        // still registering its provider. Retry the identical same-HWND
+        // resolution within the existing cooperative budget; guard rejects
+        // every stale or over-budget attempt, so no deadline or identity
+        // assertion is weakened.
+        let root = loop {
+            self.guard(window, started, revision)?;
+            let element = match unsafe { automation.ElementFromHandleBuildCache(window, &cache) } {
+                Ok(element) => element,
+                Err(_) => match unsafe { automation.ElementFromHandle(window) } {
+                    Ok(element) => element,
+                    Err(_) => {
+                        std::thread::sleep(Duration::from_millis(25));
+                        continue;
+                    }
+                },
+            };
+            self.guard(window, started, revision)?;
+            match unsafe { element.BuildUpdatedCache(&cache) } {
+                Ok(cached) => break cached,
+                Err(_) => {
+                    std::thread::sleep(Duration::from_millis(25));
+                    continue;
+                }
+            }
+        };
         unsafe {
             cache
                 .SetTreeScope(TreeScope_Children)
