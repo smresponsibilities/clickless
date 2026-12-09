@@ -1,0 +1,448 @@
+name: Distribution candidates
+on:
+  push:
+    branches: [ci/distribution-candidates]
+  pull_request:
+    paths:
+      - 'scripts/prepare_distribution.py'
+      - 'scripts/test_prepare_distribution.py'
+      - 'scripts/download_metrics.py'
+      - 'scripts/audit_linux_abi.py'
+      - 'scripts/verify_distribution_bundle.py'
+      - 'scripts/plan_distribution_update.py'
+      - 'scripts/ci_package_linux_desktop.sh'
+      - 'scripts/install_ci_linux_desktop_deps.sh'
+      - 'scripts/ci_virtual_keyboard.py'
+      - 'scripts/capture_unix_desktop.py'
+      - 'scripts/capture_windows_desktop.ps1'
+      - 'scripts/with_ci_desktop.sh'
+      - 'scripts/prepare_winget.py'
+      - '.github/workflows/distribution-candidates.yml'
+  release:
+    types: [published]
+  schedule:
+    - cron: '41 5 * * *'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Public stable version without v (blank selects latest)
+        required: false
+        type: string
+permissions:
+  contents: read
+jobs:
+  candidates:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.generate.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python scripts/test_prepare_distribution.py
+      - name: Check Linux package fixture script and host ELF audit
+        run: |
+          bash -n scripts/ci_package_linux_desktop.sh
+          bash -n scripts/install_ci_linux_desktop_deps.sh
+          mkdir -p "$RUNNER_TEMP/abi-fixture"
+          printf '#include <stdio.h>\nint main(void) { puts("ABI fixture"); return 0; }\n' > "$RUNNER_TEMP/abi-fixture/main.c"
+          cc "$RUNNER_TEMP/abi-fixture/main.c" -o "$RUNNER_TEMP/abi-fixture/clickless"
+          cp "$RUNNER_TEMP/abi-fixture/clickless" "$RUNNER_TEMP/abi-fixture/clicklessctl"
+          cp "$RUNNER_TEMP/abi-fixture/clickless" "$RUNNER_TEMP/abi-fixture/clickless-settings"
+          python scripts/audit_linux_abi.py "$RUNNER_TEMP/abi-fixture"/{clickless,clicklessctl,clickless-settings}
+      - name: Validate synthetic package syntax (never publish)
+        run: |
+          PYTHONPATH=scripts python - <<'PY'
+          import hashlib, pathlib
+          from prepare_distribution import render, NAMES
+          for name, content in render("0.0.0", {n: hashlib.sha256(n.encode()).hexdigest() for n in NAMES}).items():
+              p = pathlib.Path("/tmp/clickless-fixture") / name
+              p.parent.mkdir(parents=True, exist_ok=True)
+              p.write_text(content)
+          PY
+          ruby -c /tmp/clickless-fixture/homebrew/Casks/clickless.rb
+          ruby -c /tmp/clickless-fixture/homebrew/Formula/clickless-linux.rb
+          python -m json.tool /tmp/clickless-fixture/scoop/bucket/clickless.json >/dev/null
+      - name: Validate Scoop manifest with pinned upstream schema
+        run: |
+          python -m pip install jsonschema==4.23.0
+          curl --fail --silent --show-error --location --retry 3 --max-time 60 https://raw.githubusercontent.com/ScoopInstaller/Scoop/fdd8f6a77e42e9650a53b0a6f033b92f263e6dc5/schema.json -o "$RUNNER_TEMP/scoop-schema.json"
+          python - "$RUNNER_TEMP/scoop-schema.json" /tmp/clickless-fixture/scoop/bucket/clickless.json <<'PY'
+          import json, sys
+          from pathlib import Path
+          from jsonschema import Draft7Validator
+          schema, manifest = [json.loads(Path(p).read_text()) for p in sys.argv[1:]]
+          Draft7Validator.check_schema(schema)
+          Draft7Validator(schema).validate(manifest)
+          print("Official Scoop manifest schema passed")
+          PY
+      - name: Test existing Windows manifest generator
+        run: python scripts/test_prepare_winget.py
+      - name: Generate from exact published release if available
+        id: generate
+        if: github.event_name != 'release' || !github.event.release.prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.version }}
+        run: |
+          args=()
+          if [ -n "$REQUESTED" ]; then args+=(--version "${REQUESTED#v}"); fi
+          python scripts/prepare_distribution.py "${args[@]}" --audit-linux --out distribution-out
+          if [ -f distribution-out/version.txt ]; then
+            echo "version=$(cat distribution-out/version.txt)" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Repeat public dry run and compare candidates
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -d distribution-out ]; then
+            python scripts/prepare_distribution.py --version "$(cat distribution-out/version.txt)" --audit-linux --out distribution-repeat
+            diff -r distribution-out distribution-repeat
+          else
+            echo "No public stable release; independent real-package repeat is not applicable."
+          fi
+      - name: Check Ruby syntax and manifest JSON
+        run: |
+          if [ -d distribution-out ]; then
+            ruby -c distribution-out/homebrew/Casks/clickless.rb
+            ruby -c distribution-out/homebrew/Formula/clickless-linux.rb
+            python -m json.tool distribution-out/scoop/bucket/clickless.json >/dev/null
+            python -m jsonschema -i distribution-out/scoop/bucket/clickless.json "$RUNNER_TEMP/scoop-schema.json"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: steps.generate.outputs.version != ''
+        with:
+          name: distribution-candidates
+          path: distribution-out
+          if-no-files-found: error
+
+  download-metrics:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python scripts/download_metrics.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clickless-download-metrics
+          path: clickless-download-metrics.json
+          if-no-files-found: error
+          retention-days: 90
+
+  homebrew-native:
+    name: Homebrew native definitions (${{ matrix.os }})
+    needs: candidates
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_ANALYTICS: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Locate native Homebrew
+        run: |
+          set -euo pipefail
+          if [ "$(uname -s)" = Linux ]; then
+            test -x /home/linuxbrew/.linuxbrew/bin/brew
+            echo /home/linuxbrew/.linuxbrew/bin >> "$GITHUB_PATH"
+          else
+            command -v brew
+          fi
+      - uses: actions/download-artifact@v4
+        if: needs.candidates.outputs.version != ''
+        with:
+          name: distribution-candidates
+          path: verified
+      - name: Verify public candidate before loading any Ruby definition
+        if: needs.candidates.outputs.version != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.candidates.outputs.version }}
+        run: python scripts/verify_distribution_bundle.py verified "$VERSION" --public
+      - name: Load candidate definitions through native Homebrew
+        env:
+          VERSION: ${{ needs.candidates.outputs.version }}
+        run: |
+          set -euo pipefail
+          brew --version
+          root="$RUNNER_TEMP/clickless-local-tap"
+          mkdir -p "$root"
+          if [ -n "$VERSION" ]; then
+            cp -R verified/homebrew/. "$root/"
+          else
+            PYTHONPATH=scripts python - "$root" <<'PY'
+          import hashlib, sys
+          from pathlib import Path
+          from prepare_distribution import render, NAMES
+          root = Path(sys.argv[1])
+          for name, content in render("0.0.0", {n: hashlib.sha256(n.encode()).hexdigest() for n in NAMES}).items():
+              if name.startswith("homebrew/"):
+                  p = root / name.removeprefix("homebrew/")
+                  p.parent.mkdir(parents=True, exist_ok=True)
+                  p.write_text(content)
+          PY
+          fi
+          git -C "$root" init -q
+          git -C "$root" add .
+          git -C "$root" -c user.name=CI -c user.email=ci@example.invalid commit -qm "Local validation tap"
+          brew tap clickless-ci/candidates "$root"
+          if [ "$(uname -s)" = Linux ]; then
+            kind=formula
+            package=clickless-ci/candidates/clickless-linux
+          else
+            kind=cask
+            package=clickless-ci/candidates/clickless
+          fi
+          if brew help trust >/dev/null 2>&1; then
+            brew trust "--$kind" "$package"
+          fi
+          brew info "--$kind" --json=v2 "$package" > "$RUNNER_TEMP/brew-info.json"
+          python - "$RUNNER_TEMP/brew-info.json" "$kind" "${VERSION:-0.0.0}" <<'PY'
+          import json, sys
+          from pathlib import Path
+          info = json.loads(Path(sys.argv[1]).read_text())
+          if sys.argv[2] == "formula":
+              entries = info["formulae"]
+              assert len(entries) == 1
+              assert entries[0]["versions"]["stable"] == sys.argv[3]
+          else:
+              entries = info["casks"]
+              assert len(entries) == 1
+              assert entries[0]["version"] == sys.argv[3]
+          print("Native Homebrew resolved the expected package version")
+          PY
+          if [ -n "$VERSION" ]; then
+            brew fetch "--$kind" "$package"
+          else
+            echo "Fixture metadata only; no synthetic package fetched or installed."
+          fi
+      - name: Install Linux runtime and private desktop prerequisites
+        if: needs.candidates.outputs.version != '' && runner.os == 'Linux'
+        run: |
+          bash scripts/install_ci_linux_desktop_deps.sh
+      - name: Install and launch the exact Homebrew package
+        if: needs.candidates.outputs.version != ''
+        env:
+          VERSION: ${{ needs.candidates.outputs.version }}
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/brew-desktop"
+          mkdir -p "$evidence"
+          if [ "$(uname -s)" = Linux ]; then
+            kind=formula
+            package=clickless-ci/candidates/clickless-linux
+          else
+            kind=cask
+            package=clickless-ci/candidates/clickless
+          fi
+          trap 'brew uninstall "--$kind" "$package" || true' EXIT
+          brew install "--$kind" "$package"
+          if [ "$kind" = formula ]; then
+            brew test "$package"
+            bin="$(brew --prefix "$package")/bin"
+            for name in clickless clicklessctl clickless-settings; do
+              test -x "$bin/$name"
+              ldd "$bin/$name" > "$evidence/$name.ldd" 2>&1
+              if grep -q 'not found' "$evidence/$name.ldd"; then cat "$evidence/$name.ldd"; exit 1; fi
+            done
+            bash scripts/ci_package_linux_desktop.sh "$bin" "$evidence"
+          else
+            bin="/Applications/Clickless.app/Contents/MacOS"
+            codesign --verify --deep --strict /Applications/Clickless.app
+            for name in Clickless clicklessctl clickless-settings; do
+              test -x "$bin/$name"
+              lipo "$bin/$name" -verify_arch arm64 x86_64
+            done
+            python -m venv "$RUNNER_TEMP/brew-gui-venv"
+            "$RUNNER_TEMP/brew-gui-venv/bin/pip" install Pillow==12.0.0
+            "$RUNNER_TEMP/brew-gui-venv/bin/python" scripts/capture_unix_desktop.py --app clickless --bin-dir "$bin" --out "$evidence" --allow-unavailable-macos
+          fi
+          test "$("$bin/clicklessctl" --version)" = "clickless $VERSION"
+          brew uninstall "--$kind" "$package"
+          trap - EXIT
+          if [ "$kind" = cask ]; then test ! -e /Applications/Clickless.app; fi
+          for name in clickless clicklessctl clickless-settings; do
+            test ! -e "$(brew --prefix)/bin/$name"
+          done
+          python - "$evidence/desktop-evidence.json" <<'PY'
+          import json, sys
+          from pathlib import Path
+          report = json.loads(Path(sys.argv[1]).read_text())
+          if report["status"] != "passed":
+              raise SystemExit("Installed desktop not certified: " + str(report))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always() && needs.candidates.outputs.version != ''
+        with:
+          name: homebrew-installed-desktop-${{ runner.os }}
+          path: ${{ runner.temp }}/brew-desktop
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: homebrew-native-${{ runner.os }}
+          path: ${{ runner.temp }}/brew-info.json
+          if-no-files-found: warn
+
+  scoop-installed:
+    needs: candidates
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        if: needs.candidates.outputs.version != ''
+        with:
+          name: distribution-candidates
+          path: verified
+      - name: Verify public candidate provenance before installation
+        if: needs.candidates.outputs.version != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.candidates.outputs.version }}
+        run: python scripts/verify_distribution_bundle.py verified "$env:VERSION" --public
+      - name: Install official Windows App SDK runtime
+        if: needs.candidates.outputs.version != ''
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path $env:RUNNER_TEMP 'WindowsAppRuntimeInstall-x64.exe'
+          Invoke-WebRequest 'https://aka.ms/windowsappsdk/2.0/latest/windowsappruntimeinstall-x64.exe' -OutFile $installer
+          $signature = Get-AuthenticodeSignature -LiteralPath $installer
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'Microsoft Corporation') { throw 'Invalid Windows App SDK installer signature' }
+          $p = Start-Process -FilePath $installer -ArgumentList '--quiet' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Windows App SDK install failed: $($p.ExitCode)" }
+      - name: Bootstrap Scoop in isolated runner directory
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:SCOOP = Join-Path $env:RUNNER_TEMP 'clickless-scoop'
+          if (Test-Path $env:SCOOP) { throw 'Scoop test root must be fresh' }
+          $installer = Join-Path $env:RUNNER_TEMP 'scoop-install.ps1'
+          Invoke-WebRequest 'https://raw.githubusercontent.com/ScoopInstaller/Install/e983215f03f87e63e341337fe106fb5fc9c35bd1/install.ps1' -OutFile $installer
+          & $installer -ScoopDir $env:SCOOP -RunAsAdmin
+          if ($LASTEXITCODE -ne 0) { throw 'Scoop bootstrap failed' }
+          $root = Join-Path $env:SCOOP 'apps/scoop/current'
+          $revision = (git -C $root rev-parse HEAD | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $revision -notmatch '^[a-f0-9]{40}$') { throw 'Scoop revision unavailable' }
+          $scoop = Join-Path $root 'bin/scoop.ps1'
+          & $scoop --version
+          if ($LASTEXITCODE -ne 0) { throw 'Native Scoop version probe failed' }
+          "SCOOP=$env:SCOOP" >> $env:GITHUB_ENV
+          "CLICKLESS_SCOOP_SCRIPT=$scoop" >> $env:GITHUB_ENV
+          "Scoop bootstrap verified at $revision" | Tee-Object -FilePath "$env:RUNNER_TEMP/scoop-bootstrap.txt"
+      - name: Install, verify and remove Scoop package
+        if: needs.candidates.outputs.version != ''
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.candidates.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $scoop = $env:CLICKLESS_SCOOP_SCRIPT
+          $evidence = Join-Path $env:RUNNER_TEMP 'scoop-desktop'
+          New-Item -ItemType Directory -Force -Path $evidence | Out-Null
+          try {
+            & $scoop install (Resolve-Path verified/scoop/bucket/clickless.json).Path
+            if ($LASTEXITCODE -ne 0) { throw 'Scoop install failed' }
+            $installed = Join-Path $env:SCOOP "apps/clickless/$env:VERSION"
+            foreach ($name in @('clickless','clicklessctl','clickless-settings')) {
+              if (!(Test-Path -LiteralPath (Join-Path $installed "$name.exe") -PathType Leaf)) { throw "Missing installed $name" }
+              if (!(Test-Path -LiteralPath (Join-Path $env:SCOOP "shims/$name.exe") -PathType Leaf)) { throw "Missing Scoop shim $name" }
+            }
+            $actual = (& (Join-Path $installed 'clicklessctl.exe') --version | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0 -or $actual -ne "clickless $env:VERSION") { throw "Wrong installed version: $actual" }
+            & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/capture_windows_desktop.ps1 -App clickless -InstallDir $installed -OutputDir $evidence
+            if ($LASTEXITCODE -ne 0) { throw 'Installed Scoop desktop failed' }
+          } finally {
+            if (Test-Path (Join-Path $env:SCOOP 'apps/clickless/current')) {
+              & $scoop uninstall clickless
+              if ($LASTEXITCODE -ne 0) { throw 'Scoop uninstall failed' }
+            }
+          }
+          if (Test-Path (Join-Path $env:SCOOP 'apps/clickless/current')) { throw 'Scoop installation remains' }
+          foreach ($name in @('clickless','clicklessctl','clickless-settings')) {
+            if (Test-Path (Join-Path $env:SCOOP "shims/$name.exe")) { throw "Scoop shim remains: $name" }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scoop-bootstrap
+          path: ${{ runner.temp }}/scoop-bootstrap.txt
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always() && needs.candidates.outputs.version != ''
+        with:
+          name: scoop-installed-desktop
+          path: ${{ runner.temp }}/scoop-desktop
+          if-no-files-found: error
+
+  package-update-plan:
+    needs: [candidates, homebrew-native, scoop-installed]
+    if: needs.candidates.outputs.version != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: distribution-candidates
+          path: verified
+      - name: Read destination package repositories and check duplicate submissions
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.candidates.outputs.version }}
+        run: python scripts/plan_distribution_update.py verified "$VERSION" --out package-update-plan.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-update-plan
+          path: package-update-plan.json
+          if-no-files-found: error
+
+  destination-probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check actual destination API before release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/plan_distribution_update.py --probe --out destination-probe.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: destination-probe
+          path: destination-probe.json
+          if-no-files-found: error
