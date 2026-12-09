@@ -411,6 +411,29 @@ mod tests {
     }
 
     #[test]
+    fn query_touch_renews_idle_but_never_revives_stale_scope() {
+        let mut c = Controller::default();
+        let request = c.begin(SCOPE, 0, 10, 100).unwrap();
+        c.accept(request, SCOPE, 1, snapshot(request, SCOPE))
+            .unwrap();
+        assert!(c.touch(SCOPE, 90));
+        assert!(c.touch(SCOPE, 180));
+        assert!(c.selection().is_none());
+        assert_eq!(c.visible().count(), 1);
+        assert!(!c.touch(SCOPE, 280));
+        assert!(c.snapshot().is_none());
+        let request = c.begin(SCOPE, 281, 10, 100).unwrap();
+        c.accept(request, SCOPE, 282, snapshot(request, SCOPE))
+            .unwrap();
+        let changed = Scope {
+            worker_epoch: 4,
+            ..SCOPE
+        };
+        assert!(!c.touch(changed, 283));
+        assert!(c.snapshot().is_none());
+    }
+
+    #[test]
     fn human_selection_lasts_beyond_discovery_deadline() {
         let mut c = Controller::default();
         let r = c.begin(SCOPE, 0, 10, 100).unwrap();

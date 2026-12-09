@@ -321,7 +321,6 @@ fn edge_virtual_controls_verify_and_unrelated_tie_is_rejected() {
         .unwrap();
 }
 
-
 // Use the production foreground path, not the read-only fixture override.
 // The WPF host independently observes its own offsets and physical bounds.
 #[cfg(feature = "test-fixture-target")]
