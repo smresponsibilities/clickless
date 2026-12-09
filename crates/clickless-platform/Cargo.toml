@@ -9,8 +9,26 @@ edition = "2024"
 build = "build.rs"
 
 [features]
+# Explicit read-only CI fixture scope; never part of default builds.
+test-fixture-target = ["semantic-hints"]
 default = []
 gpui-settings = []
+semantic-hints = [
+    "dep:windows",
+    "windows/Win32_Foundation",
+    "windows/Win32_System_Com",
+    "windows/Win32_System_Ole",
+    "windows/Win32_System_Variant",
+    "windows/Win32_UI_Accessibility",
+    "windows/Win32_UI_WindowsAndMessaging",
+    "windows-sys/Win32_Security_Authorization",
+    "windows-sys/Win32_Security_Cryptography",
+    "windows-sys/Win32_Storage_FileSystem",
+    "windows-sys/Win32_System_IO",
+    "windows-sys/Win32_System_JobObjects",
+    "windows-sys/Win32_System_Pipes",
+    "windows-sys/Win32_System_RemoteDesktop",
+]
 winui3 = [
     "dep:winio-winui3",
     "dep:windows-core",
@@ -25,6 +43,7 @@ enigo = "0.6"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
+    "Win32_UI_Accessibility",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Controls",

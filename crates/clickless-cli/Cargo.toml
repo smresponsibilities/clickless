@@ -24,10 +24,13 @@ name = "clickless-settings"
 path = "src/bin/clickless-settings.rs"
 
 [features]
+# Explicit read-only CI fixture scope; never part of default builds.
+test-fixture-target = ["semantic-hints", "clickless-platform/test-fixture-target"]
 # Windows-only visual settings shell (WinUI 3). The native Win32 shell remains
 # available in builds without this feature.
 default = ["winui3", "gpui-settings"]
 winui3 = ["clickless-platform/winui3"]
+semantic-hints = ["clickless-platform/semantic-hints"]
 gpui-settings = ["clickless-platform/gpui-settings", "dep:gpui-kit"]
 
 [dependencies]

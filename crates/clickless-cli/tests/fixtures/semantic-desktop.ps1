@@ -1,0 +1,215 @@
+param(
+    [Parameter(Mandatory=$true)][ValidateSet('native','edge','edge-virtual')][string]$Mode,
+    [Parameter(Mandatory=$true)][string]$Directory
+)
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @'
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+public static class FixtureWindow {
+    private delegate bool EnumProc(IntPtr h, IntPtr l);
+    [DllImport("user32.dll")] private static extern bool EnumWindows(EnumProc cb, IntPtr l);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetWindowText(IntPtr h, StringBuilder text, int size);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+    public static IntPtr Find(string title) {
+        IntPtr result = IntPtr.Zero;
+        EnumWindows((h, l) => {
+            var text = new StringBuilder(512);
+            if (IsWindowVisible(h) && GetWindowText(h, text, text.Capacity) > 0 && text.ToString().Contains(title)) {
+                result = h;
+                return false;
+            }
+            return true;
+        }, IntPtr.Zero);
+        return result;
+    }
+}
+'@
+$token = 'ClicklessFixture-' + [guid]::NewGuid().ToString('N')
+$ready = Join-Path $Directory 'ready'
+$stop = Join-Path $Directory 'stop'
+function Publish-Window([IntPtr]$Window) {
+    if ([FixtureWindow]::GetForegroundWindow() -ne $Window) {
+        [void][FixtureWindow]::SetForegroundWindow($Window)
+    }
+    if ([FixtureWindow]::IsWindowVisible($Window)) {
+        # Publish atomically; the reader never sees a partial numeric value.
+        $temporary = $ready + '.tmp'
+        [IO.File]::WriteAllText($temporary, $Window.ToInt64().ToString())
+        Move-Item -LiteralPath $temporary -Destination $ready -Force
+        return $true
+    }
+    return $false
+}
+if ($Mode -eq 'native') {
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -AssemblyName System.Drawing
+    $form = New-Object Windows.Forms.Form
+    $form.Text = $token
+    $form.StartPosition = 'CenterScreen'
+    $form.ClientSize = New-Object Drawing.Size(600, 340)
+    $button = New-Object Windows.Forms.Button
+    $button.Text = 'Fixture action'
+    $button.SetBounds(30, 30, 180, 40)
+    $form.Controls.Add($button)
+    $check = New-Object Windows.Forms.CheckBox
+    $check.Text = 'Fixture checkbox'
+    $check.SetBounds(30, 100, 180, 35)
+    $form.Controls.Add($check)
+    $password = New-Object Windows.Forms.TextBox
+    $password.UseSystemPasswordChar = $true
+    $password.Text = 'FakeSecret#99'
+    $password.SetBounds(30, 180, 220, 30)
+    $form.Controls.Add($password)
+    $disabled = New-Object Windows.Forms.Button
+    $disabled.Enabled = $false
+    $disabled.Text = 'Disabled fixture'
+    $disabled.SetBounds(280, 30, 180, 40)
+    $form.Controls.Add($disabled)
+    $timer = New-Object Windows.Forms.Timer
+    $timer.Interval = 50
+    $end = [DateTime]::UtcNow.AddSeconds(60)
+    $timer.Add_Tick({
+        if ((Test-Path -LiteralPath $stop) -or [DateTime]::UtcNow -ge $end) {
+            $timer.Stop()
+            $form.Close()
+        } elseif (-not (Test-Path -LiteralPath $ready)) {
+            $form.Activate()
+            [void](Publish-Window $form.Handle)
+        }
+    })
+    $timer.Start()
+    try { [void]$form.ShowDialog() } finally { $timer.Dispose(); $form.Dispose() }
+    if (-not (Test-Path -LiteralPath $ready)) { throw 'Native fixture did not publish visible window' }
+    exit 0
+}
+$edge = @(
+    (Join-Path ${env:ProgramFiles(x86)} 'Microsoft\Edge\Application\msedge.exe'),
+    (Join-Path $env:ProgramFiles 'Microsoft\Edge\Application\msedge.exe')
+) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+if (-not $edge) { throw 'Expected Edge is missing on windows-latest' }
+$html = Join-Path $Directory 'fixture.html'
+$profile = Join-Path $Directory 'profile'
+@"
+<!doctype html>
+<html><head><title>$token</title><meta charset="utf-8">
+<style>body{font:20px Arial;margin:24px} button,input,a{display:inline-block;margin:16px;padding:12px} aside{height:160px;width:220px;overflow:auto;border:1px solid} main{height:180px;overflow:auto}</style>
+</head><body><button>Fixture action</button><a href="#target" style="padding:0"><img alt="Nested fixture link" width="120" height="64" style="display:block;background:#a8b9ca" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"></a>
+<label>Protected fixture <input type="password" value="FakeSecret#99"></label>
+<div role="tab" aria-label="Tab Label" tabindex="0" style="position:relative;width:160px;height:52px"><button style="position:absolute;inset:0;margin:0">Close</button></div>
+<div style="position:relative;width:160px;height:52px"><button style="position:absolute;inset:0;margin:0">Sibling A</button><button style="position:absolute;inset:0;margin:0">Sibling B</button></div>
+<div style="overflow-y:auto;height:120px"><div style="height:320px">Scrollable fixture pane</div></div>
+<aside><p>Sidebar</p><div style="height:480px">Scroll fixture</div></aside>
+<main id="target"><button onclick="this.style.marginLeft='50px'">Move fixture</button><div style="height:600px">Main scroll fixture</div></main>
+</body></html>
+"@ | Set-Content -LiteralPath $html -Encoding UTF8
+$url = ([uri]$html).AbsoluteUri
+$arguments = @('--force-renderer-accessibility', '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--disable-gpu',
+    "--user-data-dir=`"$profile`"", '--window-size=1280,800', "`"$url`"")
+$launcher = Start-Process -FilePath $edge -ArgumentList $arguments -PassThru
+$window = [IntPtr]::Zero
+try {
+    $end = [DateTime]::UtcNow.AddSeconds(30)
+    while ([DateTime]::UtcNow -lt $end) {
+        $window = [FixtureWindow]::Find($token)
+        if ($window -ne [IntPtr]::Zero -and (Publish-Window $window)) { break }
+        Start-Sleep -Milliseconds 100
+    }
+    if (-not (Test-Path -LiteralPath $ready)) {
+        throw 'Edge fixture window missing'
+    }
+    if ($Mode -eq 'edge-virtual') {
+        # Independent read-only oracle over the isolated synthetic page only.
+        # Never write accessible text or browser chrome data to evidence.
+        Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase
+        $root = [System.Windows.Automation.AutomationElement]::FromHandle($window)
+        $ae = [System.Windows.Automation.AutomationElement]
+        $scope = [System.Windows.Automation.TreeScope]::Descendants
+        $types = [System.Windows.Automation.ControlType]
+        $documentCondition = New-Object System.Windows.Automation.PropertyCondition($ae::ControlTypeProperty, $types::Document)
+        $document = $null
+        $nodes = @{}
+        $end = [DateTime]::UtcNow.AddSeconds(8)
+        function Find-FixtureNode($parent, [string[]]$names, $type) {
+            foreach ($name in $names) {
+                $nc = New-Object System.Windows.Automation.PropertyCondition($ae::NameProperty, $name)
+                $tc = New-Object System.Windows.Automation.PropertyCondition($ae::ControlTypeProperty, $type)
+                $condition = New-Object System.Windows.Automation.AndCondition($nc, $tc)
+                $node = $parent.FindFirst($scope, $condition)
+                if ($node) { return $node }
+            }
+            return $null
+        }
+        while ([DateTime]::UtcNow -lt $end) {
+            $document = $root.FindFirst($scope, $documentCondition)
+            if ($document) {
+                $nodes['link'] = Find-FixtureNode $document @('x Nested fixture link','Nested fixture link') $types::Hyperlink
+                $nodes['close'] = Find-FixtureNode $document @('Close') $types::Button
+                $nodes['tab'] = Find-FixtureNode $document @('Tab Label') $types::TabItem
+                $nodes['a'] = Find-FixtureNode $document @('Sibling A') $types::Button
+                $nodes['b'] = Find-FixtureNode $document @('Sibling B') $types::Button
+                if (@($nodes.Values | Where-Object { $_ -ne $null }).Count -eq 5) { break }
+            }
+            Start-Sleep -Milliseconds 250
+        }
+        $records = @()
+        foreach ($key in @('link','close','tab','a','b')) {
+            $node = $nodes[$key]
+            if (-not $node) { throw "Fixture oracle node missing: $key" }
+            $rect = $node.Current.BoundingRectangle
+            $point = New-Object System.Windows.Point
+            if (-not $node.TryGetClickablePoint([ref]$point)) {
+                $point = [System.Windows.Point]::new((($rect.Left + $rect.Right) / 2), (($rect.Top + $rect.Bottom) / 2))
+            }
+            $x = [long][Math]::Round($point.X, [MidpointRounding]::AwayFromZero)
+            $y = [long][Math]::Round($point.Y, [MidpointRounding]::AwayFromZero)
+            $records += "$key $x $y"
+            if ($key -eq 'link') {
+                # The independent raw walker must start at a passive child,
+                # not at the link itself, before the worker's verify counts.
+                $hit = $ae::FromPoint([System.Windows.Point]::new($x, $y))
+                if (-not $hit -or $hit.Current.ControlType -notin @($types::Text, $types::Image)) {
+                    throw 'Fixture link point did not hit a passive Text or Image leaf'
+                }
+                $leafId = $hit.GetRuntimeId()
+                $parentId = $node.GetRuntimeId()
+                if (-not $leafId -or -not $parentId -or
+                    (($leafId -join ',') -eq ($parentId -join ','))) {
+                    throw 'Fixture leaf runtime identity is not distinct from the link'
+                }
+                $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
+                $hops = 0
+                while ($hit -and -not $hit.Equals($node) -and $hops -lt 8) {
+                    if ($hit.Current.ControlType -notin @($types::Text, $types::Image, $types::Group)) {
+                        throw 'Fixture link hit encountered a non-passive element'
+                    }
+                    $hit = $walker.GetParent($hit)
+                    $hops++
+                }
+                if (-not $hit -or -not $hit.Equals($node) -or $hops -eq 0) {
+                    throw "Fixture link did not expose a passive raw-view descendant (hops=$hops)"
+                }
+                $records += "link_leaf $hops 0"
+            }
+        }
+        $oracle = Join-Path $Directory 'oracle'
+        [IO.File]::WriteAllLines($oracle + '.tmp', [string[]]$records)
+        Move-Item -LiteralPath ($oracle + '.tmp') -Destination $oracle -Force
+    }
+    $end = [DateTime]::UtcNow.AddSeconds(45)
+    while (-not (Test-Path -LiteralPath $stop) -and [DateTime]::UtcNow -lt $end) {
+        Start-Sleep -Milliseconds 100
+    }
+} finally {
+    # Close the independently identified fixture window, never all Edge processes.
+    if ($window -ne [IntPtr]::Zero) {
+        [void][FixtureWindow]::PostMessage($window, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+    }
+    if (-not $launcher.HasExited) {
+        [void]$launcher.WaitForExit(2000)
+    }
+}

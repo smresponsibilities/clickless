@@ -1,0 +1,421 @@
+//! Pure lifecycle. No input dispatch or provider calls.
+use super::snapshot::{DiscoverySnapshot, SelectionToken, WindowIdentity};
+use super::{BuildError, Hint, HintSession, Outcome};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Scope {
+    pub worker_epoch: u64,
+    pub window: WindowIdentity,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Request {
+    generation: u64,
+    scope: Scope,
+    discovery_deadline_ms: u64,
+    idle_ms: u64,
+}
+
+impl Request {
+    pub fn generation(self) -> u64 {
+        self.generation
+    }
+
+    pub fn scope(self) -> Scope {
+        self.scope
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    InvalidScope,
+    ClockReversed,
+    Exhausted,
+    Stale,
+    Expired,
+    InvalidSnapshot(BuildError),
+}
+
+#[derive(Debug)]
+struct Active {
+    snapshot: DiscoverySnapshot,
+    session: HintSession,
+    idle_ms: u64,
+    expires_ms: u64,
+}
+
+#[derive(Debug, Default)]
+pub struct Controller {
+    generation: u64,
+    last_now_ms: Option<u64>,
+    pending: Option<Request>,
+    active: Option<Active>,
+    selected: Option<(SelectionToken, u64)>,
+}
+
+impl Controller {
+    pub fn cancel(&mut self) {
+        self.pending = None;
+        self.active = None;
+        self.selected = None;
+    }
+
+    fn observe_clock(&mut self, now_ms: u64) -> Result<(), Failure> {
+        if self.last_now_ms.is_some_and(|last| now_ms < last) {
+            self.cancel();
+            return Err(Failure::ClockReversed);
+        }
+        self.last_now_ms = Some(now_ms);
+        Ok(())
+    }
+
+    pub fn begin(
+        &mut self,
+        scope: Scope,
+        now_ms: u64,
+        discovery_ms: u64,
+        idle_ms: u64,
+    ) -> Result<Request, Failure> {
+        self.cancel();
+        self.observe_clock(now_ms)?;
+        if scope.worker_epoch == 0
+            || scope.window.token == 0
+            || scope.window.process_id == 0
+            || discovery_ms == 0
+            || idle_ms == 0
+        {
+            return Err(Failure::InvalidScope);
+        }
+        self.generation = self.generation.checked_add(1).ok_or(Failure::Exhausted)?;
+        let request = Request {
+            generation: self.generation,
+            scope,
+            discovery_deadline_ms: now_ms.checked_add(discovery_ms).ok_or(Failure::Exhausted)?,
+            idle_ms,
+        };
+        self.pending = Some(request);
+        Ok(request)
+    }
+
+    fn scope_of(snapshot: &DiscoverySnapshot) -> Scope {
+        Scope {
+            worker_epoch: snapshot.worker_epoch(),
+            window: snapshot.window(),
+        }
+    }
+
+    pub fn accept(
+        &mut self,
+        request: Request,
+        scope: Scope,
+        now_ms: u64,
+        snapshot: DiscoverySnapshot,
+    ) -> Result<(), Failure> {
+        if self.pending != Some(request) {
+            return Err(Failure::Stale);
+        }
+        self.pending = None;
+        self.observe_clock(now_ms)?;
+        if scope != request.scope
+            || Self::scope_of(&snapshot) != scope
+            || snapshot.generation() != request.generation
+        {
+            return Err(Failure::Stale);
+        }
+        if now_ms >= request.discovery_deadline_ms {
+            return Err(Failure::Expired);
+        }
+        let session = HintSession::new_ergonomic(
+            request.generation,
+            snapshot.candidates().iter().map(|c| c.target).collect(),
+        )
+        .map_err(Failure::InvalidSnapshot)?;
+        self.active = Some(Active {
+            snapshot,
+            session,
+            idle_ms: request.idle_ms,
+            expires_ms: now_ms
+                .checked_add(request.idle_ms)
+                .ok_or(Failure::Exhausted)?,
+        });
+        Ok(())
+    }
+
+    pub fn invalidate_if_changed(&mut self, scope: Scope, now_ms: u64) {
+        if self.observe_clock(now_ms).is_err() {
+            return;
+        }
+        let stale =
+            self.pending
+                .is_some_and(|r| r.scope != scope || now_ms >= r.discovery_deadline_ms)
+                || self.active.as_ref().is_some_and(|a| {
+                    Self::scope_of(&a.snapshot) != scope || now_ms >= a.expires_ms
+                })
+                || self.selected.is_some_and(|(token, expiry)| {
+                    token.worker_epoch != scope.worker_epoch
+                        || token.window != scope.window
+                        || now_ms >= expiry
+                });
+        if stale {
+            self.cancel();
+        }
+    }
+
+    pub fn visible(&self) -> impl Iterator<Item = &Hint> {
+        self.active.iter().flat_map(|a| a.session.visible())
+    }
+
+    pub fn snapshot(&self) -> Option<&DiscoverySnapshot> {
+        self.active.as_ref().map(|a| &a.snapshot)
+    }
+
+    pub fn press(&mut self, key: char, scope: Scope, now_ms: u64) -> Outcome {
+        self.invalidate_if_changed(scope, now_ms);
+        let Some(active) = &mut self.active else {
+            return Outcome::Closed;
+        };
+        let generation = active.snapshot.generation();
+        let outcome = active.session.press(key, generation);
+        if matches!(outcome, Outcome::Pending | Outcome::Selected { .. }) {
+            let Some(expiry) = now_ms.checked_add(active.idle_ms) else {
+                self.cancel();
+                return Outcome::Closed;
+            };
+            active.expires_ms = expiry;
+        }
+        if let Outcome::Selected { target, .. } = outcome {
+            let candidate = active
+                .snapshot
+                .candidates()
+                .iter()
+                .find(|c| c.target == target)
+                .copied();
+            self.selected = candidate.map(|candidate| {
+                (
+                    SelectionToken {
+                        worker_epoch: scope.worker_epoch,
+                        generation,
+                        window: scope.window,
+                        candidate,
+                    },
+                    active.expires_ms,
+                )
+            });
+            self.active = None;
+        }
+        outcome
+    }
+
+    pub fn backspace(&mut self, scope: Scope, now_ms: u64) -> Outcome {
+        self.invalidate_if_changed(scope, now_ms);
+        let Some(active) = &mut self.active else {
+            return Outcome::Closed;
+        };
+        let Some(expiry) = now_ms.checked_add(active.idle_ms) else {
+            self.cancel();
+            return Outcome::Closed;
+        };
+        active.expires_ms = expiry;
+        active.session.backspace()
+    }
+
+    pub fn selection(&self) -> Option<SelectionToken> {
+        self.selected.map(|(token, _)| token)
+    }
+
+    /// One-shot correlation of a native verifier response. The verifier
+    /// must independently check the live target, scope, point and policy.
+    /// Equality here alone is not authorization to dispatch input.
+    pub fn take_verified(
+        &mut self,
+        requested: SelectionToken,
+        scope: Scope,
+        now_ms: u64,
+        observed: Option<SelectionToken>,
+    ) -> Option<SelectionToken> {
+        if self.selection()? != requested {
+            return None;
+        }
+        self.invalidate_if_changed(scope, now_ms);
+        let (token, _) = self.selected.take()?;
+        (observed == Some(token)).then_some(token)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::grid::Rect;
+    use crate::hints::Target;
+    use crate::hints::snapshot::{Candidate, CoordinateSpace, Monitor, PointOrigin, SemanticRole};
+
+    const SCOPE: Scope = Scope {
+        worker_epoch: 3,
+        window: WindowIdentity {
+            token: 42,
+            process_id: 8,
+            process_creation: 12,
+            revision: 1,
+        },
+    };
+    const CANDIDATE: Candidate = Candidate {
+        target: Target {
+            id: 1,
+            bounds: Rect {
+                x: -100,
+                y: 10,
+                width: 20,
+                height: 20,
+            },
+        },
+        point: (-90, 20),
+        point_origin: PointOrigin::InferredCenter,
+        role: SemanticRole::Edit,
+        is_password: true,
+    };
+
+    fn snapshot(request: Request, scope: Scope) -> DiscoverySnapshot {
+        DiscoverySnapshot::new(
+            scope.worker_epoch,
+            request.generation(),
+            scope.window,
+            CoordinateSpace::WindowsPhysicalPixels,
+            vec![Monitor {
+                bounds: Rect::new(-200, 0, 200, 200),
+                scale_percent: 100,
+            }],
+            vec![CANDIDATE],
+        )
+        .unwrap()
+    }
+
+    fn select(c: &mut Controller, time: u64) -> SelectionToken {
+        let r = c.begin(SCOPE, time, 10, 100).unwrap();
+        c.accept(r, SCOPE, time + 1, snapshot(r, SCOPE)).unwrap();
+        assert!(matches!(
+            c.press('a', SCOPE, time + 2),
+            Outcome::Selected { .. }
+        ));
+        c.selection().unwrap()
+    }
+
+    #[test]
+    fn late_scan_does_not_replace_new_generation() {
+        let mut c = Controller::default();
+        let old = c.begin(SCOPE, 0, 10, 100).unwrap();
+        let new = c.begin(SCOPE, 1, 10, 100).unwrap();
+        assert_eq!(
+            c.accept(old, SCOPE, 2, snapshot(old, SCOPE)),
+            Err(Failure::Stale)
+        );
+        c.accept(new, SCOPE, 3, snapshot(new, SCOPE)).unwrap();
+        assert_eq!(c.visible().count(), 1);
+    }
+
+    #[test]
+    fn cancellation_and_discovery_deadline_discard_reply() {
+        let mut c = Controller::default();
+        let r = c.begin(SCOPE, 0, 10, 100).unwrap();
+        c.cancel();
+        assert_eq!(
+            c.accept(r, SCOPE, 1, snapshot(r, SCOPE)),
+            Err(Failure::Stale)
+        );
+        let r = c.begin(SCOPE, 1, 10, 100).unwrap();
+        assert_eq!(
+            c.accept(r, SCOPE, 11, snapshot(r, SCOPE)),
+            Err(Failure::Expired)
+        );
+    }
+
+    #[test]
+    fn human_selection_lasts_beyond_discovery_deadline() {
+        let mut c = Controller::default();
+        let r = c.begin(SCOPE, 0, 10, 100).unwrap();
+        c.accept(r, SCOPE, 9, snapshot(r, SCOPE)).unwrap();
+        assert!(matches!(c.press('a', SCOPE, 50), Outcome::Selected { .. }));
+        assert_eq!(c.selection().unwrap().candidate, CANDIDATE);
+    }
+
+    #[test]
+    fn scope_and_worker_epoch_invalidate_even_same_window() {
+        let mut c = Controller::default();
+        let r = c.begin(SCOPE, 0, 10, 100).unwrap();
+        let other = Scope {
+            worker_epoch: 4,
+            ..SCOPE
+        };
+        assert_eq!(
+            c.accept(r, SCOPE, 1, snapshot(r, other)),
+            Err(Failure::Stale)
+        );
+        let token = select(&mut c, 2);
+        let changed = Scope {
+            window: WindowIdentity {
+                revision: 2,
+                ..SCOPE.window
+            },
+            ..SCOPE
+        };
+        assert_eq!(c.take_verified(token, changed, 5, Some(token)), None);
+    }
+
+    #[test]
+    fn selection_is_one_shot_and_preserves_point_provenance() {
+        let mut c = Controller::default();
+        let token = select(&mut c, 0);
+        assert_eq!(token.candidate, CANDIDATE);
+        assert_eq!(c.take_verified(token, SCOPE, 3, Some(token)), Some(token));
+        assert_eq!(c.take_verified(token, SCOPE, 4, Some(token)), None);
+        let token = select(&mut c, 5);
+        let changed = SelectionToken {
+            candidate: Candidate {
+                point: (-89, 20),
+                ..token.candidate
+            },
+            ..token
+        };
+        assert_eq!(c.take_verified(token, SCOPE, 8, Some(changed)), None);
+        assert_eq!(c.selection(), None);
+    }
+
+    #[test]
+    fn partial_snapshot_remains_selectable_but_requires_matching_verification() {
+        let mut c = Controller::default();
+        for (start, verified) in [(0, false), (4, true)] {
+            let r = c.begin(SCOPE, start, 10, 100).unwrap();
+            c.accept(r, SCOPE, start + 1, snapshot(r, SCOPE).with_truncated(true))
+                .unwrap();
+            assert!(c.snapshot().unwrap().truncated());
+            assert!(matches!(
+                c.press('a', SCOPE, start + 2),
+                Outcome::Selected { .. }
+            ));
+            let token = c.selection().unwrap();
+            let expected = verified.then_some(token);
+            assert_eq!(c.take_verified(token, SCOPE, start + 3, expected), expected);
+            assert_eq!(c.selection(), None);
+        }
+    }
+
+    #[test]
+    fn old_validation_does_not_consume_new_selection() {
+        let mut c = Controller::default();
+        let old = select(&mut c, 0);
+        let new = select(&mut c, 3);
+        assert_eq!(c.take_verified(old, SCOPE, 6, Some(old)), None);
+        assert_eq!(c.take_verified(new, SCOPE, 6, Some(new)), Some(new));
+    }
+
+    #[test]
+    fn backwards_clock_and_idle_expiry_fail_closed() {
+        let mut c = Controller::default();
+        let token = select(&mut c, 0);
+        assert_eq!(c.take_verified(token, SCOPE, 1, Some(token)), None);
+        assert_eq!(c.begin(SCOPE, 1, 10, 100), Err(Failure::ClockReversed));
+        let token = select(&mut c, 3);
+        assert_eq!(c.take_verified(token, SCOPE, 105, Some(token)), None);
+        assert_eq!(c.begin(SCOPE, u64::MAX, 1, 100), Err(Failure::Exhausted));
+        assert_eq!(c.begin(SCOPE, u64::MAX, 1, 0), Err(Failure::InvalidScope));
+    }
+}

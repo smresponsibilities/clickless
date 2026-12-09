@@ -1,0 +1,885 @@
+//! Explicit read-only UI Automation diagnostic. No hooks, names, values,
+//! screenshots, invocation, pointer output, or persistent identifiers.
+use ::windows::Win32::Foundation::{HWND, POINT};
+use ::windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+    SAFEARRAY,
+};
+use ::windows::Win32::System::Ole::{
+    SafeArrayDestroy, SafeArrayGetDim, SafeArrayGetElement, SafeArrayGetElemsize,
+    SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayGetVartype,
+};
+use ::windows::Win32::System::Variant::{
+    VARIANT, VT_ARRAY, VT_BOOL, VT_I4, VT_R8, VariantToDoubleArray,
+};
+use ::windows::Win32::UI::Accessibility::{
+    CUIAutomation8, IUIAutomation2, IUIAutomationElement, TreeScope_Children, TreeScope_Element,
+    UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
+    UIA_ClickablePointPropertyId, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId,
+    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_GroupControlTypeId,
+    UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_IsEnabledPropertyId,
+    UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_ListItemControlTypeId,
+    UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId, UIA_RuntimeIdPropertyId,
+    UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TreeItemControlTypeId,
+};
+use ::windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+use clickless_core::grid::Rect;
+use clickless_core::hints::geometry::{provisional_center, visible_bounds};
+use clickless_core::hints::snapshot::{
+    Candidate, CoordinateSpace, DiscoverySnapshot, Monitor, PointOrigin, SelectionToken,
+    SemanticRole, WindowIdentity as SnapshotWindow,
+};
+use clickless_core::hints::{MAX_TARGETS, Target};
+use std::collections::{HashMap, HashSet};
+#[cfg(feature = "test-fixture-target")]
+#[doc(hidden)]
+pub mod fixture_validation;
+mod foreground;
+mod integrity;
+mod occlusion;
+pub mod transport;
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, RECT};
+use windows_sys::Win32::System::Threading::{
+    GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows_sys::Win32::UI::HiDpi::{
+    AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetThreadDpiAwarenessContext,
+    SetProcessDpiAwarenessContext, SetThreadDpiAwarenessContext,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GA_ROOT, GetAncestor, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, WindowFromPoint,
+};
+
+const MAX_NODES: usize = 2048;
+const MAX_PROVIDER_CHILDREN: usize = 20_000;
+const MAX_DEPTH: usize = 40;
+const BUDGET: Duration = Duration::from_secs(5);
+
+#[derive(Debug)]
+pub struct ProbeStats {
+    pub visited: usize,
+    pub candidates: usize,
+}
+
+struct Apartment;
+
+impl Apartment {
+    fn initialize() -> Result<Self, String> {
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
+            .ok()
+            .map_err(|_| "UIA COM initialization failed")?;
+        Ok(Self)
+    }
+}
+
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
+}
+
+/// Call before creating UI or initializing COM in feature-enabled binaries.
+/// A manifest may already have fixed the process context; verify the
+/// effective context rather than treating any access-denied as success.
+pub fn verify_startup_dpi() -> Result<(), String> {
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        if AreDpiAwarenessContextsEqual(
+            GetThreadDpiAwarenessContext(),
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        ) == 0
+        {
+            return Err("Semantic hints require effective PerMonitorV2 DPI awareness.".into());
+        }
+    }
+    Ok(())
+}
+
+// Keep physical screen coordinates consistent with UIA for this diagnostic.
+struct DpiContext(DPI_AWARENESS_CONTEXT);
+
+impl DpiContext {
+    fn enter() -> Result<Self, String> {
+        let previous =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        if previous.is_null() {
+            return Err("Cannot establish per-monitor DPI awareness.".into());
+        }
+        Ok(Self(previous))
+    }
+}
+
+impl Drop for DpiContext {
+    fn drop(&mut self) {
+        unsafe { SetThreadDpiAwarenessContext(self.0) };
+    }
+}
+
+// This identity is sampled before and after the scan. It is not an event
+// revision: away-and-back focus or same-process HWND reuse can still evade it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WindowIdentity {
+    pid: u32,
+    thread: u32,
+    creation: u64,
+    root: usize,
+}
+
+impl WindowIdentity {
+    fn capture(window: HWND) -> Result<Self, String> {
+        let root = unsafe { GetAncestor(window.0, GA_ROOT) };
+        if root.is_null() {
+            return Err("Cannot resolve foreground root.".into());
+        }
+        let mut pid = 0;
+        let thread = unsafe { GetWindowThreadProcessId(window.0, &mut pid) };
+        if thread == 0 || pid == 0 {
+            return Err("Cannot identify foreground window.".into());
+        }
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if process.is_null() {
+            return Err("Foreground process is unavailable or protected.".into());
+        }
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let ok =
+            unsafe { GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user) };
+        unsafe { CloseHandle(process) };
+        let mut current_pid = 0;
+        let current_thread = unsafe { GetWindowThreadProcessId(window.0, &mut current_pid) };
+        if ok == 0 || current_pid != pid || current_thread != thread {
+            return Err("Foreground process identity changed or was unavailable.".into());
+        }
+        Ok(Self {
+            pid,
+            thread,
+            root: root as usize,
+            creation: (u64::from(creation.dwHighDateTime) << 32)
+                | u64::from(creation.dwLowDateTime),
+        })
+    }
+}
+
+fn window_bounds(window: HWND) -> Result<Rect, String> {
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(window.0, &mut rect) } == 0 {
+        return Err("Foreground window geometry unavailable.".into());
+    }
+    let bounds = Rect::new(
+        i64::from(rect.left),
+        i64::from(rect.top),
+        i64::from(rect.right) - i64::from(rect.left),
+        i64::from(rect.bottom) - i64::from(rect.top),
+    );
+    if bounds.width <= 0 || bounds.height <= 0 {
+        return Err("Foreground window has no visible bounds.".into());
+    }
+    Ok(bounds)
+}
+
+fn guard(
+    window: HWND,
+    started: Instant,
+    watch: &foreground::Watch,
+    revision: u64,
+) -> Result<(), String> {
+    if started.elapsed() >= BUDGET {
+        return Err("UIA scan exceeded its cooperative time budget.".into());
+    }
+    if unsafe { GetForegroundWindow() } != window || watch.revision()? != revision {
+        return Err("Foreground window changed; discarded scan.".into());
+    }
+    Ok(())
+}
+
+// UIA returns S_OK plus NULL at a leaf or final sibling. windows-core
+// 0.62 maps that null interface to Error::empty(), not E_POINTER.
+// Actual failing HRESULTs (including E_POINTER) must discard the scan.
+fn optional_element(
+    result: ::windows::core::Result<IUIAutomationElement>,
+) -> Result<Option<IUIAutomationElement>, String> {
+    match result {
+        Ok(element) => Ok(Some(element)),
+        Err(error) if error.code() == ::windows::core::Error::empty().code() => Ok(None),
+        Err(_) => Err("UIA tree traversal failed.".into()),
+    }
+}
+
+fn decode_point(value: &VARIANT) -> Option<(i64, i64)> {
+    if value.vt().0 != (VT_ARRAY.0 | VT_R8.0) {
+        return None;
+    }
+    // SAFETY: exact non-BYREF VT_ARRAY | VT_R8 checked above. The
+    // VARIANT owns the array and remains alive throughout conversion.
+    let array = unsafe { value.Anonymous.Anonymous.Anonymous.parray };
+    if array.is_null() || unsafe { SafeArrayGetDim(array) } != 1 {
+        return None;
+    }
+    // Use the OS conversion routine rather than borrowing raw pvData.
+    // No manual array lock or borrowed kernel/provider pointer escapes.
+    if unsafe { SafeArrayGetVartype(array) }.ok()? != VT_R8
+        || unsafe { SafeArrayGetElemsize(array) } != 8
+    {
+        return None;
+    }
+    let lower = unsafe { SafeArrayGetLBound(array, 1) }.ok()?;
+    let upper = unsafe { SafeArrayGetUBound(array, 1) }.ok()?;
+    if i64::from(upper) - i64::from(lower) + 1 != 2 {
+        return None;
+    }
+    let mut coords = [0.0_f64; 2];
+    let mut count = 0;
+    unsafe { VariantToDoubleArray(value, &mut coords, &mut count) }.ok()?;
+    if count != 2
+        || coords
+            .iter()
+            .any(|v| !v.is_finite() || *v < f64::from(i32::MIN) || *v > f64::from(i32::MAX))
+    {
+        return None;
+    }
+    Some((coords[0].round() as i64, coords[1].round() as i64))
+}
+
+// A bounded cache read avoids one GetRuntimeId RPC per discovered element.
+fn runtime_id(array: *const SAFEARRAY) -> Option<Vec<i32>> {
+    if array.is_null()
+        || unsafe { SafeArrayGetDim(array) } != 1
+        || unsafe { SafeArrayGetVartype(array) }.ok()? != VT_I4
+        || unsafe { SafeArrayGetElemsize(array) } != 4
+    {
+        return None;
+    }
+    let lo = unsafe { SafeArrayGetLBound(array, 1) }.ok()?;
+    let hi = unsafe { SafeArrayGetUBound(array, 1) }.ok()?;
+    let count = i64::from(hi) - i64::from(lo) + 1;
+    if !(1..=64).contains(&count) {
+        return None;
+    }
+    let mut values = Vec::with_capacity(count as usize);
+    for index in lo..=hi {
+        let mut value = 0_i32;
+        unsafe { SafeArrayGetElement(array, &index, (&mut value as *mut i32).cast()) }.ok()?;
+        values.push(value);
+    }
+    Some(values)
+}
+
+fn cached_runtime_id(element: &IUIAutomationElement) -> Option<Vec<i32>> {
+    let value = unsafe { element.GetCachedPropertyValueEx(UIA_RuntimeIdPropertyId, true) }.ok()?;
+    if value.vt().0 != (VT_ARRAY.0 | VT_I4.0) {
+        return None;
+    }
+    runtime_id(unsafe { value.Anonymous.Anonymous.Anonymous.parray })
+}
+
+struct OwnedRuntimeId(*mut SAFEARRAY);
+
+impl Drop for OwnedRuntimeId {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            let _ = unsafe { SafeArrayDestroy(self.0) };
+        }
+    }
+}
+
+fn live_runtime_id(element: &IUIAutomationElement) -> Option<Vec<i32>> {
+    let array = OwnedRuntimeId(unsafe { element.GetRuntimeId() }.ok()?);
+    runtime_id(array.0)
+}
+
+fn password_status(element: &IUIAutomationElement) -> Option<bool> {
+    let value = unsafe { element.GetCachedPropertyValueEx(UIA_IsPasswordPropertyId, true) }.ok()?;
+    if value.vt() != VT_BOOL {
+        return None;
+    }
+    bool::try_from(&value).ok()
+}
+
+fn semantic_role(
+    role: ::windows::Win32::UI::Accessibility::UIA_CONTROLTYPE_ID,
+) -> Option<SemanticRole> {
+    let roles = [
+        (UIA_ButtonControlTypeId, SemanticRole::Button),
+        (UIA_CheckBoxControlTypeId, SemanticRole::Toggle),
+        (UIA_ComboBoxControlTypeId, SemanticRole::ComboBox),
+        (UIA_EditControlTypeId, SemanticRole::Edit),
+        (UIA_DocumentControlTypeId, SemanticRole::Document),
+        (UIA_HyperlinkControlTypeId, SemanticRole::Link),
+        (UIA_ListItemControlTypeId, SemanticRole::ListItem),
+        (UIA_MenuItemControlTypeId, SemanticRole::MenuItem),
+        (UIA_RadioButtonControlTypeId, SemanticRole::Toggle),
+        (UIA_TabItemControlTypeId, SemanticRole::Tab),
+        (UIA_TreeItemControlTypeId, SemanticRole::TreeItem),
+    ];
+    roles
+        .iter()
+        .find(|(kind, _)| *kind == role)
+        .map(|(_, role)| *role)
+}
+
+fn candidate(
+    element: &IUIAutomationElement,
+    window: Rect,
+    monitors: &[Rect],
+    occluders: &[Rect],
+    id: u64,
+    is_password: bool,
+) -> Option<Candidate> {
+    // All untrusted provider failures here mean omission, not permission
+    // to dispatch an action. Only conservative control types are sampled.
+    unsafe {
+        let role = element.CachedControlType().ok()?;
+        let role = semantic_role(role)?;
+        if !element.CachedIsEnabled().ok()?.as_bool() || element.CachedIsOffscreen().ok()?.as_bool()
+        {
+            return None;
+        }
+        let rect = element.CachedBoundingRectangle().ok()?;
+        let bounds = Rect::new(
+            i64::from(rect.left),
+            i64::from(rect.top),
+            i64::from(rect.right) - i64::from(rect.left),
+            i64::from(rect.bottom) - i64::from(rect.top),
+        );
+        if bounds.width <= 0 || bounds.height <= 0 {
+            return None;
+        }
+        let value = element
+            .GetCachedPropertyValueEx(UIA_ClickablePointPropertyId, true)
+            .ok()?;
+        let provider_point = decode_point(&value)
+            .filter(|&(x, y)| visible_bounds(bounds, window, monitors, (x, y)).is_some());
+        let ((x, y), point_origin) = match provider_point {
+            Some(point) => (point, PointOrigin::ProviderPoint),
+            None => (
+                provisional_center(bounds, window, monitors)?,
+                PointOrigin::InferredCenter,
+            ),
+        };
+        let bounds = visible_bounds(bounds, window, monitors, (x, y))?;
+        // Provisional discovery only. Do not issue per-target hit-test RPCs.
+        if occluders.iter().any(|rect| rect.contains(x, y)) {
+            return None;
+        }
+        Some(Candidate {
+            target: Target { id, bounds },
+            point: (x, y),
+            point_origin,
+            role,
+            is_password,
+        })
+    }
+}
+
+// UIA has already materialized the direct-child array at this point.
+// Limit local traversal separately from pathological provider fanout.
+fn bounded_child_count(count: usize, remaining: usize, depth: usize) -> Result<usize, String> {
+    if count > MAX_PROVIDER_CHILDREN {
+        return Err("UIA traversal limit reached; discarded scan.".into());
+    }
+    Ok(if depth >= MAX_DEPTH {
+        0
+    } else {
+        count.min(remaining)
+    })
+}
+
+struct RetainedCandidate {
+    candidate: Candidate,
+    element: IUIAutomationElement,
+    runtime_id: Vec<i32>,
+}
+
+struct RetainedGeneration {
+    epoch: u64,
+    generation: u64,
+    window: HWND,
+    identity: WindowIdentity,
+    snapshot_window: SnapshotWindow,
+    window_bounds: Rect,
+    displays: Vec<super::display::Display>,
+    candidates: HashMap<u64, RetainedCandidate>,
+}
+
+/// Thread-affine, read-only provider session. COM references are dropped
+/// before the apartment. No method can inject input.
+pub struct ProbeSession {
+    retained: Option<RetainedGeneration>,
+    fixture: Option<(HWND, WindowIdentity)>,
+    automation: IUIAutomation2,
+    watch: foreground::Watch,
+    _apartment: Apartment,
+    _dpi: DpiContext,
+    _thread_affine: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl ProbeSession {
+    pub fn new() -> Result<Self, String> {
+        Self::new_scoped(None)
+    }
+
+    #[cfg(feature = "test-fixture-target")]
+    pub(super) fn new_fixture(raw: u64) -> Result<Self, String> {
+        let address = usize::try_from(raw).map_err(|_| "Invalid fixture window")?;
+        let window = HWND(address as *mut core::ffi::c_void);
+        let identity = Self::fixture_identity(window)?;
+        Self::new_scoped(Some((window, identity)))
+    }
+
+    fn new_scoped(fixture: Option<(HWND, WindowIdentity)>) -> Result<Self, String> {
+        let dpi = DpiContext::enter()?;
+        let apartment = Apartment::initialize()?;
+        let watch = foreground::Watch::start()?;
+        let automation: IUIAutomation2 =
+            unsafe { CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) }
+                .map_err(|_| "Cannot initialize UI Automation 2")?;
+        // Fixture RPC budgets deliberately exceed the 500 ms supervisor
+        // fault-test deadline, to exercise actual process containment.
+        // Production uses the original shorter provider timeouts.
+        let (connection_ms, transaction_ms) = if fixture.is_some() {
+            (1_000, 1_000)
+        } else {
+            (200, 350)
+        };
+        unsafe {
+            automation
+                .SetConnectionTimeout(connection_ms)
+                .map_err(|_| "Cannot configure UIA connection timeout")?;
+            automation
+                .SetTransactionTimeout(transaction_ms)
+                .map_err(|_| "Cannot configure UIA transaction timeout")?;
+            automation
+                .SetAutoSetFocus(false)
+                .map_err(|_| "Cannot disable automatic UIA focus")?;
+        }
+        Ok(Self {
+            retained: None,
+            fixture,
+            automation,
+            watch,
+            _apartment: apartment,
+            _dpi: dpi,
+            _thread_affine: std::marker::PhantomData,
+        })
+    }
+
+    fn fixture_identity(window: HWND) -> Result<WindowIdentity, String> {
+        if window.0.is_null()
+            || unsafe { IsWindow(window.0) } == 0
+            || unsafe { IsWindowVisible(window.0) } == 0
+            || unsafe { IsIconic(window.0) } != 0
+        {
+            return Err("Invalid fixture window".into());
+        }
+        let identity = WindowIdentity::capture(window)?;
+        if identity.root != window.0 as usize {
+            return Err("Invalid fixture window".into());
+        }
+        integrity::check_window(window.0).map_err(|error| error.to_string())?;
+        Ok(identity)
+    }
+
+    fn guard(&self, window: HWND, started: Instant, revision: u64) -> Result<(), String> {
+        if let Some((target, _)) = self.fixture {
+            if started.elapsed() >= BUDGET {
+                return Err("UIA scan exceeded its cooperative time budget.".into());
+            }
+            if target != window || unsafe { IsWindow(window.0) } == 0 {
+                return Err("Fixture window identity changed".into());
+            }
+            return Ok(());
+        }
+        guard(window, started, &self.watch, revision)
+    }
+
+    fn check_fixture_scope(&self, window: HWND) -> Result<(), String> {
+        if let Some((target, identity)) = self.fixture
+            && (window != target || Self::fixture_identity(window)? != identity)
+        {
+            return Err("Fixture window identity changed".into());
+        }
+        Ok(())
+    }
+
+    pub fn cancel(&mut self) {
+        self.retained = None;
+    }
+
+    pub fn discover(
+        &mut self,
+        epoch: u64,
+        generation: u64,
+    ) -> Result<(DiscoverySnapshot, usize), String> {
+        self.cancel();
+        let started = Instant::now();
+        let (window, revision) = if let Some((window, _)) = self.fixture {
+            (window, 1)
+        } else {
+            let revision = self.watch.revision()?;
+            (unsafe { GetForegroundWindow() }, revision)
+        };
+        if window.0.is_null() {
+            return Err("No foreground window available.".into());
+        }
+        self.check_fixture_scope(window)?;
+        integrity::check_window(window.0).map_err(|error| error.to_string())?;
+        let identity = WindowIdentity::capture(window)?;
+        let bounds = window_bounds(window)?;
+        let occluders = occlusion::above(window.0)?;
+        let displays = super::display::displays();
+        let monitors: Vec<_> = displays.iter().map(|display| display.rect).collect();
+        if monitors.is_empty() {
+            return Err("No monitor geometry available.".into());
+        }
+        let automation = &self.automation;
+        let cache = unsafe { automation.CreateCacheRequest() }
+            .map_err(|_| "Cannot create UIA cache request")?;
+        // Cache only the root, then fetch direct children in batches.
+        // No subtree query, names, values, or patterns. Live references
+        // remain local to this apartment for strict hit testing.
+        unsafe {
+            cache
+                .SetTreeScope(TreeScope_Element)
+                .map_err(|_| "Cannot configure UIA cache scope")?;
+            for property in [
+                UIA_ControlTypePropertyId,
+                UIA_IsEnabledPropertyId,
+                UIA_IsOffscreenPropertyId,
+                UIA_IsPasswordPropertyId,
+                UIA_BoundingRectanglePropertyId,
+                UIA_ClickablePointPropertyId,
+                UIA_RuntimeIdPropertyId,
+            ] {
+                cache
+                    .AddProperty(property)
+                    .map_err(|_| "Cannot configure UIA cached property")?;
+            }
+        }
+        // Some UIA providers fail the combined cache request, or resolve the
+        // element but fail its cache build, while the foreground window is
+        // still registering its provider. Retry the identical same-HWND
+        // resolution within the existing cooperative budget; guard rejects
+        // every stale or over-budget attempt, so no deadline or identity
+        // assertion is weakened.
+        let root = loop {
+            self.guard(window, started, revision)?;
+            let element = match unsafe { automation.ElementFromHandleBuildCache(window, &cache) } {
+                Ok(element) => element,
+                Err(_) => match unsafe { automation.ElementFromHandle(window) } {
+                    Ok(element) => element,
+                    Err(_) => {
+                        std::thread::sleep(Duration::from_millis(25));
+                        continue;
+                    }
+                },
+            };
+            self.guard(window, started, revision)?;
+            match unsafe { element.BuildUpdatedCache(&cache) } {
+                Ok(cached) => break cached,
+                Err(_) => {
+                    std::thread::sleep(Duration::from_millis(25));
+                    continue;
+                }
+            }
+        };
+        unsafe {
+            cache
+                .SetTreeScope(TreeScope_Children)
+                .map_err(|_| "Cannot configure UIA child cache scope")?;
+        }
+        // The default cache filter is the control view. Never enumerate
+        // the root's siblings, and never ask for an entire subtree.
+        let mut stack = vec![(root, 0, Vec::<u64>::new())];
+        let mut visited = 0;
+        let mut points = HashMap::new();
+        let mut retained = HashMap::new();
+        let mut found = 0;
+        let mut truncated = false;
+        while let Some((element, depth, ancestors)) = stack.pop() {
+            self.guard(window, started, revision)?;
+            if visited >= MAX_NODES || depth > MAX_DEPTH {
+                return Err("UIA traversal limit reached; discarded scan.".into());
+            }
+            visited += 1;
+            // Unknown status never authorizes text collection. Structural
+            // containers must remain traversable; known protected fields and
+            // unknown text-bearing leaves are geometry-only and not descended.
+            let role = unsafe { element.CachedControlType() }
+                .map_err(|_| "Cannot determine cached control role")?;
+            let status = password_status(&element);
+            let text_bearing = [
+                UIA_EditControlTypeId,
+                UIA_DocumentControlTypeId,
+                UIA_ComboBoxControlTypeId,
+            ]
+            .contains(&role);
+            let is_password = status.unwrap_or(text_bearing);
+            if let Some(candidate) = candidate(
+                &element,
+                bounds,
+                &monitors,
+                &occluders,
+                visited as u64,
+                is_password,
+            ) {
+                if found >= MAX_TARGETS {
+                    truncated = true;
+                    break;
+                }
+                found += 1;
+                if let Some(runtime_id) = cached_runtime_id(&element) {
+                    retained.insert(
+                        candidate.target.id,
+                        RetainedCandidate {
+                            candidate,
+                            element: element.clone(),
+                            runtime_id,
+                        },
+                    );
+                    points
+                        .entry(candidate.point)
+                        .or_insert_with(Vec::new)
+                        .push((candidate, ancestors.clone()));
+                }
+            }
+            self.guard(window, started, revision)?;
+            if status == Some(true) || (status.is_none() && text_bearing) {
+                continue;
+            }
+            // UIA does not offer a provider-side maximum child count.
+            // Cap normal fanout before materializing local stack entries;
+            // the existing supervisor deadline bounds blocked provider calls.
+            let parent = unsafe { element.BuildUpdatedCache(&cache) }
+                .map_err(|_| "UIA tree traversal failed")?;
+            self.guard(window, started, revision)?;
+            let children = match unsafe { parent.GetCachedChildren() } {
+                Ok(children) => children,
+                Err(error) if error == ::windows::core::Error::empty() => continue,
+                Err(_) => return Err("UIA tree traversal failed".into()),
+            };
+            let count = usize::try_from(
+                unsafe { children.Length() }.map_err(|_| "UIA tree traversal failed")?,
+            )
+            .map_err(|_| "UIA tree traversal failed")?;
+            let remaining = MAX_NODES - visited - stack.len();
+            let accepted = bounded_child_count(count, remaining, depth)?;
+            truncated |= accepted < count;
+            let mut path = ancestors;
+            path.push(visited as u64);
+            for index in (0..accepted).rev() {
+                self.guard(window, started, revision)?;
+                let child = unsafe { children.GetElement(index as i32) }
+                    .map_err(|_| "UIA tree traversal failed")?;
+                stack.push((child, depth + 1, path.clone()));
+            }
+        }
+        self.guard(window, started, revision)?;
+        if super::display::displays() != displays
+            || WindowIdentity::capture(window)? != identity
+            || window_bounds(window)? != bounds
+            || occlusion::above(window.0)? != occluders
+        {
+            return Err("Window identity or display geometry changed; discarded scan.".into());
+        }
+        self.guard(window, started, revision)?;
+        self.check_fixture_scope(window)?;
+        let mut candidates: Vec<_> = points
+            .into_values()
+            .filter_map(|group| clickless_core::hints::snapshot::resolve_point_conflict(&group))
+            .collect();
+        candidates.sort_unstable_by_key(|c| c.target.id);
+        let accepted: HashSet<_> = candidates.iter().map(|c| c.target.id).collect();
+        retained.retain(|id, _| accepted.contains(id));
+        let snapshot_window = SnapshotWindow {
+            token: window.0 as usize as u64,
+            process_id: identity.pid,
+            process_creation: identity.creation,
+            revision,
+        };
+        let snapshot = DiscoverySnapshot::new(
+            epoch,
+            generation,
+            snapshot_window,
+            CoordinateSpace::WindowsPhysicalPixels,
+            displays
+                .iter()
+                .map(|d| Monitor {
+                    bounds: d.rect,
+                    scale_percent: d.scale_percent,
+                })
+                .collect(),
+            candidates,
+        )
+        .map_err(|_| "Invalid native discovery snapshot")?
+        .with_truncated(truncated);
+        self.retained = Some(RetainedGeneration {
+            epoch,
+            generation,
+            window,
+            identity,
+            snapshot_window,
+            window_bounds: bounds,
+            displays,
+            candidates: retained,
+        });
+        Ok((snapshot, visited))
+    }
+
+    /// Consumes the generation on any verification attempt. Returns
+    /// evidence only, not dispatch authority. The supervisor must also
+    /// enforce a cumulative request deadline and daemon-side scope.
+    pub fn verify(&mut self, token: SelectionToken) -> Result<SelectionToken, String> {
+        let generation = self
+            .retained
+            .take()
+            .ok_or("No active discovery generation")?;
+        if token.worker_epoch != generation.epoch
+            || token.generation != generation.generation
+            || token.window != generation.snapshot_window
+        {
+            return Err("Stale native selection".into());
+        }
+        let retained = generation
+            .candidates
+            .get(&token.candidate.target.id)
+            .ok_or("Unknown native candidate")?;
+        if retained.candidate != token.candidate {
+            return Err("Candidate evidence changed".into());
+        }
+        let started = Instant::now();
+        let window = generation.window;
+        self.check_fixture_scope(window)?;
+        integrity::check_window(window.0).map_err(|error| error.to_string())?;
+        let revision = token.window.revision;
+        self.guard(window, started, revision)?;
+        if WindowIdentity::capture(window)? != generation.identity
+            || window_bounds(window)? != generation.window_bounds
+            || super::display::displays() != generation.displays
+        {
+            return Err("Native window or display identity changed".into());
+        }
+        let element = &retained.element;
+        let (x, y) = token.candidate.point;
+        let point = POINT {
+            x: i32::try_from(x).map_err(|_| "Invalid native point")?,
+            y: i32::try_from(y).map_err(|_| "Invalid native point")?,
+        };
+        let monitors: Vec<_> = generation.displays.iter().map(|d| d.rect).collect();
+        let live = unsafe {
+            if !element
+                .CurrentIsEnabled()
+                .map_err(|_| "Native state unavailable")?
+                .as_bool()
+                || element
+                    .CurrentIsOffscreen()
+                    .map_err(|_| "Native state unavailable")?
+                    .as_bool()
+                || semantic_role(
+                    element
+                        .CurrentControlType()
+                        .map_err(|_| "Native role unavailable")?,
+                ) != Some(token.candidate.role)
+            {
+                return Err("Native element changed".into());
+            }
+            element
+                .CurrentBoundingRectangle()
+                .map_err(|_| "Native bounds unavailable")?
+        };
+        let live = Rect::new(
+            i64::from(live.left),
+            i64::from(live.top),
+            i64::from(live.right) - i64::from(live.left),
+            i64::from(live.bottom) - i64::from(live.top),
+        );
+        if visible_bounds(live, generation.window_bounds, &monitors, (x, y))
+            != Some(token.candidate.target.bounds)
+            || live_runtime_id(element).as_ref() != Some(&retained.runtime_id)
+            || occlusion::above(window.0)?.iter().any(|r| r.contains(x, y))
+        {
+            return Err("Native element geometry, identity or visibility changed".into());
+        }
+        // Native HWND hit test also works for virtual DOM descendants whose
+        // UIA CurrentNativeWindowHandle is zero.
+        let hit_window = unsafe {
+            WindowFromPoint(windows_sys::Win32::Foundation::POINT {
+                x: point.x,
+                y: point.y,
+            })
+        };
+        if hit_window.is_null()
+            || unsafe { GetAncestor(hit_window, GA_ROOT) } as usize != generation.identity.root
+        {
+            return Err("Native point belongs to another top-level window".into());
+        }
+        let mut hit = unsafe { self.automation.ElementFromPoint(point) }
+            .map_err(|_| "Native point hit test failed")?;
+        let walker =
+            unsafe { self.automation.RawViewWalker() }.map_err(|_| "Raw UIA view unavailable")?;
+        for hop in 0..=8 {
+            self.guard(window, started, revision)?;
+            if unsafe { self.automation.CompareElements(element, &hit) }
+                .map_err(|_| "Native identity comparison failed")?
+                .as_bool()
+            {
+                self.guard(window, started, revision)?;
+                self.check_fixture_scope(window)?;
+                return Ok(token);
+            }
+            let role =
+                unsafe { hit.CurrentControlType() }.map_err(|_| "Native hit role unavailable")?;
+            if hop == 8
+                || ![
+                    UIA_TextControlTypeId,
+                    UIA_ImageControlTypeId,
+                    UIA_GroupControlTypeId,
+                ]
+                .contains(&role)
+            {
+                break;
+            }
+            hit = optional_element(unsafe { walker.GetParentElement(&hit) })?
+                .ok_or("Native hit has no parent")?;
+        }
+        Err("Native point does not resolve to selected control".into())
+    }
+}
+
+/// Existing diagnostic stays read-only and aggregate-only.
+pub fn inspect() -> Result<ProbeStats, String> {
+    verify_startup_dpi()?;
+    let mut session = ProbeSession::new()?;
+    let (snapshot, visited) = session.discover(1, 1)?;
+    Ok(ProbeStats {
+        visited,
+        candidates: snapshot.candidates().len(),
+    })
+}
+
+#[cfg(test)]
+mod walker_boundary_tests {
+    use super::*;
+
+    #[test]
+    fn normal_fanout_truncates_but_pathological_fanout_fails() {
+        assert_eq!(bounded_child_count(729, 100, 1).unwrap(), 100);
+        assert_eq!(bounded_child_count(729, 729, 1).unwrap(), 729);
+        assert_eq!(bounded_child_count(1, 0, 1).unwrap(), 0);
+        assert_eq!(bounded_child_count(1, 1, MAX_DEPTH).unwrap(), 0);
+        assert!(bounded_child_count(MAX_PROVIDER_CHILDREN + 1, 1, 1).is_err());
+    }
+
+    #[test]
+    fn null_interface_ends_branch_but_real_hresult_fails_closed() {
+        use ::windows::core::{Error, HRESULT};
+
+        assert!(optional_element(Err(Error::empty())).unwrap().is_none());
+        assert!(optional_element(Err(Error::from_hresult(HRESULT(-2147467261)))).is_err());
+        assert!(optional_element(Err(Error::from_hresult(HRESULT(-2147467259)))).is_err());
+    }
+}
