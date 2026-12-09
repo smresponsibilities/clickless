@@ -1123,25 +1123,28 @@ pub mod win {
                 let delta = cursor - first;
                 for entry in entries.iter().filter(|entry| entry.group == group) {
                     ShowWindow(entry.hwnd, SW_SHOW);
-                    if delta != 0 {
-                        SetWindowPos(
-                            entry.hwnd,
-                            null_mut(),
-                            entry.x,
-                            entry.y + delta,
-                            0,
-                            0,
-                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
-                        );
-                    }
+                    // Coordinates are relative to the original registry,
+                    // not the last filtered layout. Always restore them,
+                    // including when the new offset is zero.
+                    SetWindowPos(
+                        entry.hwnd,
+                        null_mut(),
+                        entry.x,
+                        entry.y + delta,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+                    );
                 }
                 cursor += last - first + 8;
             }
             let viewport = VIEWPORT_WINDOW.with(Cell::get);
             let mut area = RECT::default();
             GetClientRect(viewport, &mut area);
-            set_scroll_content(top, cursor + 12, area.bottom);
+            // Move the actual content back before replacing the scroll
+            // range: SetScrollInfo resets nPos, but does not move a child.
             scroll_to(top, 0);
+            set_scroll_content(top, cursor + 12, area.bottom);
             // Synchronous repaint like scroll_to: hiding, showing and moving
             // native children must finish before the next update lands.
             RedrawWindow(
@@ -2865,6 +2868,41 @@ pub mod win {
                 GetScrollInfo(window.hwnd, SB_VERT, &mut after);
                 assert_eq!(after.nPos, 0, "reopen starts at the top");
                 assert_ne!(IsWindowVisible(window.hwnd), 0);
+            }
+        }
+
+        #[test]
+        fn switching_settings_pages_resets_content_position() {
+            let _lock = TEST_LOCK.lock().unwrap();
+            seed_settings(clickless_core::config::Config::default());
+            let window = SettingsWindow::new().expect("create Settings window");
+            unsafe {
+                window.show();
+                let viewport = VIEWPORT_WINDOW.with(Cell::get);
+                let content = CONTENT_WINDOW.with(Cell::get);
+                for page in [GROUP_GRID, GROUP_GENERAL, GROUP_MOVEMENT, GROUP_GENERAL] {
+                    // Force a scrolled content position, independent of DPI
+                    // and the number of controls on the current page.
+                    set_scroll_content(window.hwnd, 2_000, 200);
+                    scroll_to(window.hwnd, i32::MAX);
+                    let mut before = RECT::default();
+                    let mut area = RECT::default();
+                    assert_ne!(GetWindowRect(content, &mut before), 0);
+                    assert_ne!(GetWindowRect(viewport, &mut area), 0);
+                    assert!(before.top < area.top);
+
+                    show_page(window.hwnd, page);
+                    let mut after = RECT::default();
+                    assert_ne!(GetWindowRect(content, &mut after), 0);
+                    assert_eq!(after.top, area.top, "page {page} left content scrolled");
+                    let mut info = SCROLLINFO {
+                        cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+                        fMask: SIF_POS,
+                        ..Default::default()
+                    };
+                    assert_ne!(GetScrollInfo(window.hwnd, SB_VERT, &mut info), 0);
+                    assert_eq!(info.nPos, 0);
+                }
             }
         }
 
