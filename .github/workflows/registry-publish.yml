@@ -1,0 +1,82 @@
+name: Publish reviewed registry version
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Already published stable GitHub release version (without v)
+        required: true
+        type: string
+      confirm:
+        description: I authorize immutable crates.io uploads for this exact release
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: clickless-registry-publication
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Require owner authorization from main
+        shell: bash
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_ACTOR" = "$GITHUB_REPOSITORY_OWNER"
+          test "$CONFIRM" = true
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify published release and check out its exact reviewed commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          tag="v$VERSION"
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" > "$RUNNER_TEMP/release.json"
+          python - "$RUNNER_TEMP/release.json" "$tag" <<'PY'
+          import json, sys
+          with open(sys.argv[1]) as f:
+              r = json.load(f)
+          if r["tag_name"] != sys.argv[2] or r["draft"] or r["prerelease"] or not r["published_at"]:
+              raise SystemExit("Public stable release required")
+          PY
+          test "$(git cat-file -t "refs/tags/$tag")" = tag
+          sha="$(git rev-parse "refs/tags/$tag^{commit}")"
+          git merge-base --is-ancestor "$sha" origin/main
+          git checkout --detach "$sha"
+          python - "$VERSION" <<'PY'
+          import sys, tomllib
+          with open("Cargo.toml", "rb") as f:
+              version = tomllib.load(f)["workspace"]["package"]["version"]
+          if version != sys.argv[1]:
+              raise SystemExit("Tag and workspace version differ")
+          PY
+      - name: Verify registry credential is available and publish dependency order
+        shell: pwsh
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (!$env:CARGO_REGISTRY_TOKEN) { throw 'Configure the repository Actions secret CARGO_REGISTRY_TOKEN before authorizing publication' }
+          & ./scripts/publish.ps1
+
+  verify-registry-install:
+    needs: publish
+    uses: ./.github/workflows/registry-install.yml
+    with:
+      version: ${{ inputs.version }}

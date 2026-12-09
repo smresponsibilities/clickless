@@ -1,0 +1,3 @@
+# Ubuntu 24.04 amd64 package candidate
+
+The Release assets workflow derives the .deb from the exact checksummed Linux archive assembled in the same run. It derives shared library dependencies, installs in a clean Ubuntu 24.04 container, installs on the native runner, captures the settings desktop and purges. The package and its separate SHA-256 sidecar are retained only after both tests succeed. The draft release reads the exact package back and verifies size and hash. Ubuntu 24.04 amd64 only; no Debian archive, PPA or Wayland support is implied. No privileged maintainer scripts or input permission changes.
