@@ -374,6 +374,17 @@ pub mod win {
         }
     }
 
+    // Help lives in the right-hand column of the content viewport. Its
+    // width must fit the actual client area, not the outer window width.
+    const HELP_X: i32 = 320;
+    const HELP_MARGIN: i32 = 12;
+
+    unsafe fn help_width(parent: HWND) -> i32 {
+        let mut rect = RECT::default();
+        unsafe { GetClientRect(parent, &mut rect) };
+        (rect.right - HELP_X - HELP_MARGIN).max(1)
+    }
+
     /// One labelled row: a static label plus an edit control.
     unsafe fn add_row(hwnd: HWND, id: i32, label: &str, y: i32) {
         unsafe {
@@ -392,8 +403,19 @@ pub mod win {
             if let Some(hint) = setting_hint(label) {
                 let help_id = id + 1500;
                 let short = setting_short(label).unwrap_or(hint);
-                create_child(hwnd, "STATIC", short, 0, help_id, 320, y, 350, 18);
-                create_child(hwnd, "STATIC", hint, 0, id + 2500, 320, y + 17, 350, 42);
+                let width = help_width(hwnd);
+                create_child(hwnd, "STATIC", short, 0, help_id, HELP_X, y, width, 32);
+                create_child(
+                    hwnd,
+                    "STATIC",
+                    hint,
+                    0,
+                    id + 2500,
+                    HELP_X,
+                    y + 32,
+                    width,
+                    38,
+                );
             }
         }
     }
@@ -425,8 +447,19 @@ pub mod win {
             if let Some(hint) = setting_hint(label) {
                 let help_id = id + 1500;
                 let short = setting_short(label).unwrap_or(hint);
-                create_child(hwnd, "STATIC", short, 0, help_id, 320, y, 350, 18);
-                create_child(hwnd, "STATIC", hint, 0, id + 2500, 320, y + 17, 350, 42);
+                let width = help_width(hwnd);
+                create_child(hwnd, "STATIC", short, 0, help_id, HELP_X, y, width, 32);
+                create_child(
+                    hwnd,
+                    "STATIC",
+                    hint,
+                    0,
+                    id + 2500,
+                    HELP_X,
+                    y + 32,
+                    width,
+                    38,
+                );
             }
         }
     }
@@ -673,9 +706,9 @@ pub mod win {
                 semantic_access().1,
                 0,
                 ID_SEMANTIC_HOTKEY + 2500,
-                320,
+                HELP_X,
                 y,
-                350,
+                help_width(content),
                 64,
             );
             y += 84;
@@ -2649,6 +2682,34 @@ pub mod win {
                     expected.min(screen),
                     "window width must track DPI"
                 );
+            }
+        }
+
+        #[test]
+        fn general_help_stays_inside_content_viewport() {
+            let _lock = TEST_LOCK.lock().unwrap();
+            seed_settings(clickless_core::config::Config::default());
+            let window = SettingsWindow::new().expect("create Settings window");
+            unsafe {
+                let content = CONTENT_WINDOW.with(Cell::get);
+                let mut bounds = RECT::default();
+                assert_ne!(GetWindowRect(content, &mut bounds), 0);
+                for id in [
+                    ID_LEADER + 1500,
+                    ID_LEADER + 2500,
+                    ID_HOLD_MS + 1500,
+                    ID_HOLD_MS + 2500,
+                    ID_SEMANTIC_HOTKEY + 2500,
+                ] {
+                    let mut rect = RECT::default();
+                    assert_ne!(GetWindowRect(get_control(window.hwnd, id), &mut rect), 0);
+                    assert!(rect.left >= bounds.left, "help {id} starts outside content");
+                    assert!(
+                        rect.right <= bounds.right,
+                        "help {id} extends beyond content"
+                    );
+                    assert!(rect.right > rect.left, "help {id} has no width");
+                }
             }
         }
 
