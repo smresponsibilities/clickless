@@ -23,6 +23,10 @@ path = "src/bin/clicklessctl.rs"
 name = "clickless-settings"
 path = "src/bin/clickless-settings.rs"
 
+[[example]]
+name = "gpui_sample"
+required-features = ["gpui-settings"]
+
 [features]
 # Explicit read-only CI fixture scope; never part of default builds.
 test-fixture-target = ["semantic-hints", "clickless-platform/test-fixture-target"]

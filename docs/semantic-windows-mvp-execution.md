@@ -94,3 +94,7 @@ At inspection, run 48286308038 on 6cb7ded passed formatter, independent STA fixt
 ### Staged CI syntax correction
 
 Push run 48287267013 on ee4802f failed before creating any jobs. Local PyYAML reproduced the exact invalid unquoted `run: ... hints::` scalar (ScannerError: mapping values are not allowed here); using a block scalar parses correctly and preserves the exact test command. No test or dependency changes. Previous run 48286308038 on 6cb7ded remains the runtime evidence checkpoint; full matrix still running at inspection. Hosted validation of staged CI pending.
+
+### Minimal all-target compile repair
+
+Candidate CI 48290499802 passed core, Windows fixture and fmt, then failed at `cargo check --no-default-features --all-targets` (job 148256572732), because examples/gpui_sample.rs references the feature-gated clickless_cli::ui module. Declare the example's existing gpui-settings requirement in Cargo.toml, so feature-off builds do not compile an unavailable UI example; all-feature builds still compile it. Apply the same targeted fix to PR #14 and candidate branch because both use the new gate. Keep all-target check and other tests unchanged. Existing candidate config/resource changes are not promoted. Native re-certification pending.
