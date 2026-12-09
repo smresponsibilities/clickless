@@ -805,6 +805,8 @@ pub fn run_event_loop<O: OutputBackend + Send + 'static>(
     } else {
         None
     };
+    #[cfg(feature = "semantic-hints")]
+    let semantic_hotkey = hook.current_config().semantic_hotkey;
     let out_boxed: Box<dyn OutputBackend + Send> = Box::new(hook.out);
     let mut state = WindowsHookState {
         hook: WindowsHook {
@@ -829,7 +831,7 @@ pub fn run_event_loop<O: OutputBackend + Send + 'static>(
         quit_requested: false,
         settings_request_tx,
         #[cfg(feature = "semantic-hints")]
-        semantic: match semantic_runtime::Runtime::from_env() {
+        semantic: match semantic_runtime::Runtime::from_config(semantic_hotkey) {
             Ok(runtime) => runtime,
             Err(error) => {
                 crate::gui_error::log_event(&format!("semantic mode unavailable: {error}"));
@@ -892,7 +894,15 @@ pub fn run_event_loop<O: OutputBackend + Send + 'static>(
                         if let Some(runtime) = state.semantic.as_mut() {
                             runtime.request_cancel();
                         }
-                        let result = state.hook.apply_config(*config);
+                        // Startup-only for this slice. Do not acknowledge a
+                        // changed shortcut while the old hook still owns keys.
+                        let result = if config.semantic_hotkey
+                            != state.hook.current_config().semantic_hotkey
+                        {
+                            Err("Edit semantic_hotkey in TOML and restart Clickless to change it".into())
+                        } else {
+                            state.hook.apply_config(*config)
+                        };
                         if result.is_ok()
                             && let Some(home) = state.home_window.as_ref()
                         {

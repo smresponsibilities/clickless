@@ -108,9 +108,36 @@ impl Default for Settings {
     }
 }
 
+/// Deliberately small activation allowlist: neither key is a legacy
+/// LogicalKey or a semantic label. None means no semantic activation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SemanticHotkey {
+    F8,
+    F9,
+}
+
+impl SemanticHotkey {
+    pub fn parse(value: &str) -> Result<Option<Self>, ConfigError> {
+        match value {
+            "off" => Ok(None),
+            "F8" => Ok(Some(Self::F8)),
+            "F9" => Ok(Some(Self::F9)),
+            _ => Err(ConfigError::InvalidSemanticHotkey),
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::F8 => "F8",
+            Self::F9 => "F9",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub enabled: bool,
+    pub semantic_hotkey: Option<SemanticHotkey>,
     pub settings: Settings,
     pub grid: GridConfig,
     pub theme: ThemeConfig,
@@ -138,6 +165,7 @@ impl Default for Config {
 
         Self {
             enabled: true,
+            semantic_hotkey: None,
             settings: Settings::default(),
             grid: GridConfig::dense(),
             theme: ThemeConfig::default(),
@@ -262,11 +290,14 @@ pub enum ConfigError {
     DuplicateBinding(String),
     #[error("Invalid theme value: {0}")]
     InvalidTheme(String),
+    #[error("Semantic hotkey must be off, F8 or F9")]
+    InvalidSemanticHotkey,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawTomlConfig {
     enabled: Option<bool>,
+    semantic_hotkey: Option<String>,
     practice_completed_version: Option<u32>,
     settings: Option<RawSettings>,
     grid: Option<RawGrid>,
@@ -423,6 +454,9 @@ impl Config {
         let mut config = Self::default();
         if let Some(enabled) = raw.enabled {
             config.enabled = enabled;
+        }
+        if let Some(hotkey) = raw.semantic_hotkey {
+            config.semantic_hotkey = SemanticHotkey::parse(&hotkey)?;
         }
         if let Some(version) = raw.practice_completed_version {
             config.practice_completed_version = version;
@@ -714,6 +748,9 @@ impl Config {
     pub fn to_toml(&self) -> String {
         let mut out = String::new();
         out.push_str(&format!("enabled = {}\n", self.enabled));
+        if let Some(hotkey) = self.semantic_hotkey {
+            out.push_str(&format!("semantic_hotkey = {}\n", toml_string(hotkey.name())));
+        }
         out.push_str(&format!(
             "practice_completed_version = {}\n",
             self.practice_completed_version
@@ -975,6 +1012,27 @@ esc = "initial"
             cfg.mouse_bindings.get(&LogicalKey::L),
             Some(&Action::MoveRight)
         );
+    }
+
+    #[test]
+    fn semantic_hotkey_is_explicit_and_roundtrips() {
+        assert_eq!(Config::parse("").unwrap().semantic_hotkey, None);
+        assert_eq!(
+            Config::parse("semantic_hotkey = \"off\"").unwrap().semantic_hotkey,
+            None
+        );
+        for hotkey in [SemanticHotkey::F8, SemanticHotkey::F9] {
+            let cfg = Config::parse(&format!("semantic_hotkey = \"{}\"", hotkey.name()))
+                .unwrap();
+            assert_eq!(cfg.semantic_hotkey, Some(hotkey));
+            assert_eq!(Config::parse(&cfg.to_toml()).unwrap(), cfg);
+        }
+        for invalid in ["F12", "capslock", "a", "Ctrl+F8", ""] {
+            assert_eq!(
+                Config::parse(&format!("semantic_hotkey = \"{invalid}\"")).unwrap_err(),
+                ConfigError::InvalidSemanticHotkey
+            );
+        }
     }
 
     #[test]

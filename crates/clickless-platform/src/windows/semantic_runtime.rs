@@ -4,6 +4,7 @@ use super::hint_probe::daemon_scope::{DaemonScope, DaemonWatch};
 use super::hint_probe::transport::Worker;
 use super::overlay::WindowsOverlay;
 use clickless_core::backend::OutputBackend;
+use clickless_core::config::SemanticHotkey;
 use clickless_core::hints::Outcome;
 use clickless_core::hints::key_ownership::{KeyOwnership, Owner, PhysicalKeyId};
 use clickless_core::hints::lifecycle::{Controller, Request, Scope};
@@ -18,7 +19,15 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows_sys::Win32::UI::WindowsAndMessaging::KBDLLHOOKSTRUCT;
 
-const ACTIVATION: u32 = 0x77; // F8, only with explicit opt-in.
+#[cfg(test)]
+const ACTIVATION: u32 = 0x77; // F8 fixture default.
+
+fn activation_vk(hotkey: SemanticHotkey) -> u32 {
+    match hotkey {
+        SemanticHotkey::F8 => 0x77,
+        SemanticHotkey::F9 => 0x78,
+    }
+}
 const ESC: u32 = 0x1b;
 const BACKSPACE: u32 = 0x08;
 const QUEUE_CAP: usize = 16;
@@ -48,6 +57,7 @@ struct HookKey {
 }
 
 struct Capture {
+    activation: u32,
     owners: KeyOwnership,
     queue: VecDeque<Intent>,
     active: bool,
@@ -56,8 +66,9 @@ struct Capture {
 }
 
 impl Capture {
-    fn new() -> Self {
+    fn new(activation: u32) -> Self {
         Self {
+            activation,
             owners: KeyOwnership::default(),
             queue: VecDeque::with_capacity(QUEUE_CAP),
             active: false,
@@ -99,11 +110,13 @@ impl Capture {
             && can_start
             && !self.active
             && !self.cancelled
-            && key.vk == ACTIVATION
+            && key.vk == self.activation
             && self.owners.is_empty()
             && !modifiers_held;
         let semantic_key = self.active
-            && (matches!(key.vk, ACTIVATION | ESC | BACKSPACE) || label(key.vk).is_some());
+            && (key.vk == self.activation
+                || matches!(key.vk, ESC | BACKSPACE)
+                || label(key.vk).is_some());
         let owner = if activation || semantic_key {
             Owner::Captured
         } else {
@@ -122,7 +135,10 @@ impl Capture {
         if activation {
             self.active = true;
             self.queue.push_back(Intent::Activate);
-        } else if matches!(key.vk, ESC | ACTIVATION) || !self.ready || self.queue.len() >= QUEUE_CAP
+        } else if key.vk == ESC
+            || key.vk == self.activation
+            || !self.ready
+            || self.queue.len() >= QUEUE_CAP
         {
             self.cancel();
         } else {
@@ -199,18 +215,28 @@ pub(super) struct Runtime {
 }
 
 impl Runtime {
-    pub(super) fn from_env() -> Result<Option<Self>, String> {
-        let Some(value) = std::env::var_os("CLICKLESS_SEMANTIC_HOTKEY") else {
+    pub(super) fn from_config(configured: Option<SemanticHotkey>) -> Result<Option<Self>, String> {
+        // Explicit environment override retained for existing fixture and
+        // developer use. Invalid input fails closed, never picks a default.
+        let hotkey = match std::env::var_os("CLICKLESS_SEMANTIC_HOTKEY") {
+            Some(value) => SemanticHotkey::parse(
+                value.to_str().ok_or("Invalid semantic activation key")?,
+            )
+            .map_err(|error| error.to_string())?,
+            None => configured,
+        };
+        let Some(hotkey) = hotkey else {
             return Ok(None);
         };
-        if value.to_str() != Some("F8") || super::scancode::vk_to_logical(ACTIVATION).is_some() {
-            return Err("Unsupported semantic activation key".into());
+        let activation = activation_vk(hotkey);
+        if super::scancode::vk_to_logical(activation).is_some() {
+            return Err("Semantic activation conflicts with a legacy key".into());
         }
         super::hint_probe::verify_startup_dpi()?;
         #[cfg(feature = "test-fixture-target")]
         let fixture_input = fixture_input()?;
         Ok(Some(Self {
-            capture: Capture::new(),
+            capture: Capture::new(activation),
             controller: Controller::default(),
             watch: DaemonWatch::start()?,
             overlay: None,
@@ -238,7 +264,7 @@ impl Runtime {
             return Some(false);
         };
         let modifiers = down
-            && key.vkCode == ACTIVATION
+            && key.vkCode == self.capture.activation
             && [0x10, 0x11, 0x12, 0x5b, 0x5c]
                 .iter()
                 .any(|vk| unsafe { GetAsyncKeyState(*vk) } < 0);
@@ -798,7 +824,7 @@ mod tests {
 
     #[test]
     fn activation_repeat_cancel_and_release_are_balanced() {
-        let mut capture = Capture::new();
+        let mut capture = Capture::new(ACTIVATION);
         assert_eq!(
             capture.key(key(ACTIVATION, true, false), true, true, false),
             Some(true)
@@ -825,6 +851,26 @@ mod tests {
     }
 
     #[test]
+    fn configured_f9_does_not_capture_f8() {
+        let f9 = activation_vk(SemanticHotkey::F9);
+        let mut capture = Capture::new(f9);
+        assert_eq!(
+            capture.key(key(ACTIVATION, true, false), true, true, false),
+            None
+        );
+        capture.key(key(ACTIVATION, false, false), true, true, false);
+        assert_eq!(
+            capture.key(key(f9, true, false), true, true, false),
+            Some(true)
+        );
+        assert!(capture.active);
+        assert_eq!(
+            capture.key(key(f9, false, false), true, false, false),
+            Some(true)
+        );
+    }
+
+    #[test]
     fn labels_accept_only_letter_virtual_keys() {
         assert_eq!(label(0x41), Some('a'));
         assert_eq!(label(0x4c), Some('l'));
@@ -835,7 +881,7 @@ mod tests {
 
     #[test]
     fn injected_or_modified_activation_does_not_start() {
-        let mut capture = Capture::new();
+        let mut capture = Capture::new(ACTIVATION);
         assert_eq!(
             capture.key(key(ACTIVATION, true, true), true, true, false),
             None
@@ -849,7 +895,7 @@ mod tests {
 
     #[test]
     fn typing_before_presentation_cancels_instead_of_selecting() {
-        let mut capture = Capture::new();
+        let mut capture = Capture::new(ACTIVATION);
         capture.key(key(ACTIVATION, true, false), true, true, false);
         capture.key(key(ACTIVATION, false, false), true, true, false);
         assert_eq!(
