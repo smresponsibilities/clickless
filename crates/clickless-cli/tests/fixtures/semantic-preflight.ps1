@@ -73,3 +73,26 @@ try {
 } finally {
     $hostFixture.Dispose()
 }
+
+# Validate identity oracle without launching Clickless or injecting input.
+# A hardlink is the same file; a byte-identical copy is not.
+$identityRoot = Join-Path $env:RUNNER_TEMP ('semantic-file-identity-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $identityRoot | Out-Null
+try {
+    $original = Join-Path $identityRoot 'original long name.txt'
+    $alias = Join-Path $identityRoot 'alias.txt'
+    $copy = Join-Path $identityRoot 'copy.txt'
+    [IO.File]::WriteAllText($original,'identity witness')
+    New-Item -ItemType HardLink -Path $alias -Target $original | Out-Null
+    Copy-Item -LiteralPath $original -Destination $copy
+    if (-not [SemanticOracle]::SameFile($original,$alias)) { throw 'Same-file alias rejected' }
+    if ([SemanticOracle]::SameFile($original,$copy)) { throw 'Separate copy accepted as same file' }
+    $current = [Diagnostics.Process]::GetCurrentProcess()
+    try {
+        $image = [SemanticOracle]::ProcessImage($current.Handle)
+        if (-not [SemanticOracle]::SameFile($current.MainModule.FileName,$image)) { throw 'Process image identity disagrees' }
+    } finally { $current.Dispose() }
+    Write-Host 'Native process/file identity preflight passed'
+} finally {
+    Remove-Item -LiteralPath $identityRoot -Recurse -Force
+}

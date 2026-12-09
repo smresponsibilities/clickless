@@ -2,6 +2,42 @@ Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 public static class SemanticOracle {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FILE_INFORMATION {
+        public uint Attributes;
+        public System.Runtime.InteropServices.ComTypes.FILETIME Creation, Access, Write;
+        public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+    }
+    [DllImport("kernel32.dll", SetLastError=true)]
+    private static extern bool GetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle handle, out FILE_INFORMATION information);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    private static extern bool QueryFullProcessImageName(IntPtr process, uint flags, System.Text.StringBuilder name, ref uint size);
+    public static string ProcessImage(IntPtr process) {
+        var name = new System.Text.StringBuilder(32768);
+        uint size = (uint)name.Capacity;
+        if (!QueryFullProcessImageName(process, 0, name, ref size))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        return name.ToString();
+    }
+    private static FILE_INFORMATION FileIdentity(System.IO.FileStream file) {
+        FILE_INFORMATION info;
+        if (!GetFileInformationByHandle(file.SafeFileHandle, out info))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        if (info.IndexHigh == 0 && info.IndexLow == 0)
+            throw new InvalidOperationException("File identity unavailable");
+        return info;
+    }
+    public static bool SameFile(string expected, string actual) {
+        // Resolve DOS short names, case, junctions and symlink aliases through
+        // the opened file identity. Two copies with equal bytes are not equal.
+        var share = System.IO.FileShare.ReadWrite | System.IO.FileShare.Delete;
+        using (var a = System.IO.File.Open(expected, System.IO.FileMode.Open, System.IO.FileAccess.Read, share))
+        using (var b = System.IO.File.Open(actual, System.IO.FileMode.Open, System.IO.FileAccess.Read, share)) {
+            var x = FileIdentity(a);
+            var y = FileIdentity(b);
+            return x.Volume == y.Volume && x.IndexHigh == y.IndexHigh && x.IndexLow == y.IndexLow;
+        }
+    }
     [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
     [DllImport("user32.dll", SetLastError=true)] private static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);

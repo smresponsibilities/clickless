@@ -136,17 +136,19 @@ try {
         & $ctl --check-config --config $cfg
         if ($LASTEXITCODE -ne 0) { throw "Staged config rejected $mode" }
         $daemon = Start-Process -FilePath $gui -WorkingDirectory $launchDir -ArgumentList @('--no-tray','--config',('"' + $cfg + '"')) -PassThru
-        # Query image provenance only after initialization. A process can
-        # exist before the loader makes MainModule available.
-        Wait-Condition 'production daemon image path' 3000 {
+        # Use the process handle's Win32 image path and file identity rather
+        # than MainModule's path spelling (long/short names or aliases).
+        Wait-Condition 'production daemon image identity' 3000 {
+            if ($daemon.HasExited) { throw 'Daemon exited before image verification' }
             try {
-                $daemon.Refresh()
-                $module = $daemon.MainModule
-                if (-not $module) { return $false }
+                $image = [SemanticOracle]::ProcessImage($daemon.Handle)
             } catch [System.ComponentModel.Win32Exception] { return $false }
-            if ($module.FileName -ine $gui) { throw 'Unexpected production executable path' }
+            if (-not [SemanticOracle]::SameFile($gui,$image)) {
+                throw "Unexpected production executable identity: expected '$gui'; actual '$image'"
+            }
             return $true
         }
+        $daemonImage = [SemanticOracle]::ProcessImage($daemon.Handle)
         Wait-Condition 'production grid overlay creation' 10000 {
             [SemanticOracle]::OwnsWindow('Clickless grid overlay', [uint32]$daemon.Id)
         }
@@ -248,14 +250,17 @@ try {
                 [SemanticOracle]::OwnedWindow('Clickless Settings',[uint32]$settingsProcess.Id) -ne [IntPtr]::Zero
             }
             $window = [SemanticOracle]::OwnedWindow('Clickless Settings',[uint32]$settingsProcess.Id)
-            if ($settingsProcess.MainModule.FileName -ine $settingsExe) { throw 'Unexpected installed Settings image path' }
+            $settingsImage = [SemanticOracle]::ProcessImage($settingsProcess.Handle)
+            if (-not [SemanticOracle]::SameFile($settingsExe,$settingsImage)) {
+                throw "Unexpected installed Settings image identity: expected '$settingsExe'; actual '$settingsImage'"
+            }
             $settingsScreenshot = Save-SemanticWindowEvidence $window ([uint32]$settingsProcess.Id) (Join-Path $Evidence 'installed-settings-F8.png')
             [SemanticOracle]::CloseSettings($window,[uint32]$settingsProcess.Id)
             if (-not $settingsProcess.WaitForExit(5000) -or $settingsProcess.ExitCode -ne 0) { throw 'Installed Settings failed clean close' }
             $settingsProcess.Dispose()
             $settingsProcess = $null
         }
-        $results += [pscustomobject]@{ mode=$mode; settings_screenshot=$settingsScreenshot; settings_readback_verified=(-not $ConfigOnly); settings_save_exercised=(-not $ConfigOnly -and $launchIndex -gt 1); concurrent_save_rejected=$concurrentSaveRejected; worker_observed=$workerObserved; injected_activation_rejected=$true; rejection_samples=$rejectionSamples; daemon_exited=$true; observed_worker_exited=$workerObserved; click_count=$form.ClickCount }
+        $results += [pscustomobject]@{ mode=$mode; daemon_image=$daemonImage; image_identity_verified=$true; settings_screenshot=$settingsScreenshot; settings_readback_verified=(-not $ConfigOnly); settings_save_exercised=(-not $ConfigOnly -and $launchIndex -gt 1); concurrent_save_rejected=$concurrentSaveRejected; worker_observed=$workerObserved; injected_activation_rejected=$true; rejection_samples=$rejectionSamples; daemon_exited=$true; observed_worker_exited=$workerObserved; click_count=$form.ClickCount }
         if ($daemon) { $daemon.Dispose(); $daemon = $null }
     }
     Remove-Item -LiteralPath $stage -Recurse -Force
