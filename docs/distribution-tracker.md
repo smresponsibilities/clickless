@@ -1,6 +1,6 @@
 # Distribution tracker
 
-Snapshot: 2026-12-08 IST. Historical research sections retain their original dates. Refresh live state before taking action.
+Snapshot: 2026-12-08 IST; branch/status refresh 2026-12-10 UTC. Historical research sections retain their original dates. Refresh live state before taking action.
 
 ## Already submitted — monitor, never duplicate
 
@@ -112,10 +112,10 @@ Repeat competitor-link discovery across exact domain, canonical repository and k
 
 Recorded 2026-12-08 IST. This is an ordered work queue, not a list of accepted packages. Recheck live PRs, upstream eligibility and release availability before acting. Do not widen release scope or delay already-ready releases merely to finish all rows.
 
-### Existing work — resume first
+### Existing work — merged 2026-12-09
 
-- [#11](https://github.com/smresponsibilities/clickless/pull/11), head `a266830b44053062ed94aaaca6e4b1bba6d01a81`: prepublication real Windows Scoop, Linux Homebrew and macOS Homebrew installation, native settings screenshot and uninstall all passed in [run 48091464782](https://github.com/smresponsibilities/clickless/actions/runs/48091464782). [Distribution checks](https://github.com/smresponsibilities/clickless/actions/runs/48091464464) passed. General CI and owner merge are separate gates; check current status. Public v0.1.3 publication and catalog submissions remain distinct.
-- [#12](https://github.com/smresponsibilities/clickless/pull/12) is the Ubuntu 24.04 amd64 .deb draft stacked on #11. Refresh CI [48089387338](https://github.com/smresponsibilities/clickless/actions/runs/48089387338), repair real failures and integrate after #11. Do not create another .deb PR.
+- [#11](https://github.com/smresponsibilities/clickless/pull/11), head `a266830b44053062ed94aaaca6e4b1bba6d01a81`: prepublication real Windows Scoop, Linux Homebrew and macOS Homebrew installation, native settings screenshot and uninstall all passed in [run 48091464782](https://github.com/smresponsibilities/clickless/actions/runs/48091464782). [Distribution checks](https://github.com/smresponsibilities/clickless/actions/runs/48091464464) passed. MERGED into main by the owner on 2026-12-09. Public v0.1.3 publication and catalog submissions remain distinct.
+- [#12](https://github.com/smresponsibilities/clickless/pull/12), the Ubuntu 24.04 amd64 .deb draft stacked on #11, MERGED into main by the owner on 2026-12-09. Do not create another .deb PR. Post-merge follow-up commit `0fca789549a74ce8a649049fd7af328e3add414a` ("Add native Ubuntu deb installation candidate": `.github/workflows/ubuntu-deb.yml`, `docs/ubuntu-deb.md`, `scripts/build_ubuntu_deb.py`) is preserved on local backup refs `backup/ci-ubuntu-deb-candidate` and `backup/ci-distribution-candidates` and in the bundle `clickless-divergent-branch-backup-20261210.bundle`; it is not on main. Promote it only through a fresh branch off current main with owner approval.
 
 ### Ordered additional channels
 
