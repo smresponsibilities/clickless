@@ -185,6 +185,17 @@ pub fn semantic_frame_with_click<'a>(
     })
 }
 
+/// Query UI contains no selectable labels. Only bounded ASCII input from
+/// the explicit search mode is displayed, never provider names.
+pub fn query_frame(monitors: &[Rect], query: &str) -> Result<SemanticFrame, &'static str> {
+    if query.len() > 24 || !query.bytes().all(|b| b.is_ascii_alphanumeric() || b == b' ') {
+        return Err("Invalid semantic query");
+    }
+    let mut frame = semantic_frame(std::iter::empty(), monitors, false)?;
+    frame.frame.cells[0].label = format!("search: {query}");
+    Ok(frame)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum SemanticStatus {
     Scanning,

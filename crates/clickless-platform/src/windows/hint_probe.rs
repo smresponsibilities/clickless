@@ -774,6 +774,82 @@ impl ProbeSession {
         Ok((snapshot, visited))
     }
 
+    /// Explicit query only: names stay inside the authenticated worker.
+    /// Default discovery still reads no names. Unknown protection is denied
+    /// before calling CurrentName, and text-bearing roles are excluded.
+    pub fn search(&self, epoch: u64, generation_id: u64, query: &str) -> Result<Vec<u64>, String> {
+        use clickless_core::hints::search::{MAX_NAME_BYTES, MAX_QUERY_BYTES, rank};
+
+        if query.trim().is_empty() || query.len() > MAX_QUERY_BYTES {
+            return Err("Invalid semantic search".into());
+        }
+        let generation = self.retained.as_ref().ok_or("No active discovery generation")?;
+        if generation.epoch != epoch || generation.generation != generation_id {
+            return Err("Stale native selection".into());
+        }
+        let started = Instant::now();
+        let window = generation.window;
+        let revision = generation.snapshot_window.revision;
+        self.check_fixture_scope(window)?;
+        integrity::check_window(window.0).map_err(|error| error.to_string())?;
+        let mut names = Vec::new();
+        for retained in generation.candidates.values() {
+            self.guard(window, started, revision)?;
+            let c = retained.candidate;
+            if c.prohibits_future_name_index()
+                || c.point_origin != PointOrigin::ProviderPoint
+                || !matches!(
+                    c.role,
+                    SemanticRole::Button | SemanticRole::Link | SemanticRole::Toggle
+                        | SemanticRole::MenuItem | SemanticRole::Tab
+                )
+            {
+                continue;
+            }
+            let element = &retained.element;
+            let password = unsafe {
+                element.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true)
+            };
+            if !password.is_ok_and(|value| {
+                value.vt() == VT_BOOL && bool::try_from(&value) == Ok(false)
+            }) {
+                continue;
+            }
+            if live_runtime_id(element).as_ref() != Some(&retained.runtime_id)
+                || !unsafe { element.CurrentIsEnabled() }.is_ok_and(|v| v.as_bool())
+                || !unsafe { element.CurrentIsOffscreen() }.is_ok_and(|v| !v.as_bool())
+                || unsafe { element.CurrentControlType() }.ok().and_then(semantic_role)
+                    != Some(c.role)
+            {
+                continue;
+            }
+            if let Ok(name) = unsafe { element.CurrentName() } {
+                // Check UTF-16 length before converting. The provider may
+                // have allocated the BSTR already; supervisor bounds RPC.
+                if name.len() <= MAX_NAME_BYTES {
+                    let text = name.to_string();
+                    if text.len() <= MAX_NAME_BYTES {
+                        names.push((c, text));
+                    }
+                }
+            }
+        }
+        self.guard(window, started, revision)?;
+        self.check_fixture_scope(window)?;
+        if WindowIdentity::capture(window)? != generation.identity
+            || window_bounds(window)? != generation.window_bounds
+            || super::display::displays() != generation.displays
+        {
+            return Err("Native window or display identity changed".into());
+        }
+        let entries: Vec<_> = names.iter().map(|(c, text)| (*c, text.as_str())).collect();
+        Ok(rank(&entries, query)
+            .map_err(|_| "Invalid semantic search")?
+            .into_iter()
+            .map(|m| m.target_id)
+            .collect())
+    }
+
     /// Consumes the generation on any verification attempt. Returns
     /// evidence only, not dispatch authority. The supervisor must also
     /// enforce a cumulative request deadline and daemon-side scope.

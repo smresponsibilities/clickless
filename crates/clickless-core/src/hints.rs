@@ -55,6 +55,7 @@ pub struct HintSession {
     hints: Vec<Hint>,
     prefix: String,
     active: bool,
+    filtered: Option<HashSet<u64>>,
 }
 
 impl HintSession {
@@ -109,6 +110,7 @@ impl HintSession {
             hints,
             prefix: String::new(),
             active: true,
+            filtered: None,
         })
     }
 
@@ -130,7 +132,28 @@ impl HintSession {
     pub fn visible(&self) -> impl Iterator<Item = &Hint> {
         self.hints
             .iter()
-            .filter(move |h| self.active && h.label.starts_with(&self.prefix))
+            .filter(move |h| {
+                self.active
+                    && h.label.starts_with(&self.prefix)
+                    && self.filtered.as_ref().is_none_or(|ids| ids.contains(&h.target.id))
+            })
+    }
+
+    /// Keep the immutable labels; a search can only narrow the current
+    /// snapshot. Unknown or duplicate IDs invalidate the request.
+    pub fn filter(&mut self, ids: &[u64]) -> bool {
+        if !self.active || ids.len() > self.hints.len() {
+            return false;
+        }
+        let set: HashSet<_> = ids.iter().copied().collect();
+        if set.len() != ids.len()
+            || !set.iter().all(|id| self.hints.iter().any(|h| h.target.id == *id))
+        {
+            return false;
+        }
+        self.prefix.clear();
+        self.filtered = Some(set);
+        true
     }
 
     /// Call on cancel, focus change, permission loss, or snapshot invalidation.
@@ -161,7 +184,10 @@ impl HintSession {
         let exact = self
             .hints
             .iter()
-            .find(|h| h.label == self.prefix)
+            .find(|h| {
+                h.label == self.prefix
+                    && self.filtered.as_ref().is_none_or(|ids| ids.contains(&h.target.id))
+            })
             .map(|h| h.target);
         if let Some(target) = exact {
             self.cancel();

@@ -88,6 +88,15 @@ pub fn worker_entry() -> Option<Result<(), String>> {
                     let (snapshot, _) = session.discover(request.epoch, generation)?;
                     Ok(encode_snapshot(&snapshot))
                 })(),
+                Kind::Search => (|| {
+                    let (generation, query) = payload.split_at_checked(8)
+                        .ok_or("Invalid semantic search")?;
+                    let generation = u64::from_le_bytes(generation.try_into().unwrap());
+                    let query = std::str::from_utf8(query).map_err(|_| "Invalid semantic search")?;
+                    let session = provider.as_ref().ok_or("Provider unavailable")?;
+                    let ids = session.search(request.epoch, generation, query)?;
+                    Ok(ids.into_iter().flat_map(u64::to_le_bytes).collect())
+                })(),
                 Kind::Verify => (|| {
                     let token = decode_token(&payload).map_err(|_| "Invalid verification token")?;
                     if token.worker_epoch != request.epoch {
@@ -269,6 +278,34 @@ impl Worker {
                 return Err("Stale discovery reply".into());
             }
             Ok(snapshot)
+        })
+    }
+
+    pub fn search(
+        &mut self,
+        generation: u64,
+        query: &str,
+        until: Instant,
+    ) -> Result<Vec<u64>, String> {
+        if generation == 0 || query.trim().is_empty()
+            || query.len() > clickless_core::hints::search::MAX_QUERY_BYTES
+        {
+            return Err("Invalid semantic search".into());
+        }
+        let mut payload = generation.to_le_bytes().to_vec();
+        payload.extend_from_slice(query.as_bytes());
+        self.transact(Kind::Search, &payload, until, |bytes| {
+            if bytes.len() % 8 != 0 || bytes.len() / 8 > clickless_core::hints::MAX_TARGETS {
+                return Err("Invalid semantic search reply".into());
+            }
+            let ids: Vec<_> = bytes.chunks_exact(8)
+                .map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap()))
+                .collect();
+            let unique: std::collections::HashSet<_> = ids.iter().copied().collect();
+            if unique.len() != ids.len() || ids.contains(&0) {
+                return Err("Invalid semantic search reply".into());
+            }
+            Ok(ids)
         })
     }
 

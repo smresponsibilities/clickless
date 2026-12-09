@@ -9,7 +9,7 @@ use clickless_core::hints::Outcome;
 use clickless_core::hints::key_ownership::{KeyOwnership, Owner, PhysicalKeyId};
 use clickless_core::hints::lifecycle::{Controller, Request, Scope};
 use clickless_core::hints::presentation::{
-    SemanticFrame, SemanticStatus, semantic_frame_with_click, status_frame,
+    SemanticFrame, SemanticStatus, query_frame, semantic_frame_with_click, status_frame,
 };
 use clickless_core::hints::snapshot::{DiscoverySnapshot, PointOrigin, SelectionToken};
 use std::collections::VecDeque;
@@ -31,6 +31,8 @@ fn activation_vk(hotkey: SemanticHotkey) -> u32 {
 const ESC: u32 = 0x1b;
 const BACKSPACE: u32 = 0x08;
 const ENTER: u32 = 0x0d;
+const SEARCH: u32 = 0x76; // F7, only while semantic labels are active.
+const MAX_QUERY: usize = 24;
 const QUEUE_CAP: usize = 16;
 const IPC_BUDGET: Duration = Duration::from_millis(500);
 const SESSION_BUDGET: Duration = Duration::from_secs(20);
@@ -41,6 +43,9 @@ enum Intent {
     Letter(char),
     Backspace,
     ToggleClick,
+    StartSearch,
+    QueryChar(char),
+    SubmitSearch,
 }
 
 fn label(vk: u32) -> Option<char> {
@@ -65,6 +70,7 @@ struct Capture {
     active: bool,
     ready: bool,
     cancelled: bool,
+    query_mode: bool,
 }
 
 impl Capture {
@@ -76,6 +82,7 @@ impl Capture {
             active: false,
             ready: false,
             cancelled: false,
+            query_mode: false,
         }
     }
 
@@ -85,6 +92,7 @@ impl Capture {
         }
         self.active = false;
         self.ready = false;
+        self.query_mode = false;
         self.queue.clear();
     }
 
@@ -133,10 +141,20 @@ impl Capture {
             && key.vk == self.activation
             && self.owners.is_empty()
             && !modifiers_held;
+        let query_char = if self.query_mode {
+            match key.vk {
+                0x41..=0x5a | 0x30..=0x39 | 0x20 => {
+                    char::from_u32(key.vk).map(|c| c.to_ascii_lowercase())
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         let semantic_key = self.active
             && (key.vk == self.activation
-                || matches!(key.vk, ESC | BACKSPACE | ENTER)
-                || label(key.vk).is_some());
+                || matches!(key.vk, ESC | BACKSPACE | ENTER | SEARCH)
+                || if self.query_mode { query_char.is_some() } else { label(key.vk).is_some() });
         let owner = if activation || semantic_key {
             Owner::Captured
         } else {
@@ -164,8 +182,12 @@ impl Capture {
         } else {
             let intent = if key.vk == BACKSPACE {
                 Intent::Backspace
+            } else if key.vk == SEARCH {
+                Intent::StartSearch
             } else if key.vk == ENTER {
-                Intent::ToggleClick
+                if self.query_mode { Intent::SubmitSearch } else { Intent::ToggleClick }
+            } else if let Some(ch) = query_char {
+                Intent::QueryChar(ch)
             } else if let Some(letter) = label(key.vk) {
                 Intent::Letter(letter)
             } else {
@@ -185,7 +207,7 @@ struct Discover {
 
 struct WarmWorker {
     discover: SyncSender<Discover>,
-    commands: SyncSender<Verify>,
+    commands: SyncSender<Command>,
     replies: Receiver<Reply>,
     thread: JoinHandle<()>,
 }
@@ -195,9 +217,15 @@ struct Verify {
     until: Instant,
 }
 
+enum Command {
+    Verify(Verify),
+    Search { generation: u64, query: String, until: Instant },
+}
+
 enum Reply {
     Discovered(Result<DiscoverySnapshot, String>),
     Verified(Result<SelectionToken, String>),
+    Searched(Result<Vec<u64>, String>),
 }
 
 // Check the exact boundary between UI presentation and worker replies.
@@ -280,7 +308,7 @@ struct Session {
     request: Request,
     scope: Option<Scope>,
     presentation: Option<SemanticFrame>,
-    commands: SyncSender<Verify>,
+    commands: SyncSender<Command>,
     replies: Receiver<Reply>,
     thread: JoinHandle<()>,
     expires: Instant,
@@ -288,6 +316,8 @@ struct Session {
     last_check: Instant,
     verify_until: Option<Instant>,
     click_armed: bool,
+    query: Option<String>,
+    search_until: Option<Instant>,
 }
 
 pub(super) struct Runtime {
@@ -537,7 +567,7 @@ impl Runtime {
         let epoch = self.epoch;
         let executable = std::env::current_exe().map_err(|_| "Worker executable unavailable")?;
         let (discover, discover_rx) = sync_channel::<Discover>(1);
-        let (commands, command_rx) = sync_channel::<Verify>(1);
+        let (commands, command_rx) = sync_channel::<Command>(1);
         let (reply_tx, replies) = sync_channel(1);
         let thread = thread::Builder::new()
             .name("clickless-semantic-session".into())
@@ -575,9 +605,21 @@ impl Runtime {
                 if reply_tx.send(Reply::Discovered(Ok(snapshot))).is_err() {
                     return;
                 }
-                if let Ok(verify) = command_rx.recv_timeout(SESSION_BUDGET) {
-                    let result = worker.verify(verify.token, verify.until);
-                    let _ = reply_tx.send(Reply::Verified(result));
+                while let Ok(command) = command_rx.recv_timeout(SESSION_BUDGET) {
+                    match command {
+                        Command::Search { generation, query, until } => {
+                            let result = worker.search(generation, &query, until);
+                            let failed = result.is_err();
+                            if reply_tx.send(Reply::Searched(result)).is_err() || failed {
+                                break;
+                            }
+                        }
+                        Command::Verify(verify) => {
+                            let result = worker.verify(verify.token, verify.until);
+                            let _ = reply_tx.send(Reply::Verified(result));
+                            break;
+                        }
+                    }
                 }
             })
             .map_err(|_| "Cannot start semantic supervisor")?;
@@ -654,6 +696,8 @@ impl Runtime {
             last_check: started,
             verify_until: None,
             click_armed: false,
+            query: None,
+            search_until: None,
         });
         sent.map_err(|_| "Semantic discovery unavailable".to_string())?;
         #[cfg(feature = "test-fixture-target")]
@@ -694,6 +738,39 @@ impl Runtime {
         let scope = session.scope.ok_or("Semantic labels are not ready")?;
         self.watch.still_current(&session.local)?;
         let now = millis(clock);
+        if intent == Intent::StartSearch {
+            session.click_armed = false;
+            session.query = Some(String::new());
+            self.capture.query_mode = true;
+            let frame = query_frame(&session.local.monitor_rects(), "")?;
+            self.show(&frame)?;
+            return Ok(());
+        }
+        if let Some(query) = session.query.as_mut() {
+            match intent {
+                Intent::QueryChar(ch) if query.len() < MAX_QUERY => query.push(ch),
+                Intent::Backspace => { query.pop(); }
+                Intent::SubmitSearch if !query.trim().is_empty() => {
+                    let query = session.query.take().ok_or("Search unavailable")?;
+                    self.capture.query_mode = false;
+                    self.capture.ready = false;
+                    session.presentation = None;
+                    let until = Instant::now() + IPC_BUDGET;
+                    session.search_until = Some(until);
+                    session.commands.try_send(Command::Search {
+                        generation: session.request.generation(),
+                        query,
+                        until,
+                    }).map_err(|_| "Semantic search unavailable".to_string())?;
+                    return Ok(());
+                }
+                Intent::QueryChar(_) | Intent::SubmitSearch => return Ok(()),
+                _ => return Err("Unexpected semantic search intent".into()),
+            }
+            let frame = query_frame(&session.local.monitor_rects(), query)?;
+            self.show(&frame)?;
+            return Ok(());
+        }
         let outcome = match intent {
             Intent::Letter(key) => self.controller.press(key, scope, now),
             Intent::Backspace => self.controller.backspace(scope, now),
@@ -701,6 +778,9 @@ impl Runtime {
             Intent::ToggleClick => {
                 session.click_armed = !session.click_armed;
                 return self.redraw();
+            }
+            Intent::StartSearch | Intent::QueryChar(_) | Intent::SubmitSearch => {
+                return Err("Unexpected semantic query intent".into());
             }
         };
         match outcome {
@@ -734,7 +814,7 @@ impl Runtime {
                 session.verify_until = Some(until);
                 session
                     .commands
-                    .try_send(Verify { token, until })
+                    .try_send(Command::Verify(Verify { token, until }))
                     .map_err(|_| "Semantic verification unavailable".to_string())?;
                 #[cfg(feature = "test-fixture-target")]
                 if session.fixture_fault == Some(FixtureFault::HoldVerification) {
@@ -755,9 +835,37 @@ impl Runtime {
         out: &mut impl OutputBackend,
     ) -> Result<(), String> {
         let session = self.session.as_mut().ok_or("No semantic session")?;
+        if let Reply::Searched(result) = reply {
+            let until = session.search_until.take().ok_or("Unexpected search reply")?;
+            if !self.capture.active || self.capture.cancelled || self.capture.ready
+                || !self.capture.queue.is_empty() || session.presentation.is_some()
+                || session.query.is_some() || session.verify_until.is_some()
+                || Instant::now() >= until || Instant::now() >= session.expires
+            {
+                return Err("Semantic search reply expired".into());
+            }
+            self.watch.still_current(&session.local)?;
+            let scope = session.scope.ok_or("Semantic scope missing")?;
+            let ids = result?;
+            // The provider may retain candidates omitted from the daemon's
+            // filtered snapshot. Never add an unknown result to this session.
+            let snapshot = self.controller.snapshot().ok_or("Semantic snapshot missing")?;
+            let ids: Vec<_> = ids.into_iter().filter(|id| {
+                snapshot.candidates().iter().any(|c| c.target.id == *id)
+            }).collect();
+            if !self.controller.filter(&ids, scope, millis(clock)) {
+                return Err("Semantic search scope changed".into());
+            }
+            if ids.is_empty() {
+                self.stop();
+                return self.status(SemanticStatus::Empty);
+            }
+            return self.redraw();
+        }
         let phase = match &reply {
             Reply::Discovered(_) => ReplyPhase::Discovery,
             Reply::Verified(_) => ReplyPhase::Verification,
+            Reply::Searched(_) => unreachable!(),
         };
         let boundary = ReplyBoundary {
             active: self.capture.active,
@@ -827,6 +935,7 @@ impl Runtime {
                 session.scope = Some(scope);
                 self.redraw()
             }
+            Reply::Searched(_) => unreachable!(),
             Reply::Verified(result) => {
                 let observed = result?;
                 let scope = session.scope.ok_or("Semantic scope missing")?;
@@ -927,6 +1036,7 @@ impl Runtime {
                 || session
                     .verify_until
                     .is_some_and(|until| Instant::now() >= until)
+                || session.search_until.is_some_and(|until| Instant::now() >= until)
             {
                 return Err("Semantic session expired".into());
             }
