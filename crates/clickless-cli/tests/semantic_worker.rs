@@ -326,6 +326,7 @@ fn edge_virtual_controls_verify_and_unrelated_tie_is_rejected() {
 // The WPF host independently observes its own offsets and physical bounds.
 #[cfg(feature = "test-fixture-target")]
 #[test]
+#[ignore = "requires isolated interactive Windows CI desktop"]
 fn native_nested_scroll_changes_only_selected_region() {
     use clickless_core::hints::scroll::ScrollDirection;
     use clickless_core::hints::snapshot::{SelectionToken, SemanticRole};

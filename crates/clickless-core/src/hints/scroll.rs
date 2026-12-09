@@ -6,6 +6,10 @@ pub enum ScrollDirection {
     Down = 2,
     Left = 3,
     Right = 4,
+    PageUp = 5,
+    PageDown = 6,
+    Top = 7,
+    Bottom = 8,
 }
 
 impl ScrollDirection {
@@ -15,6 +19,10 @@ impl ScrollDirection {
             2 => Some(Self::Down),
             3 => Some(Self::Left),
             4 => Some(Self::Right),
+            5 => Some(Self::PageUp),
+            6 => Some(Self::PageDown),
+            7 => Some(Self::Top),
+            8 => Some(Self::Bottom),
             _ => None,
         }
     }
@@ -24,7 +32,22 @@ impl ScrollDirection {
     }
 
     pub fn increasing(self) -> bool {
-        matches!(self, Self::Down | Self::Right)
+        matches!(
+            self,
+            Self::Down | Self::Right | Self::PageDown | Self::Bottom
+        )
+    }
+
+    pub fn page(self) -> bool {
+        matches!(self, Self::PageUp | Self::PageDown)
+    }
+
+    pub fn endpoint(self) -> Option<f64> {
+        match self {
+            Self::Top => Some(0.0),
+            Self::Bottom => Some(100.0),
+            _ => None,
+        }
     }
 
     pub fn status(self) -> &'static str {
@@ -33,6 +56,10 @@ impl ScrollDirection {
             Self::Down => "scroll down / label / esc",
             Self::Left => "scroll left / label / esc",
             Self::Right => "scroll right / label / esc",
+            Self::PageUp => "page up / label / esc",
+            Self::PageDown => "page down / label / esc",
+            Self::Top => "top / label / esc",
+            Self::Bottom => "bottom / label / esc",
         }
     }
 
@@ -59,6 +86,10 @@ mod tests {
             ScrollDirection::Down,
             ScrollDirection::Left,
             ScrollDirection::Right,
+            ScrollDirection::PageUp,
+            ScrollDirection::PageDown,
+            ScrollDirection::Top,
+            ScrollDirection::Bottom,
         ] {
             assert_eq!(ScrollDirection::decode(d as u8), Some(d));
         }
@@ -77,5 +108,16 @@ mod tests {
         assert!(!Right.can_scroll(true, f64::NAN));
         assert!(!Right.can_scroll(true, -1.0));
         assert!(!Right.can_scroll(true, 101.0));
+        assert!(PageDown.page());
+        assert!(PageUp.page());
+        assert!(!PageDown.horizontal());
+        assert!(PageDown.can_scroll(true, 50.0));
+        assert!(!PageDown.can_scroll(true, 100.0));
+        assert!(Top.can_scroll(true, 50.0));
+        assert!(!Top.can_scroll(true, 0.0));
+        assert_eq!(Top.endpoint(), Some(0.0));
+        assert_eq!(Bottom.endpoint(), Some(100.0));
+        assert_eq!(PageUp.endpoint(), None);
+        assert!(!Bottom.can_scroll(false, 0.0));
     }
 }

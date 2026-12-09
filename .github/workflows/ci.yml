@@ -111,7 +111,7 @@ jobs:
           & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-interaction.ps1" -Executable "$env:GITHUB_WORKSPACE\target\debug\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence\parity-search-click" -ParityOnly
       - name: Independent native nested scroll isolation
         if: ${{ !cancelled() && steps.semantic-fixture-build.outcome == 'success' }}
-        run: cargo test -p clickless --no-default-features --features semantic-hints,test-fixture-target --locked --test semantic_worker native_nested_scroll_changes_only_selected_region -- --exact --show-output
+        run: cargo test -p clickless --no-default-features --features semantic-hints,test-fixture-target --locked --test semantic_worker native_nested_scroll_changes_only_selected_region -- --exact --ignored --show-output
       - name: Native hung-provider containment and recovery
         run: cargo test -p clickless --no-default-features --features semantic-hints,test-fixture-target --locked --test semantic_worker hung_wm_getobject_times_out_and_respawns_healthy_worker -- --exact --show-output
       - name: Edge semantic hook interaction oracle

@@ -202,6 +202,21 @@ impl Controller {
         true
     }
 
+    /// Refresh only the current active generation's idle deadline.
+    /// No selection or new scope is authorized by typing a search query.
+    pub fn touch(&mut self, scope: Scope, now_ms: u64) -> bool {
+        self.invalidate_if_changed(scope, now_ms);
+        let Some(active) = &mut self.active else {
+            return false;
+        };
+        let Some(expiry) = now_ms.checked_add(active.idle_ms) else {
+            self.cancel();
+            return false;
+        };
+        active.expires_ms = expiry;
+        true
+    }
+
     pub fn snapshot(&self) -> Option<&DiscoverySnapshot> {
         self.active.as_ref().map(|a| &a.snapshot)
     }

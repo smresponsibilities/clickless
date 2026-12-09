@@ -167,6 +167,10 @@ impl Capture {
                 0x26 => Some(ScrollDirection::Up),
                 0x27 => Some(ScrollDirection::Right),
                 0x28 => Some(ScrollDirection::Down),
+                0x21 => Some(ScrollDirection::PageUp),
+                0x22 => Some(ScrollDirection::PageDown),
+                0x24 => Some(ScrollDirection::Top),
+                0x23 => Some(ScrollDirection::Bottom),
                 _ => None,
             }
         } else {
@@ -810,7 +814,7 @@ impl Runtime {
                 Some(
                     session
                         .scroll_direction
-                        .map_or("scroll / arrows then label", ScrollDirection::status),
+                        .map_or("scroll / arrows pgup pgdn home end", ScrollDirection::status),
                 ),
             )?
         } else {
@@ -872,6 +876,9 @@ impl Runtime {
             if !session.scroll_mode {
                 return Err("Scroll direction outside scroll mode".into());
             }
+            if !self.controller.touch(scope, now) {
+                return Err("Scroll generation expired".into());
+            }
             session.scroll_direction = Some(direction);
             return self.redraw();
         }
@@ -885,6 +892,9 @@ impl Runtime {
             return Err("Choose scroll direction before selecting a region".into());
         }
         if intent == Intent::StartSearch {
+            if !self.controller.touch(scope, now) {
+                return Err("Search generation expired".into());
+            }
             session.click_armed = false;
             session.query = Some(String::new());
             self.capture.query_mode = true;
@@ -893,6 +903,9 @@ impl Runtime {
             return Ok(());
         }
         if let Some(query) = session.query.as_mut() {
+            if !self.controller.touch(scope, now) {
+                return Err("Search generation expired".into());
+            }
             match intent {
                 Intent::QueryChar(ch) if query.len() < MAX_QUERY => query.push(ch),
                 Intent::Backspace => {

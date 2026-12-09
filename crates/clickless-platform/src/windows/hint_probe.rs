@@ -14,7 +14,8 @@ use ::windows::Win32::System::Variant::{
 };
 use ::windows::Win32::UI::Accessibility::{
     CUIAutomation8, IUIAutomation2, IUIAutomationElement, IUIAutomationScrollPattern,
-    ScrollAmount_NoAmount, ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement,
+    ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement, ScrollAmount_NoAmount,
+    ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement,
     TreeScope_Children, TreeScope_Element, UIA_BoundingRectanglePropertyId,
     UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ClickablePointPropertyId,
     UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId,
@@ -1074,18 +1075,26 @@ impl ProbeSession {
                 return Err("Held button or modifier prevents semantic scroll".into());
             }
         }
-        let amount = if direction.increasing() {
-            ScrollAmount_SmallIncrement
+        if let Some(percent) = direction.endpoint() {
+            // UIA_ScrollPatternNoScroll is -1.0; preserve the other axis
+            // even if it becomes scrollable between validation and action.
+            unsafe { pattern.SetScrollPercent(-1.0, percent) }
+                .map_err(|_| "Native scroll delivery uncertain")?;
         } else {
-            ScrollAmount_SmallDecrement
-        };
-        let (horizontal, vertical) = if direction.horizontal() {
-            (amount, ScrollAmount_NoAmount)
-        } else {
-            (ScrollAmount_NoAmount, amount)
-        };
-        unsafe { pattern.Scroll(horizontal, vertical) }
-            .map_err(|_| "Native scroll delivery uncertain")?;
+            let amount = match (direction.page(), direction.increasing()) {
+                (true, true) => ScrollAmount_LargeIncrement,
+                (true, false) => ScrollAmount_LargeDecrement,
+                (false, true) => ScrollAmount_SmallIncrement,
+                (false, false) => ScrollAmount_SmallDecrement,
+            };
+            let (horizontal, vertical) = if direction.horizontal() {
+                (amount, ScrollAmount_NoAmount)
+            } else {
+                (ScrollAmount_NoAmount, amount)
+            };
+            unsafe { pattern.Scroll(horizontal, vertical) }
+                .map_err(|_| "Native scroll delivery uncertain")?;
+        }
         Ok(token)
     }
 
