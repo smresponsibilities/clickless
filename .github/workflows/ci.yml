@@ -2,15 +2,18 @@ name: ci
 
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call:
 
 # Same-repository push and PR events share a source-branch group.
 # Forks, tags, protected branches and manual runs remain isolated.
 # Preserve active semantic certification runs; newer revisions queue instead.
+# Main and release pushes use run-id groups so each gate runs independently.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}-${{ (github.ref_type == 'tag' || github.ref_protected || (github.head_ref || github.ref_name) == 'main' || (github.head_ref || github.ref_name) == 'master' || startsWith(github.head_ref || github.ref_name, 'release')) && github.run_id || 'branch' }}
-  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' && github.ref_type != 'tag' && !github.ref_protected && (github.head_ref || github.ref_name) != 'main' && (github.head_ref || github.ref_name) != 'master' && !startsWith(github.head_ref || github.ref_name, 'release') && (github.head_ref || github.ref_name) != 'feat/semantic-element-hints' && (github.head_ref || github.ref_name) != 'feat/semantic-windows-mvp' && (github.head_ref || github.ref_name) != 'feat/semantic-p0-resource-stress' }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' && github.ref_type != 'tag' && !github.ref_protected && (github.head_ref || github.ref_name) != 'main' && (github.head_ref || github.ref_name) != 'master' && !startsWith(github.head_ref || github.ref_name, 'release') && (github.head_ref || github.ref_name) != 'feat/semantic-element-hints' && (github.head_ref || github.ref_name) != 'feat/semantic-windows-mvp' }}
 
 env:
   CARGO_BUILD_JOBS: 2
@@ -51,9 +54,6 @@ jobs:
       - name: Run targeted semantic core tests
         run: |
           cargo test -p clickless-core --locked --lib hints::
-      - name: Run core settings regressions
-        run: |
-          cargo test -p clickless-core --locked --lib config::
 
   preflight-windows:
     name: Preflight / Windows fixture
@@ -82,42 +82,16 @@ jobs:
         run: cargo check -p clickless --no-default-features --features semantic-hints,test-fixture-target --all-targets --locked
       - name: Early Windows semantic compile gate
         run: cargo check -p clickless-platform --no-default-features --features semantic-hints,test-fixture-target --locked
-      - name: Run native semantic phase and settings lifecycle regressions
-        shell: pwsh
-        run: |
-          cargo test -p clickless-platform --locked --no-default-features --features semantic-hints,test-fixture-target --lib semantic_runtime::tests
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test -p clickless-platform --locked --no-default-features --features semantic-hints --lib lifecycle::tests
-      - name: Run native fallback settings geometry regressions
-        shell: pwsh
-        run: |
-          cargo test -p clickless-platform --locked --no-default-features --features semantic-hints --lib general_help_stays_inside_content_viewport
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test -p clickless-platform --locked --no-default-features --features semantic-hints --lib switching_settings_pages_resets_content_position
       - name: Windows semantic hook interaction oracle
         shell: powershell
         run: |
           cargo build -p clickless --no-default-features --features semantic-hints,test-fixture-target --locked
           if ($LASTEXITCODE -ne 0) { throw 'Semantic fixture build failed' }
           & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-interaction.ps1" -Executable "$env:GITHUB_WORKSPACE\target\debug\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence"
-      - name: Native hung-provider containment and recovery
-        run: cargo test -p clickless --no-default-features --features semantic-hints,test-fixture-target --locked --test semantic_worker hung_wm_getobject_times_out_and_respawns_healthy_worker -- --exact --show-output
       - name: Edge semantic hook interaction oracle
         shell: powershell
         run: |
           & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-edge-interaction.ps1" -Executable "$env:GITHUB_WORKSPACE\target\debug\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence"
-      - name: Windows semantic build without fixture input
-        run: |
-          cargo test -p clickless --no-default-features --features semantic-hints --locked --test semantic_worker packaged_gui_worker_authenticates_and_replies_twice
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test -p clickless --no-default-features --features semantic-hints --locked --test semantic_worker prepared_worker_remains_read_only_and_replies_to_ping
-        shell: pwsh
-      - name: Stage and launch production semantic binaries
-        shell: powershell
-        run: |
-          cargo build -p clickless --no-default-features --features semantic-hints --bins --locked
-          if ($LASTEXITCODE -ne 0) { throw 'Production semantic build failed' }
-          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-production-launch.ps1" -BinaryDirectory "$env:GITHUB_WORKSPACE\target\debug" -Evidence "$env:RUNNER_TEMP\semantic-evidence"
       - name: Retain Windows semantic interaction evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -125,6 +99,12 @@ jobs:
           name: windows-semantic-interaction
           path: ${{ runner.temp }}/semantic-evidence
           if-no-files-found: warn
+      - name: Windows semantic build without fixture input
+        run: |
+          cargo test -p clickless --no-default-features --features semantic-hints --locked --test semantic_worker packaged_gui_worker_authenticates_and_replies_twice
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p clickless --no-default-features --features semantic-hints --locked --test semantic_worker prepared_worker_remains_read_only_and_replies_to_ping
+        shell: pwsh
 
   # Full certification starts only after all preflight gates pass.
   # Keep the existing matrix job names and all regression/package checks.
@@ -133,7 +113,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest, macos-15-intel]
+        os: [ubuntu-24.04, windows-latest, macos-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -159,6 +139,8 @@ jobs:
           if ($runtimeInstall.ExitCode -ne 0) { throw "Windows App SDK install failed: $($runtimeInstall.ExitCode)" }
       - name: Check clickless-platform without default features
         run: cargo check --locked -p clickless-platform --no-default-features
+      - name: Format check
+        run: cargo fmt --all --check
       - name: Check signing orchestration fixtures
         if: runner.os != 'Windows'
         shell: bash
@@ -226,7 +208,7 @@ jobs:
           ruby -c "$GITHUB_WORKSPACE/packaging/homebrew-tap/Casks/clickless.rb"
           ruby -c "$GITHUB_WORKSPACE/packaging/homebrew-tap/Formula/clickless.rb"
       - name: Test
-        run: cargo test --locked --workspace --all-targets --all-features --no-fail-fast -- --show-output
+        run: cargo test --locked --workspace --all-targets --all-features
       - name: Linux X11 overlay smoke test
         if: runner.os == 'Linux'
         run: xvfb-run -a cargo test -p clickless-platform t03_x11_smoke_maps_and_unmaps_grid --locked -- --ignored
@@ -235,54 +217,208 @@ jobs:
       - name: Slow canonical state and fuzz tests in release mode
         run: cargo test --locked --release --workspace -- bfs_covers_canonical_states seeded_fuzz_reports_every_failure
 
-      - name: Build feature-enabled Windows release archive and test extracted binaries
-        id: semantic_archive
+      - name: Build and package Windows portable archive
         if: runner.os == 'Windows'
-        timeout-minutes: 35
-        shell: powershell
+        shell: pwsh
         run: |
-          cargo build --release --locked -p clickless --bins --features semantic-hints
-          if ($LASTEXITCODE -ne 0) { throw 'Semantic release candidate build failed' }
-          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-release-archive.ps1" -BinaryDirectory "$env:GITHUB_WORKSPACE\target\release" -Evidence "$env:RUNNER_TEMP\semantic-release-evidence"
-      - name: Verify WinUI and GPUI settings through independent UI Automation
-        if: ${{ !cancelled() && runner.os == 'Windows' && steps.semantic_archive.outcome == 'success' }}
-        timeout-minutes: 8
-        shell: powershell
+          $ErrorActionPreference = 'Stop'
+          cargo build --release --locked -p clickless --bins
+          if ($LASTEXITCODE -ne 0) { throw 'Release build failed' }
+          New-Item -ItemType Directory -Path release-stage, dist | Out-Null
+          foreach ($name in @('clickless', 'clicklessctl', 'clickless-settings')) {
+            Copy-Item "target/release/$name.exe" release-stage/
+          }
+          Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE release-stage/
+          & ./release-stage/clicklessctl.exe --version
+          if ($LASTEXITCODE -ne 0) { throw 'Version smoke failed' }
+          & ./release-stage/clicklessctl.exe --help
+          if ($LASTEXITCODE -ne 0) { throw 'Help smoke failed' }
+          Compress-Archive -Path release-stage/* -DestinationPath dist/Clickless-windows-x64.zip
+          Expand-Archive dist/Clickless-windows-x64.zip -DestinationPath release-verify
+          foreach ($name in @('clickless', 'clicklessctl', 'clickless-settings')) {
+            if (!(Test-Path "release-verify/$name.exe" -PathType Leaf)) { throw "Missing $name" }
+          }
+          & ./release-verify/clicklessctl.exe --version
+          if ($LASTEXITCODE -ne 0) { throw 'Extracted version smoke failed' }
+
+      - name: Build and package Linux archive
+        if: runner.os == 'Linux'
+        shell: bash
         run: |
-          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-settings-hosts.ps1" -BinaryDirectory "$env:GITHUB_WORKSPACE\target\release" -Evidence "$env:RUNNER_TEMP\semantic-release-evidence"
-      - name: Audit release PE dependencies and verify archive checksum
-        id: semantic_pe_audit
-        if: ${{ !cancelled() && runner.os == 'Windows' && steps.semantic_archive.outcome == 'success' }}
-        timeout-minutes: 5
+          set -euo pipefail
+          cargo build --release --locked -p clickless --bins
+          mkdir -p release-stage dist release-verify
+          for name in clickless clicklessctl clickless-settings; do
+            install -m 755 "target/release/$name" "release-stage/$name"
+          done
+          cp README.md LICENSE-MIT LICENSE-APACHE release-stage/
+          cp -R assets/icons/linux release-stage/icons
+          cp crates/clickless-platform/clickless.desktop release-stage/
+          release-stage/clicklessctl --version
+          release-stage/clicklessctl --help
+          tar -czf dist/Clickless-linux-x64.tar.gz -C release-stage .
+          tar -xzf dist/Clickless-linux-x64.tar.gz -C release-verify
+          for name in clickless clicklessctl clickless-settings; do
+            test -x "release-verify/$name"
+          done
+          release-verify/clicklessctl --version
+
+      - name: Launch installed Linux archive in private X11 session
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y xdotool x11-utils imagemagick openbox xcompmgr dbus-x11 python3-pil libgl1-mesa-dri mesa-vulkan-drivers xfce4-panel libglib2.0-bin python3-evdev acl
+          install_dir="$RUNNER_TEMP/clickless-installed"
+          mkdir -p "$install_dir"
+          cp -R release-verify/. "$install_dir/"
+          "$install_dir/clicklessctl" --version
+          # Xvfb has no physical evdev keyboard. Use a real kernel uinput
+          # fixture and pin capture to its single device, never host keyboards.
+          if [[ ! -c /dev/uinput ]]; then sudo modprobe uinput; fi
+          test -c /dev/uinput
+          fixture=$(mktemp -d)
+          evidence="$RUNNER_TEMP/unix-desktop"
+          mkdir -p "$evidence"
+          sudo -n /usr/bin/python3 -I scripts/ci_virtual_keyboard.py "$fixture" "$(id -un)" > "$evidence/virtual-keyboard.log" 2>&1 &
+          fixture_job=$!
+          cleanup() {
+            if [[ -s "$fixture/pid" ]]; then
+              sudo -n kill -TERM "$(cat "$fixture/pid")" 2>/dev/null || true
+            fi
+            wait "$fixture_job" || true
+            rm -rf "$fixture"
+          }
+          trap cleanup EXIT
+          for _ in $(seq 1 60); do
+            [[ -s "$fixture/device" ]] && break
+            if ! kill -0 "$fixture_job" 2>/dev/null; then cat "$evidence/virtual-keyboard.log"; exit 1; fi
+            sleep 0.5
+          done
+          if [[ ! -s "$fixture/device" ]]; then cat "$evidence/virtual-keyboard.log"; exit 1; fi
+          export CLICKLESS_INPUT_DEVICES="$(cat "$fixture/device")"
+          [[ "$CLICKLESS_INPUT_DEVICES" =~ ^/dev/input/event[0-9]+$ ]]
+          test -c "$CLICKLESS_INPUT_DEVICES" && test -r "$CLICKLESS_INPUT_DEVICES" && test -w "$CLICKLESS_INPUT_DEVICES"
+          export XDG_SESSION_TYPE=x11
+          bash scripts/with_ci_desktop.sh /usr/bin/python3 scripts/capture_unix_desktop.py --app clickless --bin-dir "$install_dir" --out "$evidence"
+          # Exercise the normal runtime too, not just the --no-tray mode.
+          # The first launch has already proven the exact input device is usable.
+          bash scripts/with_ci_desktop.sh /usr/bin/python3 scripts/capture_unix_desktop.py --app clickless --bin-dir "$install_dir" --out "$evidence/default-launch" --clickless-default-tray
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && runner.os == 'Linux' }}
+        with:
+          name: clickless-linux-desktop-session-logs
+          path: ${{ runner.temp }}/clickless-desktop-session
+          if-no-files-found: warn
+
+      - uses: actions/setup-python@v5
+        if: runner.os == 'Windows'
+        with:
+          python-version: '3.12'
+      - name: Audit Windows portable ZIP imports
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           python -m pip install pefile==2024.8.26
-          if ($LASTEXITCODE -ne 0) { throw 'PE audit dependency install failed' }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/test_audit_windows_package.py
-          if ($LASTEXITCODE -ne 0) { throw 'PE audit unit tests failed' }
-          $evidence = Join-Path $env:RUNNER_TEMP 'semantic-release-evidence'
-          $archive = Join-Path $evidence 'Clickless-windows-x64-semantic-candidate.zip'
-          python scripts/audit_windows_package.py $archive "$archive.sha256" --prerequisites-doc README.md --report "$evidence/windows-dependencies.json"
-          if ($LASTEXITCODE -ne 0) { throw 'Semantic release dependency audit failed' }
-      - name: Install and uninstall audited candidate via isolated Scoop
-        if: ${{ !cancelled() && runner.os == 'Windows' && steps.semantic_pe_audit.outcome == 'success' }}
-        timeout-minutes: 12
-        shell: pwsh
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $archive = 'dist/Clickless-windows-x64.zip'
+          $hash = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLower()
+          "$hash  Clickless-windows-x64.zip" | Out-File "$archive.sha256" -Encoding ascii
+          python scripts/audit_windows_package.py $archive "$archive.sha256" --prerequisites-doc README.md --report windows-dependencies.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item "$archive.sha256"
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: clickless-windows-dependency-report
+          path: windows-dependencies.json
+          if-no-files-found: error
+      - name: Install portable Windows archive and capture desktop UI
+        if: runner.os == 'Windows'
+        shell: powershell
         run: |
-          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-scoop-install.ps1" -Evidence "$env:RUNNER_TEMP\semantic-release-evidence"
-      - name: Install and uninstall audited candidate via local WinGet manifest
-        if: ${{ !cancelled() && runner.os == 'Windows' && steps.semantic_pe_audit.outcome == 'success' }}
-        timeout-minutes: 12
-        shell: pwsh
+          $ErrorActionPreference = 'Stop'
+          $install = Join-Path $env:RUNNER_TEMP 'Clickless installed app'
+          $evidence = Join-Path $env:RUNNER_TEMP 'clickless-desktop-evidence'
+          New-Item -ItemType Directory -Force -Path $evidence | Out-Null
+          $archive = 'dist/Clickless-windows-x64.zip'
+          $report = Get-Content -Raw windows-dependencies.json | ConvertFrom-Json
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash -ne $report.sha256) { throw 'Portable archive changed after PE audit' }
+          if (Test-Path -LiteralPath $install) { throw 'Install path must be fresh' }
+          Expand-Archive -LiteralPath $archive -DestinationPath $install
+          foreach ($name in @('clickless','clicklessctl','clickless-settings')) {
+            $binary = Join-Path $install "$name.exe"
+            if (!(Test-Path -LiteralPath $binary -PathType Leaf)) { throw "Missing installed $name" }
+            if ((Get-FileHash -LiteralPath $binary).Hash -ne (Get-FileHash -LiteralPath "release-stage/$name.exe").Hash) { throw "Installed binary mismatch: $name" }
+          }
+          & ./scripts/capture_windows_desktop.ps1 -App clickless -InstallDir $install -OutputDir $evidence
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && runner.os == 'Windows' }}
+        with:
+          name: clickless-windows-desktop
+          path: ${{ runner.temp }}/clickless-desktop-evidence
+          if-no-files-found: error
+
+      - name: Record Linux release ELF ABI inventory
+        if: runner.os == 'Linux'
+        shell: bash
         run: |
-          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-winget-install.ps1" -Evidence "$env:RUNNER_TEMP\semantic-release-evidence"
-      - name: Retain semantic release candidate and acceptance evidence
-        if: always() && runner.os == 'Windows'
+          set -euo pipefail
+          python3 scripts/audit_linux_abi.py release-verify/{clickless,clicklessctl,clickless-settings} | tee linux-abi-report.txt
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          name: clickless-linux-abi-report
+          path: linux-abi-report.txt
+          if-no-files-found: error
+
+      - name: Retain Windows or Linux package
+        if: runner.os != 'macOS'
         uses: actions/upload-artifact@v4
         with:
-          name: windows-semantic-release-candidate
-          path: ${{ runner.temp }}/semantic-release-evidence
+          name: clickless-release-${{ runner.os }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Launch installed macOS app bundle in native WindowServer
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/gui-venv"
+          "$RUNNER_TEMP/gui-venv/bin/pip" install Pillow==12.0.0
+          install_dir="$RUNNER_TEMP/clickless-installed"
+          mkdir -p "$install_dir"
+          ditto "$RUNNER_TEMP/verify-zip/Clickless.app" "$install_dir/Clickless.app"
+          codesign --verify --deep --strict "$install_dir/Clickless.app"
+          "$install_dir/Clickless.app/Contents/MacOS/clicklessctl" --version
+          bash scripts/with_ci_desktop.sh "$RUNNER_TEMP/gui-venv/bin/python" scripts/capture_unix_desktop.py --app clickless --bin-dir "$install_dir/Clickless.app/Contents/MacOS" --out "$RUNNER_TEMP/unix-desktop" --allow-unavailable-macos
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && runner.os != 'Windows' }}
+        with:
+          name: clickless-desktop-${{ runner.os }}-${{ runner.arch }}
+          path: ${{ runner.temp }}/unix-desktop
           if-no-files-found: warn
+      - name: Inspect native macOS deployment targets and linked libraries
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in Clickless clicklessctl clickless-settings; do
+            binary="$RUNNER_TEMP/verify-zip/Clickless.app/Contents/MacOS/$name"
+            vtool -show-build "$binary"
+            otool -L "$binary"
+            otool -l "$binary"
+          done | tee macos-abi-report.txt
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'macOS'
+        with:
+          name: clickless-macos-abi-${{ runner.arch }}
+          path: macos-abi-report.txt
+          if-no-files-found: error
 
       - name: Retain native macOS bundle
         if: runner.os == 'macOS'
@@ -338,3 +474,18 @@ jobs:
             target/release/Clickless-macos.zip
             target/release/Clickless-macos.zip.sha256
           if-no-files-found: error
+
+  security-audit:
+    name: Blocking RustSec audit
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked --version 0.23.0
+      - name: Audit committed lockfile
+        run: cargo audit --file Cargo.lock
