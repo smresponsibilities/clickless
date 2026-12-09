@@ -85,10 +85,24 @@ jobs:
           cargo build -p clickless --no-default-features --features semantic-hints,test-fixture-target --locked
           if ($LASTEXITCODE -ne 0) { throw 'Semantic fixture build failed' }
           & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-interaction.ps1" -Executable "$env:GITHUB_WORKSPACE\target\debug\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence"
+      - name: Native hung-provider containment and recovery
+        run: cargo test -p clickless --no-default-features --features semantic-hints,test-fixture-target --locked --test semantic_worker hung_wm_getobject_times_out_and_respawns_healthy_worker -- --exact --show-output
       - name: Edge semantic hook interaction oracle
         shell: powershell
         run: |
           & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-edge-interaction.ps1" -Executable "$env:GITHUB_WORKSPACE\target\debug\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence"
+      - name: Windows semantic build without fixture input
+        run: |
+          cargo test -p clickless --no-default-features --features semantic-hints --locked --test semantic_worker packaged_gui_worker_authenticates_and_replies_twice
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p clickless --no-default-features --features semantic-hints --locked --test semantic_worker prepared_worker_remains_read_only_and_replies_to_ping
+        shell: pwsh
+      - name: Stage and launch production semantic binaries
+        shell: powershell
+        run: |
+          cargo build -p clickless --no-default-features --features semantic-hints --bins --locked
+          if ($LASTEXITCODE -ne 0) { throw 'Production semantic build failed' }
+          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-production-launch.ps1" -BinaryDirectory "$env:GITHUB_WORKSPACE\target\debug" -Evidence "$env:RUNNER_TEMP\semantic-evidence"
       - name: Retain Windows semantic interaction evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -96,12 +110,6 @@ jobs:
           name: windows-semantic-interaction
           path: ${{ runner.temp }}/semantic-evidence
           if-no-files-found: warn
-      - name: Windows semantic build without fixture input
-        run: |
-          cargo test -p clickless --no-default-features --features semantic-hints --locked --test semantic_worker packaged_gui_worker_authenticates_and_replies_twice
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test -p clickless --no-default-features --features semantic-hints --locked --test semantic_worker prepared_worker_remains_read_only_and_replies_to_ping
-        shell: pwsh
 
   # Full certification starts only after all preflight gates pass.
   # Keep the existing matrix job names and all regression/package checks.

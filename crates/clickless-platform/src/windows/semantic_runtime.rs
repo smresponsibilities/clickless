@@ -204,7 +204,8 @@ struct ReplyBoundary {
 
 impl ReplyBoundary {
     fn permits(self, phase: ReplyPhase, now: Instant) -> bool {
-        if !self.active || self.cancelled || self.ready || self.queued || now >= self.session_until {
+        if !self.active || self.cancelled || self.ready || self.queued || now >= self.session_until
+        {
             return false;
         }
         match phase {
@@ -243,7 +244,8 @@ fn take_fixture_fault() -> Result<Option<FixtureFault>, String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("Cannot read fixture fault: {error}")),
     };
-    std::fs::remove_file(&path).map_err(|error| format!("Cannot consume fixture fault: {error}"))?;
+    std::fs::remove_file(&path)
+        .map_err(|error| format!("Cannot consume fixture fault: {error}"))?;
     match raw.trim() {
         "hold-discovery" => Ok(Some(FixtureFault::HoldDiscovery)),
         "hold-verification" => Ok(Some(FixtureFault::HoldVerification)),
@@ -1161,10 +1163,7 @@ mod tests {
         capture.key(key(ACTIVATION, false, false), true, true, false);
         capture.queue.clear();
         capture.ready = true;
-        assert_eq!(
-            capture.key(key(0x41, true, false), true, false, true),
-            None
-        );
+        assert_eq!(capture.key(key(0x41, true, false), true, false, true), None);
         assert!(capture.cancelled);
         assert!(capture.queue.is_empty());
         assert_eq!(

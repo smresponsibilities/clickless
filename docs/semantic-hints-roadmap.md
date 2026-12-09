@@ -162,3 +162,7 @@ Original candidate run 48291035764 completed 9/9. New candidate adds explicit pr
 ### Pending-reply fault gate
 
 Candidate now includes scoped one-shot native fixture tests for pending discovery/verification cancellation before deadline, simulated selection-hide error, and exact-point recovery. Real provider calls remain in place; daemon acceptance is withheld. Physical OS hide failures and actual stalled provider RPC containment are distinct remaining tests. Exact-head CI required.
+
+### Production staging acceptance
+
+Historical target PR #14 passed 9/9. Candidate CI formatting failures addressed using exact diffs. Existing real hung-provider recovery now runs in preflight before full platform matrix. Production-feature non-fixture staged debug launch verifies persisted off/F8/F9/off, worker authentication, injection rejection and observed child cleanup. Actual installer/release archive, physical keyboard and GUI settings restart acceptance remain open. No P0 closure before latest exact-head CI.
