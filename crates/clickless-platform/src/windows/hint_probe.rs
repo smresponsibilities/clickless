@@ -1,5 +1,5 @@
-//! Explicit read-only UI Automation diagnostic. No hooks, names, values,
-//! screenshots, invocation, pointer output, or persistent identifiers.
+//! UI Automation discovery and verification. Diagnostic discovery remains read-only.
+//! Explicit search reads bounded transient names; scoped scroll is the only provider action.
 use ::windows::Win32::Foundation::{HWND, POINT};
 use ::windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
@@ -928,6 +928,10 @@ impl ProbeSession {
         deadline: u64,
     ) -> Result<SelectionToken, String> {
         use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        if self.fixture.is_some() {
+            return Err("Read-only fixture scope cannot scroll".into());
+        }
         let check_deadline = || {
             let now = unsafe { GetTickCount64() };
             if deadline <= now || deadline - now > 500 {
@@ -968,6 +972,7 @@ impl ProbeSession {
         let role =
             unsafe { element.CurrentControlType() }.map_err(|_| "Native role unavailable")?;
         if [UIA_EditControlTypeId, UIA_ComboBoxControlTypeId].contains(&role)
+            || unsafe { element.CachedControlType() }.ok() != Some(role)
             || !unsafe { element.CurrentIsEnabled() }.is_ok_and(|v| v.as_bool())
             || !unsafe { element.CurrentIsOffscreen() }.is_ok_and(|v| !v.as_bool())
             || live_runtime_id(element).as_ref() != Some(&retained.runtime_id)
@@ -999,6 +1004,17 @@ impl ProbeSession {
             x: i32::try_from(x).map_err(|_| "Invalid native point")?,
             y: i32::try_from(y).map_err(|_| "Invalid native point")?,
         };
+        let hit_window = unsafe {
+            WindowFromPoint(windows_sys::Win32::Foundation::POINT {
+                x: point.x,
+                y: point.y,
+            })
+        };
+        if hit_window.is_null()
+            || unsafe { GetAncestor(hit_window, GA_ROOT) } as usize != generation.identity.root
+        {
+            return Err("Native scroll point belongs to another top-level window".into());
+        }
         let mut hit = unsafe { self.automation.ElementFromPoint(point) }
             .map_err(|_| "Native scroll hit test failed")?;
         let walker =
@@ -1053,6 +1069,11 @@ impl ProbeSession {
         self.guard(window, started, revision)?;
         self.check_fixture_scope(window)?;
         check_deadline()?;
+        for vk in [0x01, 0x02, 0x04, 0x05, 0x06, 0x10, 0x11, 0x12, 0x5b, 0x5c] {
+            if unsafe { GetAsyncKeyState(vk) } < 0 {
+                return Err("Held button or modifier prevents semantic scroll".into());
+            }
+        }
         let amount = if direction.increasing() {
             ScrollAmount_SmallIncrement
         } else {

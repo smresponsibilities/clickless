@@ -43,3 +43,7 @@ Click now performs two independent worker verifications under the same original 
 ### First integrated candidate CI
 
 PR run 48331171719 at 53616a2 passed core/workspace tests and Windows fixture preflight; rustfmt alone failed, blocking native runtime. Applied all 65 exact formatter hunks from job 148399827107 without changing feature logic. Native Windows action/search/scroll compilation and independent interaction evidence still outstanding.
+
+### Native acceptance follow-up
+
+The CI interaction fixture now runs a separate two-button search-to-click scenario, verifies composited badge pixels, unchanged cursor and no click during filtering/hidden-label entry, then checks exactly one actual target click with matching mouse down/up and zero unrelated button clicks. Artifacts are retained separately. The scroll dispatcher now denies read-only fixture scopes, rechecks the cached role and native top-level HWND hit, and rejects held modifiers/buttons immediately before dispatch. These gates are authored, not yet native-certified. Scroll offset isolation still needs a real nested-region fixture. The formatted candidate adfb98a passed fmt, core/workspace and Windows fixture preflights; native runtime was in progress at inspection.

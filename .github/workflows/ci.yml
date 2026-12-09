@@ -100,6 +100,7 @@ jobs:
           cargo build -p clickless --no-default-features --features semantic-hints,test-fixture-target --locked
           if ($LASTEXITCODE -ne 0) { throw 'Semantic fixture build failed' }
           & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-interaction.ps1" -Executable "$env:GITHUB_WORKSPACE\target\debug\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence"
+          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-interaction.ps1" -Executable "$env:GITHUB_WORKSPACE\target\debug\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence\parity-search-click" -ParityOnly
       - name: Native hung-provider containment and recovery
         run: cargo test -p clickless --no-default-features --features semantic-hints,test-fixture-target --locked --test semantic_worker hung_wm_getobject_times_out_and_respawns_healthy_worker -- --exact --show-output
       - name: Edge semantic hook interaction oracle
