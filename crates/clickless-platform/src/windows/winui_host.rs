@@ -1735,6 +1735,7 @@ mod tests {
         values.insert("enabled", DraftValue::Flag(false));
         values.insert("leader", DraftValue::Text("f8".into()));
         values.insert("hold_ms", DraftValue::Text("250".into()));
+        values.insert("semantic_hotkey", DraftValue::Choice(2));
         values.insert("start_speed", DraftValue::Text("400".into()));
         values.insert("max_speed", DraftValue::Text("2000".into()));
         values.insert("ramp_ms", DraftValue::Text("300".into()));
@@ -1784,6 +1785,7 @@ mod tests {
         assert!(fields.nudge_enabled);
         assert_eq!(fields.leader, "f8");
         assert_eq!(fields.hold_ms, "250");
+        assert_eq!(fields.semantic_hotkey, "F9");
         assert_eq!(fields.start_speed_px_s, "400");
         assert_eq!(fields.max_speed_px_s, "2000");
         assert_eq!(fields.ramp_ms, "300");
@@ -1792,6 +1794,24 @@ mod tests {
         assert_eq!(fields.grid_cols, "4");
         assert_eq!(fields.panel, "101010");
         assert_eq!(fields.label, "FFFFFF");
+    }
+
+    #[test]
+    fn semantic_choice_round_trips_and_rejects_invalid_index() {
+        let base = fields_from_config(&Config::default());
+        for (index, token) in ["off", "F8", "F9"].into_iter().enumerate() {
+            let mut values = BTreeMap::new();
+            values.insert("semantic_hotkey", DraftValue::Choice(index));
+            let fields = fields_with_draft(&base, &values).expect("semantic choice");
+            assert_eq!(fields.semantic_hotkey, token);
+            let mut editor = SettingsEditor::new(Config::default());
+            editor.edit(&fields).expect("valid semantic draft");
+            let applied = editor.apply().expect("valid semantic config");
+            assert_eq!(fields_from_config(applied).semantic_hotkey, token);
+        }
+        let mut invalid = BTreeMap::new();
+        invalid.insert("semantic_hotkey", DraftValue::Choice(3));
+        assert!(fields_with_draft(&base, &invalid).is_err());
     }
 
     /// A widget the host never renders keeps the saved value, and a malformed

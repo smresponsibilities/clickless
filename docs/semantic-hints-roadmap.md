@@ -198,3 +198,5 @@ Production injected-input rejection now samples every 15 ms requested interval d
 See [three-way integration audit](semantic-integration-audit-20261209.md): seven shared changed paths, three byte-identical script additions; preserve main's locked dependency pins, Linux tray/registration fixes and release/distribution/security gates. Candidate full matrix uses locked build/check/test/Clippy commands. No merge performed.
 
 Settings and installed-package gates now require owned-window PNG evidence with checksums; phase and configuration regressions run earlier. Screenshots are not substituted for independent interaction, and physical acceptance remains open.
+
+Observed earlier Windows matrix failure: WinUI all-card write-back test omitted semantic activation. Test now exercises F9 and all three valid values plus invalid index; original exhaustive assertion retained. Exact-head re-certification required.
