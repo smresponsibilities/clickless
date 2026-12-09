@@ -81,8 +81,9 @@ pub mod win {
         config: &clickless_core::config::Config,
         path: &std::path::Path,
     ) -> Result<(), String> {
-        let _guard = SingleInstance::acquire()
-            .map_err(|error| format!("Quit Clickless before saving standalone settings: {error}"))?;
+        let _guard = SingleInstance::acquire().map_err(|error| {
+            format!("Quit Clickless before saving standalone settings: {error}")
+        })?;
         config.validate().map_err(|error| error.to_string())?;
         config.save_to_file(path).map_err(|error| error.to_string())
     }

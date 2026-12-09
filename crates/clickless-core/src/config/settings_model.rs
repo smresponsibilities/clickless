@@ -64,11 +64,17 @@ pub fn semantic_activation_access(
     overridden: bool,
 ) -> (bool, &'static str) {
     if !windows {
-        (false, "Semantic navigation is unsupported on this platform.")
+        (
+            false,
+            "Semantic navigation is unsupported on this platform.",
+        )
     } else if !feature {
         (false, "This build does not include semantic navigation.")
     } else if overridden {
-        (false, "A developer environment override controls activation.")
+        (
+            false,
+            "A developer environment override controls activation.",
+        )
     } else if attached {
         (
             false,

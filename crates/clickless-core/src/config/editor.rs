@@ -137,8 +137,8 @@ fn parse_i64(name: &str, raw: &str) -> Result<i64, String> {
 /// The only parser from Fields to Config. Keeps the window free of any
 /// duplicate validation; errors name the offending field.
 pub fn apply_fields(config: &mut Config, fields: &Fields) -> Result<(), String> {
-    config.semantic_hotkey = super::SemanticHotkey::parse(&fields.semantic_hotkey)
-        .map_err(|error| error.to_string())?;
+    config.semantic_hotkey =
+        super::SemanticHotkey::parse(&fields.semantic_hotkey).map_err(|error| error.to_string())?;
     config.enabled = fields.enabled;
     config.settings.leader = parse_logical_key(&fields.leader)
         .map_err(|_| format!("leader key \"{}\" is not a known key", fields.leader))?;

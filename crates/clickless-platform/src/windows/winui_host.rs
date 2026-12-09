@@ -15,9 +15,7 @@ pub mod enabled {
     //! window is up returns `Err`, so the caller falls back to the native
     //! Win32 shell instead of leaving the owner without settings.
 
-    use super::{
-        DraftValue, draft_value, fields_from_config, fields_with_draft, page_for_index,
-    };
+    use super::{DraftValue, draft_value, fields_from_config, fields_with_draft, page_for_index};
     use clickless_core::config::editor::{Fields, SettingsEditor};
     use clickless_core::config::editor_controls::choice_options;
     use clickless_core::config::{
