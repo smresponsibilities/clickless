@@ -9,6 +9,7 @@ if ($env:GITHUB_ACTIONS -ne 'true') { throw 'Production launch oracle requires i
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 . (Join-Path $PSScriptRoot 'semantic-oracle-win32.ps1')
 . (Join-Path $PSScriptRoot 'semantic-fixture-host.ps1')
+. (Join-Path $PSScriptRoot 'semantic-window-evidence.ps1')
 New-Item -ItemType Directory -Path $Evidence -Force | Out-Null
 $root = Join-Path $env:RUNNER_TEMP ('clickless production launch ' + [guid]::NewGuid().ToString('N'))
 $stage = Join-Path $root 'installed'
@@ -85,6 +86,7 @@ try {
     $launchIndex = 0
     foreach ($mode in @('off','F8','F9','off')) {
         $index = [array]::IndexOf($modes, $mode)
+        $settingsScreenshot = $null
         if ($ConfigOnly) {
             [IO.File]::WriteAllText($cfg, ('semantic_hotkey = "' + $mode + '"'))
         } else {
@@ -121,6 +123,7 @@ try {
                 throw "Settings failed to persist $mode"
             }
         }
+        $settingsScreenshot = Save-SemanticWindowEvidence $window $pidSettings (Join-Path $Evidence "win32-settings-$launchIndex-$mode.png")
         [SemanticOracle]::CloseSettings($window, $pidSettings)
         if (-not $settingsProcess.WaitForExit(3000) -or $settingsProcess.ExitCode -ne 0) {
             throw 'Standalone Settings failed to exit cleanly'
@@ -225,9 +228,25 @@ try {
             $workerWitness = $null
         }
         Assert-Unmoved
-        $results += [pscustomobject]@{ mode=$mode; settings_readback_verified=(-not $ConfigOnly); settings_save_exercised=(-not $ConfigOnly -and $launchIndex -gt 1); concurrent_save_rejected=$concurrentSaveRejected; worker_observed=$workerObserved; injected_activation_rejected=$true; rejection_samples=$rejectionSamples; daemon_exited=$true; observed_worker_exited=$workerObserved; click_count=$form.ClickCount }
-        $daemon.Dispose()
-        $daemon = $null
+        # Actual installed release settings launch, separate from UIA interaction
+        # certification. Open the same persisted F8 file from the package path.
+        if ($ConfigOnly -and $UseInstalled -and $mode -eq 'F8') {
+            $daemon.Dispose()
+            $daemon = $null
+            $settingsProcess = Start-Process -FilePath $settingsExe -WorkingDirectory $launchDir -ArgumentList @('--config',('"' + $cfg + '"')) -PassThru
+            Wait-Condition 'installed default-feature settings visible' 10000 {
+                [SemanticOracle]::OwnedWindow('Clickless Settings',[uint32]$settingsProcess.Id) -ne [IntPtr]::Zero
+            }
+            $window = [SemanticOracle]::OwnedWindow('Clickless Settings',[uint32]$settingsProcess.Id)
+            if ($settingsProcess.MainModule.FileName -ine $settingsExe) { throw 'Unexpected installed Settings image path' }
+            $settingsScreenshot = Save-SemanticWindowEvidence $window ([uint32]$settingsProcess.Id) (Join-Path $Evidence 'installed-settings-F8.png')
+            [SemanticOracle]::CloseSettings($window,[uint32]$settingsProcess.Id)
+            if (-not $settingsProcess.WaitForExit(5000) -or $settingsProcess.ExitCode -ne 0) { throw 'Installed Settings failed clean close' }
+            $settingsProcess.Dispose()
+            $settingsProcess = $null
+        }
+        $results += [pscustomobject]@{ mode=$mode; settings_screenshot=$settingsScreenshot; settings_readback_verified=(-not $ConfigOnly); settings_save_exercised=(-not $ConfigOnly -and $launchIndex -gt 1); concurrent_save_rejected=$concurrentSaveRejected; worker_observed=$workerObserved; injected_activation_rejected=$true; rejection_samples=$rejectionSamples; daemon_exited=$true; observed_worker_exited=$workerObserved; click_count=$form.ClickCount }
+        if ($daemon) { $daemon.Dispose(); $daemon = $null }
     }
     Remove-Item -LiteralPath $stage -Recurse -Force
     $removed = -not (Test-Path -LiteralPath $stage)

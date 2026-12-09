@@ -51,6 +51,8 @@ jobs:
       - name: Run targeted semantic core tests
         run: |
           cargo test -p clickless-core --locked --lib hints::
+      - name: Run core settings regressions
+        run: cargo test -p clickless-core --locked --lib config::
 
   preflight-windows:
     name: Preflight / Windows fixture
@@ -79,6 +81,12 @@ jobs:
         run: cargo check -p clickless --no-default-features --features semantic-hints,test-fixture-target --all-targets --locked
       - name: Early Windows semantic compile gate
         run: cargo check -p clickless-platform --no-default-features --features semantic-hints,test-fixture-target --locked
+      - name: Run native semantic phase and settings lifecycle regressions
+        shell: pwsh
+        run: |
+          cargo test -p clickless-platform --locked --no-default-features --features semantic-hints,test-fixture-target --lib semantic_runtime::tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p clickless-platform --locked --no-default-features --features semantic-hints --lib lifecycle::tests
       - name: Windows semantic hook interaction oracle
         shell: powershell
         run: |

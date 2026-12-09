@@ -3,6 +3,16 @@ using System;
 using System.Runtime.InteropServices;
 public static class SemanticOracle {
     [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
+    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll", SetLastError=true)] private static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
+    public static RECT OwnedBounds(IntPtr hwnd, uint expectedPid) {
+        uint pid;
+        RECT rect;
+        if (hwnd == IntPtr.Zero || GetWindowThreadProcessId(hwnd, out pid) == 0 ||
+            pid != expectedPid || !IsWindowVisible(hwnd) || !GetWindowRect(hwnd, out rect))
+            throw new InvalidOperationException("Owned visible window bounds unavailable");
+        return rect;
+    }
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll", SetLastError=true)] private static extern uint MsgWaitForMultipleObjectsEx(
         uint count, IntPtr handles, uint milliseconds, uint wakeMask, uint flags);

@@ -4,6 +4,9 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true') { throw 'Settings oracle requires isolated CI' }
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+. (Join-Path $PSScriptRoot 'semantic-oracle-win32.ps1')
+. (Join-Path $PSScriptRoot 'semantic-window-evidence.ps1')
 New-Item -ItemType Directory -Path $Evidence -Force | Out-Null
 $root = Join-Path $env:RUNNER_TEMP ('semantic-hosts-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $root | Out-Null
@@ -35,6 +38,16 @@ try {
                 Remove-Item Env:CLICKLESS_SETTINGS_UI -ErrorAction SilentlyContinue
             }
             $settings = Start-Process -FilePath $exe -ArgumentList @('--config',('"' + $cfg + '"')) -PassThru
+            $title = if ($hostName -eq 'WinUI') { 'Clickless Settings' } else { 'Clickless' }
+            $wait = [Diagnostics.Stopwatch]::StartNew()
+            do {
+                if ($settings.HasExited) { throw "$hostName exited before showing Settings" }
+                $window = [SemanticOracle]::OwnedWindow($title,[uint32]$settings.Id)
+                if ($window -ne [IntPtr]::Zero) { break }
+                Start-Sleep -Milliseconds 50
+            } while ($wait.ElapsedMilliseconds -lt 10000)
+            if ($window -eq [IntPtr]::Zero) { throw "$hostName Settings window unavailable" }
+            $beforeScreenshot = Save-SemanticWindowEvidence $window ([uint32]$settings.Id) (Join-Path $Evidence "$hostName-$trial-before.png")
             $result = Join-Path $Evidence "$hostName-$trial-uia.json"
             $out = Join-Path $Evidence "$hostName-$trial-stdout.txt"
             $err = Join-Path $Evidence "$hostName-$trial-stderr.txt"
@@ -58,13 +71,14 @@ try {
                 Start-Sleep -Milliseconds 50
             } while ($watch.ElapsedMilliseconds -lt 5000)
             if (-not $matchesMode) { throw "$hostName failed to persist $next" }
+            $afterScreenshot = Save-SemanticWindowEvidence $window ([uint32]$settings.Id) (Join-Path $Evidence "$hostName-$trial-after.png")
             $settings.Refresh()
             if (-not $settings.CloseMainWindow() -or -not $settings.WaitForExit(5000) -or $settings.ExitCode -ne 0) {
                 throw "$hostName Settings failed clean close"
             }
             $settings.Dispose()
             $settings = $null
-            $cases += [pscustomobject]@{ host=$hostName; previous=$previous; next=$next; readback=$true; persisted=$true; clean_close=$true }
+            $cases += [pscustomobject]@{ host=$hostName; previous=$previous; next=$next; readback=$true; persisted=$true; clean_close=$true; before_screenshot=$beforeScreenshot; after_screenshot=$afterScreenshot }
             $previous = $next
         }
         } catch {
