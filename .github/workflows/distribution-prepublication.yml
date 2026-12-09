@@ -19,8 +19,8 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: prepublication-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: prepublication-${{ github.run_id }}
+  cancel-in-progress: false
 jobs:
   installed:
     # The release workflow passes the exact assembled artifact; manual mode accepts an explicit CI run.

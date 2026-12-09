@@ -9,8 +9,8 @@ on:
 
 # Superseded PR checks must not occupy native runners; release calls remain independent.
 concurrency:
-  group: clickless-ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: clickless-ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.workflow == 'ci' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.workflow == 'ci' }}
 
 env:
   CARGO_BUILD_JOBS: 2
