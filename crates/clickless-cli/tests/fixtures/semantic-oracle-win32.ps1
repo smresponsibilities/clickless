@@ -78,11 +78,24 @@ public static class SemanticOracle {
     [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr hwnd);
     [DllImport("user32.dll", SetLastError=true)] private static extern IntPtr SendMessageTimeout(
         IntPtr hwnd, uint message, UIntPtr wparam, IntPtr lparam, uint flags, uint timeout, out UIntPtr result);
+    [DllImport("user32.dll")] private static extern bool EnumWindows(EnumChildProc callback, IntPtr data);
+    // FindWindow returns only the first matching title, which need not be
+    // the test process. Enumerate and require the requested PID instead.
+    private static IntPtr FindOwnedWindow(string title, uint pid, bool visible) {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows(delegate(IntPtr hwnd, IntPtr ignored) {
+            uint owner;
+            if (GetWindowThreadProcessId(hwnd, out owner) != 0 && owner == pid &&
+                (!visible || IsWindowVisible(hwnd)) && Title(hwnd) == title) {
+                found = hwnd;
+                return false;
+            }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
     public static IntPtr OwnedWindow(string title, uint pid) {
-        IntPtr hwnd = FindWindow(null, title);
-        uint owner;
-        return hwnd != IntPtr.Zero && GetWindowThreadProcessId(hwnd, out owner) != 0 &&
-            owner == pid && IsWindowVisible(hwnd) ? hwnd : IntPtr.Zero;
+        return FindOwnedWindow(title, pid, true);
     }
     public static IntPtr OwnedControl(IntPtr root, uint pid, int id) {
         uint owner;
@@ -137,15 +150,10 @@ public static class SemanticOracle {
         return p;
     }
     public static bool VisibleOverlay(string title, uint expectedPid) {
-        IntPtr hwnd = FindWindow(null, title);
-        uint pid;
-        return hwnd != IntPtr.Zero && GetWindowThreadProcessId(hwnd, out pid) != 0 &&
-            pid == expectedPid && IsWindowVisible(hwnd);
+        return FindOwnedWindow(title, expectedPid, true) != IntPtr.Zero;
     }
     public static bool OwnsWindow(string title, uint expectedPid) {
-        IntPtr hwnd = FindWindow(null, title);
-        uint pid;
-        return hwnd != IntPtr.Zero && GetWindowThreadProcessId(hwnd, out pid) != 0 && pid == expectedPid;
+        return FindOwnedWindow(title, expectedPid, false) != IntPtr.Zero;
     }
 }
 '@

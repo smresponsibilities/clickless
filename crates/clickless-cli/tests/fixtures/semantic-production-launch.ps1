@@ -136,7 +136,17 @@ try {
         & $ctl --check-config --config $cfg
         if ($LASTEXITCODE -ne 0) { throw "Staged config rejected $mode" }
         $daemon = Start-Process -FilePath $gui -WorkingDirectory $launchDir -ArgumentList @('--no-tray','--config',('"' + $cfg + '"')) -PassThru
-        if ($daemon.MainModule.FileName -ine $gui) { throw 'Unexpected production executable path' }
+        # Query image provenance only after initialization. A process can
+        # exist before the loader makes MainModule available.
+        Wait-Condition 'production daemon image path' 3000 {
+            try {
+                $daemon.Refresh()
+                $module = $daemon.MainModule
+                if (-not $module) { return $false }
+            } catch [System.ComponentModel.Win32Exception] { return $false }
+            if ($module.FileName -ine $gui) { throw 'Unexpected production executable path' }
+            return $true
+        }
         Wait-Condition 'production grid overlay creation' 10000 {
             [SemanticOracle]::OwnsWindow('Clickless grid overlay', [uint32]$daemon.Id)
         }

@@ -63,7 +63,8 @@ try {
     & (Join-Path $env:SCOOP 'shims/clicklessctl.exe') --smoke-a11y-worker
     if ($LASTEXITCODE -ne 0) { throw 'Installed shim worker smoke failed' }
     $launchEvidence = Join-Path $Evidence 'scoop-launch'
-    & (Join-Path $PSScriptRoot 'semantic-production-launch.ps1') -BinaryDirectory $bin -Evidence $launchEvidence -ConfigOnly -UseInstalled
+    & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'semantic-production-launch.ps1') -BinaryDirectory $bin -Evidence $launchEvidence -ConfigOnly -UseInstalled
+    if ($LASTEXITCODE -ne 0) { throw 'Scoop installed native launch oracle failed' }
     $launchPassed = $true
 } finally {
     try {

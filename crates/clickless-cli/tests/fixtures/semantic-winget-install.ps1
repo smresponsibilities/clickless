@@ -98,7 +98,8 @@ ManifestVersion: 1.6.0
     }
     & (Join-Path $linkDir 'clicklessctl-semantic-ci.exe') --smoke-a11y-worker
     Assert-Command 'Installed WinGet link worker authentication'
-    & (Join-Path $PSScriptRoot 'semantic-production-launch.ps1') -BinaryDirectory $bin -Evidence (Join-Path $Evidence 'winget-launch') -ConfigOnly -UseInstalled
+    & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'semantic-production-launch.ps1') -BinaryDirectory $bin -Evidence (Join-Path $Evidence 'winget-launch') -ConfigOnly -UseInstalled
+    Assert-Command 'WinGet installed native launch oracle'
     $launchPassed = $true
 } finally {
     try {
