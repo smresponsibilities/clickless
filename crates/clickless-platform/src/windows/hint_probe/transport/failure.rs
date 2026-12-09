@@ -69,6 +69,7 @@ const REASONS: &[&str] = &[
     "Fixture window identity changed",
     "Cannot cache foreground accessibility root",
     "Native clickable point unavailable",
+    "Native clickable point changed",
 ];
 
 pub(super) fn encode(reason: &str) -> [u8; 1] {

@@ -605,6 +605,8 @@ impl ProbeSession {
         // The existing cumulative supervisor deadline remains unchanged.
         let mut live_point_budget = 64;
         let mut truncated = false;
+        #[cfg(feature = "test-fixture-target")]
+        let mut child_fetches = 0_usize;
         while let Some((element, depth, ancestors)) = stack.pop() {
             self.guard(window, started, revision)?;
             if visited >= MAX_NODES || depth > MAX_DEPTH {
@@ -669,12 +671,25 @@ impl ProbeSession {
                 }
             }
             self.guard(window, started, revision)?;
-            if status == Some(true) || (status.is_none() && text_bearing) {
+            if status == Some(true)
+                || (status.is_none() && text_bearing)
+                || role == UIA_ButtonControlTypeId
+            {
+                // UIA's Button control-view contract permits only passive
+                // Image/Text children. They cannot supply another supported
+                // target, so avoid a remote child-cache fetch per button.
+                // Container roles (including tree items, tabs and menus)
+                // must still be traversed; verification still hit-tests
+                // passive descendants against the exact selected identity.
                 continue;
             }
             // UIA does not offer a provider-side maximum child count.
             // Cap normal fanout before materializing local stack entries;
             // the existing supervisor deadline bounds blocked provider calls.
+            #[cfg(feature = "test-fixture-target")]
+            {
+                child_fetches += 1;
+            }
             let parent = unsafe { element.BuildUpdatedCache(&cache) }
                 .map_err(|_| "UIA tree traversal failed")?;
             self.guard(window, started, revision)?;
@@ -738,6 +753,14 @@ impl ProbeSession {
         )
         .map_err(|_| "Invalid native discovery snapshot")?
         .with_truncated(truncated);
+        #[cfg(feature = "test-fixture-target")]
+        if std::env::var_os("CLICKLESS_SEMANTIC_TEST_INPUT").is_some() {
+            crate::gui_error::log_event(&format!(
+                "semantic provider metrics: visited={visited} child_fetches={child_fetches} live_point_calls={} elapsed_us={}",
+                64 - live_point_budget,
+                started.elapsed().as_micros()
+            ));
+        }
         self.retained = Some(RetainedGeneration {
             epoch,
             generation,
