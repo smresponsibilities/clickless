@@ -249,6 +249,11 @@ jobs:
         shell: pwsh
         run: |
           & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-scoop-install.ps1" -Evidence "$env:RUNNER_TEMP\semantic-release-evidence"
+      - name: Install and uninstall audited candidate via local WinGet manifest
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-winget-install.ps1" -Evidence "$env:RUNNER_TEMP\semantic-release-evidence"
       - name: Retain semantic release candidate and acceptance evidence
         if: always() && runner.os == 'Windows'
         uses: actions/upload-artifact@v4
