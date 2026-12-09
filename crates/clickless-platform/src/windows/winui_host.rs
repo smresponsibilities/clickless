@@ -304,6 +304,9 @@ pub mod enabled {
 
         /// Apply: validate the draft, then push it to the running engine.
         fn apply(&self) -> Result<(), String> {
+            if !std::env::args().any(|arg| arg == "--runtime") {
+                return Err("Standalone Settings: use Save, then restart Clickless.".into());
+            }
             self.sync_draft()?;
             let mut apply = self.apply.lock().map_err(|_| LOCK_FAILED)?;
             let mut editor = self.editor.lock().map_err(|_| LOCK_FAILED)?;
@@ -1040,8 +1043,17 @@ pub mod enabled {
                 .apply()
                 .map(|()| "Applied to the running engine.".to_string())
         })?;
+        apply
+            .SetIsEnabled(std::env::args().any(|arg| arg == "--runtime"))
+            .map_err(|error| error.to_string())?;
         let save = action_button("Save", shared, |shared| {
-            shared.save().map(|path| format!("Saved to {path}"))
+            shared.save().map(|path| {
+                if std::env::args().any(|arg| arg == "--runtime") {
+                    format!("Saved to {path}")
+                } else {
+                    format!("Saved to {path}. Restart Clickless.")
+                }
+            })
         })?;
         let accent: Button = xaml(r#"<Button Style="{StaticResource AccentButtonStyle}" />"#)?;
         save.SetStyle(&accent.Style().map_err(|e| e.to_string())?)

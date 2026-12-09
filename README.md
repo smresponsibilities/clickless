@@ -115,6 +115,7 @@ OS-specific code stays in `clickless-platform`. Core and configuration remain pl
 
 - **Rust**: Stable toolchain (Rust 1.85+ recommended via `rustup`)
 - **OS**: Windows 10/11, Linux (X11), or macOS
+- **Windows runtime prerequisites**: Native release builds can require the [Microsoft Visual C++ v14 x64 Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist/) (`Microsoft.VCRedist.2015+.x64`) and compatible Windows App SDK runtime for WinUI 3. CI uses Windows App SDK 2.0. Clean-machine minimum Windows version is not certified; do not download replacement OS DLLs.
 
 ### Compilation & Building
 

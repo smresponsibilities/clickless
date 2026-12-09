@@ -174,3 +174,7 @@ Production staging oracle now drives the actual Win32 settings selector and Save
 ### Release portable candidate gate
 
 Added unpublished release-mode semantic-enabled default-feature Windows ZIP acceptance matching main's current six-member portable layout, with exact member list, extracted hashes, PE architecture, staged production process lifecycle, no-fixture-input rejection, and deletion evidence. No release publishing or existing distribution workflow changes. Main's dependency audit and actual Scoop/WinGet install/uninstall still need reconciliation; release default-host GUI persistence and physical activation remain separate.
+
+### Distribution and host follow-through
+
+Reuse main PE dependency audit and isolated local Scoop acceptance on candidate archive, with checksum/member/shim/uninstall evidence. WinUI standalone Apply disabled; GPUI save branch made explicit. Physical acceptance checklist records blocked hardware, WinGet and full default-host interaction rather than marking them passed. No release publishing; main remains untouched. Latest exact-head CI pending.
