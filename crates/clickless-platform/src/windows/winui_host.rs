@@ -939,7 +939,7 @@ pub mod enabled {
     }
 
     pub(crate) fn labeled_button(label: &str) -> Result<Button, String> {
-        let button = Button::new().map_err(|error| error.to_string())?;
+        let button: Button = named_control("Button", label)?;
         button
             .SetContent(&text_block(label, 14.0)?)
             .map_err(|error| error.to_string())?;
@@ -1316,7 +1316,7 @@ pub mod enabled {
             SettingKind::Choice => {
                 let combo: ComboBox = named_control("ComboBox", descriptor.title)?;
                 for &(label, _draft) in choice_options(descriptor.key) {
-                    let item = ComboBoxItem::new().map_err(|error| error.to_string())?;
+                    let item: ComboBoxItem = named_control("ComboBoxItem", label)?;
                     item.SetContent(&text_block(label, 14.0)?)
                         .map_err(|error| error.to_string())?;
                     combo

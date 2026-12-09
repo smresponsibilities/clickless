@@ -1,0 +1,82 @@
+param(
+    [Parameter(Mandatory=$true)][string]$BinaryDirectory,
+    [Parameter(Mandatory=$true)][string]$Evidence
+)
+$ErrorActionPreference = 'Stop'
+if ($env:GITHUB_ACTIONS -ne 'true') { throw 'Settings oracle requires isolated CI' }
+New-Item -ItemType Directory -Path $Evidence -Force | Out-Null
+$root = Join-Path $env:RUNNER_TEMP ('semantic-hosts-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $root | Out-Null
+$names = @('LOCALAPPDATA','CLICKLESS_SETTINGS_UI','CLICKLESS_SEMANTIC_HOTKEY','CLICKLESS_NO_DIALOG')
+$old = @{}
+foreach ($name in $names) { $old[$name] = [Environment]::GetEnvironmentVariable($name,'Process') }
+$settings = $null
+$client = $null
+$cases = @()
+$exe = (Resolve-Path -LiteralPath (Join-Path $BinaryDirectory 'clickless-settings.exe')).Path
+$clientScript = Join-Path $PSScriptRoot 'semantic-settings-uia-client.ps1'
+try {
+    $env:LOCALAPPDATA = Join-Path $root 'local'
+    New-Item -ItemType Directory -Path $env:LOCALAPPDATA | Out-Null
+    $env:CLICKLESS_NO_DIALOG = '1'
+    Remove-Item Env:CLICKLESS_SEMANTIC_HOTKEY -ErrorAction SilentlyContinue
+    foreach ($hostName in @('WinUI','GPUI')) {
+        $cfg = Join-Path $root "$hostName.toml"
+        [IO.File]::WriteAllText($cfg, 'semantic_hotkey = "off"')
+        $previous = 'Off'
+        $trial = 0
+        foreach ($next in @('F8','F9','Off','Off')) {
+            $trial++
+            if ($hostName -eq 'WinUI') {
+                $env:CLICKLESS_SETTINGS_UI = 'native'
+            } else {
+                Remove-Item Env:CLICKLESS_SETTINGS_UI -ErrorAction SilentlyContinue
+            }
+            $settings = Start-Process -FilePath $exe -ArgumentList @('--config',('"' + $cfg + '"')) -PassThru
+            $result = Join-Path $Evidence "$hostName-$trial-uia.json"
+            $out = Join-Path $Evidence "$hostName-$trial-stdout.txt"
+            $err = Join-Path $Evidence "$hostName-$trial-stderr.txt"
+            $client = Start-Process powershell.exe -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',('"' + $clientScript + '"'),'-SettingsPid',$settings.Id,'-HostName',$hostName,'-Previous',$previous,'-Next',$next,'-Result',('"' + $result + '"')) -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+            if (-not $client.WaitForExit(25000)) { throw "$hostName UI Automation client timed out" }
+            if ($client.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $result)) { throw "$hostName UI Automation interaction failed; see $err" }
+            $client.Dispose()
+            $client = $null
+            # Save may run on a background executor (GPUI); require disk
+            # evidence before closing, without overwriting the config.
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            do {
+                $raw = [IO.File]::ReadAllText($cfg)
+                $matchesMode = if ($next -eq 'Off') {
+                    $raw -notmatch '(?m)^semantic_hotkey\s*=\s*"(F8|F9)"'
+                } else {
+                    $raw -match ('(?m)^semantic_hotkey\s*=\s*"' + $next + '"')
+                }
+                if ($matchesMode) { break }
+                if ($settings.HasExited) { throw "$hostName exited before persisted Save" }
+                Start-Sleep -Milliseconds 50
+            } while ($watch.ElapsedMilliseconds -lt 5000)
+            if (-not $matchesMode) { throw "$hostName failed to persist $next" }
+            $settings.Refresh()
+            if (-not $settings.CloseMainWindow() -or -not $settings.WaitForExit(5000) -or $settings.ExitCode -ne 0) {
+                throw "$hostName Settings failed clean close"
+            }
+            $settings.Dispose()
+            $settings = $null
+            $cases += [pscustomobject]@{ host=$hostName; previous=$previous; next=$next; readback=$true; persisted=$true; clean_close=$true }
+            $previous = $next
+        }
+    }
+} finally {
+    if ($client) {
+        if (-not $client.HasExited) { Stop-Process -Id $client.Id -Force; [void]$client.WaitForExit(3000) }
+        $client.Dispose()
+    }
+    if ($settings) {
+        if (-not $settings.HasExited) { Stop-Process -Id $settings.Id -Force; [void]$settings.WaitForExit(3000) }
+        $settings.Dispose()
+    }
+    foreach ($name in $names) { [Environment]::SetEnvironmentVariable($name,$old[$name],'Process') }
+    @{ scope='independent UIA patterns, not physical keyboard'; cases=$cases } |
+        ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $Evidence 'semantic-settings-hosts-result.json')
+    Remove-Item -LiteralPath $root -Recurse -Force
+}

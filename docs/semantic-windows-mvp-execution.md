@@ -160,3 +160,7 @@ Imported main's existing PE audit, unit tests and isolated HTTP server verbatim 
 ### Installed-path launch follow-through
 
 Extracted release and local Scoop acceptance now launch the exact installed/extracted executable path (not a second copied staging tree), check daemon process image path, retain direct-installed-path evidence, and leave removal to the installer/extraction owner. GPUI semantic choice buttons have explicit accessible names including selection state; this improves the accessibility contract but is not proof of Windows UIA support or full host interaction. Earlier ed10519 passed all four preflights including native runtime; subsequent archive/Scoop/host changes require exact-head testing.
+
+### Default-host UI Automation acceptance
+
+Add bounded independent UIA child oracle for both release default-feature settings hosts: WinUI native override and GPUI default. Inspect actual process-owned controls, verify Off/F8/F9 readback, select through SelectionItem/Invoke, invoke Save, verify persisted disk content, close/reopen across F8/F9/Off and final readback. Standalone Apply must not be enabled. Explicit accessible names added for WinUI buttons/items and GPUI Save. Missing accessibility provider or unsupported pattern fails rather than claiming a pass; no physical mouse/keyboard testing. Parent kills a hung UIA client and settings process, retains per-host JSON/stdout/stderr. CI pending.

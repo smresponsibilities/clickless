@@ -1242,6 +1242,7 @@ impl Render for Settings {
                 Button::new("save")
                     .primary()
                     .label("Save")
+                    .accessibility_label("Save")
                     .disabled(self.pending || self.invalid || !(self.dirty() || self.unsaved))
                     .on_click(cx.listener(|this, _, _, cx| this.submit(true, cx))),
             );

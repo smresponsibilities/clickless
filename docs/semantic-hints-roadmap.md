@@ -180,3 +180,5 @@ Added unpublished release-mode semantic-enabled default-feature Windows ZIP acce
 Reuse main PE dependency audit and isolated local Scoop acceptance on candidate archive, with checksum/member/shim/uninstall evidence. WinUI standalone Apply disabled; GPUI save branch made explicit. Physical acceptance checklist records blocked hardware, WinGet and full default-host interaction rather than marking them passed. No release publishing; main remains untouched. Latest exact-head CI pending.
 
 Installed-path oracle now directly executes the extracted/Scoop-installed binaries and checks daemon image provenance. GPUI choice accessibility labels distinguish selected states; actual GPUI UIA interaction remains unverified. No P0 completion claim.
+
+Default-feature WinUI/GPUI now have an independent bounded UIA interaction gate, requiring real controls, selected-state readback, Save and persisted reopen. Missing UIA support is a failure, not a substitute for a physical acceptance run. Exact-head CI pending.

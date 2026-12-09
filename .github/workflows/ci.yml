@@ -227,6 +227,11 @@ jobs:
           cargo build --release --locked -p clickless --bins --features semantic-hints
           if ($LASTEXITCODE -ne 0) { throw 'Semantic release candidate build failed' }
           & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-release-archive.ps1" -BinaryDirectory "$env:GITHUB_WORKSPACE\target\release" -Evidence "$env:RUNNER_TEMP\semantic-release-evidence"
+      - name: Verify WinUI and GPUI settings through independent UI Automation
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-settings-hosts.ps1" -BinaryDirectory "$env:GITHUB_WORKSPACE\target\release" -Evidence "$env:RUNNER_TEMP\semantic-release-evidence"
       - name: Audit release PE dependencies and verify archive checksum
         if: runner.os == 'Windows'
         shell: pwsh
