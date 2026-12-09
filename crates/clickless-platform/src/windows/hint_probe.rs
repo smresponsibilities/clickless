@@ -600,6 +600,7 @@ impl ProbeSession {
                     std::thread::sleep(Duration::from_millis(25));
                     continue;
                 }
+            }
         };
         unsafe {
             cache
