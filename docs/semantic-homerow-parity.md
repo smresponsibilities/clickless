@@ -1,0 +1,25 @@
+# Homerow parity implementation program — 2026-12-09
+
+The owner expanded scope to all six features. Keep the Windows move-only P0 candidate separate; this is a stacked development branch, not an approved release. Current references: [Homerow user guide](https://github.com/nchudleigh/homerow), [changelog](https://homerow.app/changelog), [issue tracker](https://github.com/nchudleigh/homerow/issues). Homerow's query/focus/Return, label-only, scroll area selection, stable editable labels and on-device vision are documented capabilities, not independently measured here.
+
+| Issue | Scope | Status on first parity commit |
+|---|---|---|
+| #16 | Explicit verified click | Open; native action path not implemented |
+| #17 | Accessible-name search | Core ranker and 4 unit tests added; provider, query UI and privacy gate outstanding |
+| #18 | Semantic scrolling | Open; native scroll region provider/action not implemented |
+| #19 | Persistent editable labels | Core alias allocator and 3 tests added; persistent identity, config and UI outstanding |
+| #20 | Optional vision | Open; capture/model/permission integration not implemented |
+| #21 | macOS provider | Open; AX discovery and native integration not implemented |
+
+## Native contracts and sequencing
+
+1. Certify P0 independently. For #16 use explicit Return/selection action policy and a Windows SendInput batch, fresh foreground/geometry check, exactly one click pair and uncertain-delivery handling. No automatic retry, no hidden default change. [SendInput](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput).
+2. #17: keep default discovery text-free; permission-gated name extraction only in explicit search mode, never Value, password/unknown protection, documents or text fields. Index bounded transient data. Core ranking uses Unicode lowercase and deterministic exact/prefix/word prefix/substring; normalization, IME, provider protection and actual runtime UI remain open. [UIA properties](https://learn.microsoft.com/en-us/dotnet/framework/ui-automation/ui-automation-properties-overview).
+3. #18: discover nested scroll containers separately, validate each axis and target freshness, use native ScrollPattern, verify actual scroll offsets and focus. No pointer action on uncertainty. [ScrollPattern](https://learn.microsoft.com/dotnet/api/system.windows.automation.scrollpattern). [Homerow layout issue](https://github.com/nchudleigh/homerow/issues/164).
+4. #19: stable user-owned aliases scoped to app and fresh unique accessible identity, never durable raw runtime ID or pointer geometry. Current allocator reserves explicit labels before generating prefix-free three-letter alternatives and rejects conflicts/exhaustion. No persistence or UI claim.
+5. #21: AXUIElement bounded foreground-only discovery, permission and process isolation, Quartz coordinate conversion, fresh hit testing. Separate macOS Intel/ARM native evidence and physical multi-display acceptance. [AX API](https://developer.apple.com/documentation/applicationservices/axuielement_h).
+6. #20: opt-in local vision, explicit window capture permission, provenance distinct from accessible points, no network/persistence, fresh visual evidence and move-only until independently verified. OCR alone is not interactive control detection. [Vision](https://developer.apple.com/documentation/vision/vnrecognizetextrequest).
+
+## Evidence requirements
+
+Use fixed task rubric, 20 repeats, 100-cycle stress, actual cursor/click/scroll counters, matched physical hardware for any competitor latency comparison. Run full existing regression suite and new tests, retain exact-head screenshots and logs. Keep tickets open until native integration and acceptance pass. First core tests are authored, not yet executed (local Rust unavailable); no native functionality claimed from them. No merge or release authorized.

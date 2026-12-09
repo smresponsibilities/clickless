@@ -7,10 +7,12 @@ use std::collections::HashSet;
 // owns the clock and invalidates scope on foreground, permission or display
 // changes. The native provider must still revalidate at dispatch time.
 pub mod allocator;
+pub mod aliases;
 pub mod geometry;
 pub mod key_ownership;
 pub mod lifecycle;
 pub mod presentation;
+pub mod search;
 pub mod snapshot;
 pub mod wire;
 
