@@ -186,3 +186,5 @@ Default-feature WinUI/GPUI now have an independent bounded UIA interaction gate,
 Local WinGet install/uninstall gate added for the same audited unpublished ZIP using isolated CI package identity and aliases. Actual runner availability and execution pending; not a published distribution acceptance. Physical Windows acceptance remains BLOCKED until measured on hardware.
 
 Release acceptance now collects independent UIA, PE and package-manager failures without bypassing archive or dependency prerequisites. Target-only Cargo manifest change verified identical on candidate; integration still pending exact-head certification.
+
+Native offline Save oracle now covers guard contention and rejected-draft retention before successful offline restart. Default settings hosts collect independent failures rather than suppressing the second host. Both remain mandatory.

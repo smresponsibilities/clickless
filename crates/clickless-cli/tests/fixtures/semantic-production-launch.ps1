@@ -30,6 +30,7 @@ function Wait-Condition([string]$description, [int]$timeout, [scriptblock]$predi
     do {
         if (& $predicate) { return }
         if ($daemon -and $daemon.HasExited) { throw "Daemon exited during $description" }
+        if ($settingsProcess -and $settingsProcess.HasExited) { throw "Settings exited during $description" }
         Start-Sleep -Milliseconds 40
     } while ($timer.ElapsedMilliseconds -lt $timeout)
     throw "Timed out: $description"
@@ -136,6 +137,44 @@ try {
         Wait-Condition 'production grid overlay creation' 10000 {
             [SemanticOracle]::OwnsWindow('Clickless grid overlay', [uint32]$daemon.Id)
         }
+        # Verify the real standalone Save handler cannot overwrite a running
+        # daemon's configuration. Keep the rejected draft until explicit Cancel.
+        $concurrentSaveRejected = $false
+        if (-not $ConfigOnly -and $launchIndex -eq 1) {
+            $originalHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $cfg).Hash
+            $settingsProcess = Start-Process -FilePath $settingsExe -ArgumentList @('--config',('"' + $cfg + '"')) -PassThru
+            Wait-Condition 'concurrent standalone settings ready' 10000 {
+                $window = [SemanticOracle]::OwnedWindow('Clickless Settings', [uint32]$settingsProcess.Id)
+                if ($window -eq [IntPtr]::Zero) { return $false }
+                $control = [SemanticOracle]::OwnedControl($window, [uint32]$settingsProcess.Id, 157)
+                $control -ne [IntPtr]::Zero -and [SemanticOracle]::IsWindowEnabled($control)
+            }
+            $window = [SemanticOracle]::OwnedWindow('Clickless Settings', [uint32]$settingsProcess.Id)
+            $pidSettings = [uint32]$settingsProcess.Id
+            [void][SemanticOracle]::SetForegroundWindow($window)
+            [SemanticOracle]::ChooseSemantic($window, $pidSettings, 1)
+            [SemanticOracle]::ClickSettingsButton($window, $pidSettings, 122)
+            if ((Get-FileHash -Algorithm SHA256 -LiteralPath $cfg).Hash -ne $originalHash) {
+                throw 'Standalone Save changed config while daemon owned the guard'
+            }
+            if ([SemanticOracle]::ComboIndex($window, $pidSettings, 157) -ne 1 -or
+                -not [SemanticOracle]::IsWindowEnabled([SemanticOracle]::OwnedControl($window, $pidSettings, 122))) {
+                throw 'Rejected concurrent Save discarded its unsaved draft'
+            }
+            if ($daemon.HasExited -or @(Get-Workers).Count -ne 0) {
+                throw 'Rejected Save disturbed running disabled daemon'
+            }
+            [SemanticOracle]::ClickSettingsButton($window, $pidSettings, 123)
+            if (-not $settingsProcess.WaitForExit(3000) -or $settingsProcess.ExitCode -ne 0) {
+                throw 'Discard after blocked Save failed'
+            }
+            $settingsProcess.Dispose()
+            $settingsProcess = $null
+            if ((Get-FileHash -Algorithm SHA256 -LiteralPath $cfg).Hash -ne $originalHash) {
+                throw 'Discard modified persisted config'
+            }
+            $concurrentSaveRejected = $true
+        }
         $form.Activate()
         [void][SemanticOracle]::SetForegroundWindow($form.Handle)
         Wait-Condition 'production fixture foreground' 3000 {
@@ -173,7 +212,7 @@ try {
             $workerWitness = $null
         }
         Assert-Unmoved
-        $results += [pscustomobject]@{ mode=$mode; settings_readback_verified=(-not $ConfigOnly); settings_save_exercised=(-not $ConfigOnly -and $launchIndex -gt 1); worker_observed=$workerObserved; injected_activation_rejected=$true; daemon_exited=$true; observed_worker_exited=$workerObserved; click_count=$form.ClickCount }
+        $results += [pscustomobject]@{ mode=$mode; settings_readback_verified=(-not $ConfigOnly); settings_save_exercised=(-not $ConfigOnly -and $launchIndex -gt 1); concurrent_save_rejected=$concurrentSaveRejected; worker_observed=$workerObserved; injected_activation_rejected=$true; daemon_exited=$true; observed_worker_exited=$workerObserved; click_count=$form.ClickCount }
         $daemon.Dispose()
         $daemon = $null
     }

@@ -13,6 +13,7 @@ foreach ($name in $names) { $old[$name] = [Environment]::GetEnvironmentVariable(
 $settings = $null
 $client = $null
 $cases = @()
+$failures = @()
 $exe = (Resolve-Path -LiteralPath (Join-Path $BinaryDirectory 'clickless-settings.exe')).Path
 $clientScript = Join-Path $PSScriptRoot 'semantic-settings-uia-client.ps1'
 try {
@@ -21,6 +22,7 @@ try {
     $env:CLICKLESS_NO_DIALOG = '1'
     Remove-Item Env:CLICKLESS_SEMANTIC_HOTKEY -ErrorAction SilentlyContinue
     foreach ($hostName in @('WinUI','GPUI')) {
+        try {
         $cfg = Join-Path $root "$hostName.toml"
         [IO.File]::WriteAllText($cfg, 'semantic_hotkey = "off"')
         $previous = 'Off'
@@ -65,7 +67,25 @@ try {
             $cases += [pscustomobject]@{ host=$hostName; previous=$previous; next=$next; readback=$true; persisted=$true; clean_close=$true }
             $previous = $next
         }
+        } catch {
+            $failures += [pscustomobject]@{ host=$hostName; error=$_.Exception.Message }
+            Write-Warning "$hostName acceptance failed: $($_.Exception.Message)"
+        } finally {
+            # Isolate hosts: a failing or hung provider must not prevent the
+            # other host from producing its own independent result.
+            if ($client) {
+                if (-not $client.HasExited) { Stop-Process -Id $client.Id -Force; [void]$client.WaitForExit(3000) }
+                $client.Dispose()
+                $client = $null
+            }
+            if ($settings) {
+                if (-not $settings.HasExited) { Stop-Process -Id $settings.Id -Force; [void]$settings.WaitForExit(3000) }
+                $settings.Dispose()
+                $settings = $null
+            }
+        }
     }
+    if ($failures.Count -ne 0) { throw 'One or more default settings host acceptance gates failed' }
 } finally {
     if ($client) {
         if (-not $client.HasExited) { Stop-Process -Id $client.Id -Force; [void]$client.WaitForExit(3000) }
@@ -76,7 +96,7 @@ try {
         $settings.Dispose()
     }
     foreach ($name in $names) { [Environment]::SetEnvironmentVariable($name,$old[$name],'Process') }
-    @{ scope='independent UIA patterns, not physical keyboard'; cases=$cases } |
+    @{ scope='independent UIA patterns, not physical keyboard'; cases=$cases; failures=$failures } |
         ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $Evidence 'semantic-settings-hosts-result.json')
     Remove-Item -LiteralPath $root -Recurse -Force
 }
