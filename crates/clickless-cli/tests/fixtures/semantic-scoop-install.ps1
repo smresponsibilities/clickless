@@ -8,6 +8,22 @@ $archive = Join-Path $Evidence $archiveName
 $report = Get-Content -LiteralPath (Join-Path $Evidence 'windows-dependencies.json') -Raw | ConvertFrom-Json
 $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
 if ($hash -ne $report.sha256) { throw 'Archive changed after dependency audit' }
+$archiveResult = Get-Content -LiteralPath (Join-Path $Evidence 'semantic-release-archive-result.json') -Raw | ConvertFrom-Json
+if ($archiveResult.source_sha -cne $env:GITHUB_SHA -or $archiveResult.archive_sha256 -ine $hash -or
+    -not $archiveResult.extracted_launch_passed -or -not $archiveResult.extracted_files_removed) {
+    throw 'Archive evidence does not match successful acceptance of this workflow commit'
+}
+if ($archiveResult.version -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$') { throw 'Invalid candidate version evidence' }
+$expected = @('clickless.exe','clicklessctl.exe','clickless-settings.exe','README.md','LICENSE-MIT','LICENSE-APACHE')
+$members = @($archiveResult.members)
+if ($members.Count -ne $expected.Count -or
+    @($members.name | Sort-Object -Unique).Count -ne $expected.Count -or
+    @(Compare-Object ($expected | Sort-Object) ($members.name | Sort-Object) -CaseSensitive).Count -ne 0) {
+    throw 'Incomplete archive member evidence'
+}
+foreach ($member in $members) {
+    if ($member.sha256 -notmatch '^[0-9a-fA-F]{64}$' -or $member.bytes -le 0) { throw 'Invalid archive member hash or byte count' }
+}
 $root = Join-Path $env:RUNNER_TEMP ('semantic-scoop-' + [guid]::NewGuid().ToString('N'))
 $oldScoop = $env:SCOOP
 $oldPath = $env:PATH
@@ -35,7 +51,7 @@ try {
         try { if ((Invoke-WebRequest $url -Method Head).StatusCode -eq 200) { $ready = $true; break } } catch { Start-Sleep -Milliseconds 250 }
     }
     if (-not $ready) { throw 'Local archive server not ready' }
-    $version = '0.0.0-semantic-ci'
+    $version = $archiveResult.version
     $manifest = Join-Path $root 'clickless.json'
     @{
         version=$version
@@ -50,13 +66,15 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Scoop candidate install failed' }
     $installed = $true
     $bin = Join-Path $env:SCOOP "apps/clickless/$version"
-    $archiveResult = Get-Content -LiteralPath (Join-Path $Evidence 'semantic-release-archive-result.json') -Raw | ConvertFrom-Json
     foreach ($member in $archiveResult.members) {
         $path = Join-Path $bin $member.name
+        if ((Get-Item -LiteralPath $path).Length -ne $member.bytes) { throw "Installed member length mismatch: $($member.name)" }
         if ((Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash -ne $member.sha256) {
             throw "Scoop installed mismatched file: $($member.name)"
         }
     }
+    $actual = (& (Join-Path $bin 'clicklessctl.exe') --version | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $actual -cne "clickless $($archiveResult.version)") { throw "Installed version mismatch: $actual" }
     foreach ($name in @('clickless','clicklessctl','clickless-settings')) {
         if (-not (Test-Path -LiteralPath (Join-Path $env:SCOOP "shims/$name.exe"))) { throw "Missing Scoop shim $name" }
     }
@@ -74,6 +92,7 @@ try {
         }
         if ($installed) {
             if (Test-Path -LiteralPath (Join-Path $env:SCOOP 'apps/clickless/current')) { throw 'Scoop current installation remains' }
+            if (Test-Path -LiteralPath $bin) { throw 'Scoop installed version directory remains' }
             foreach ($name in @('clickless','clicklessctl','clickless-settings')) {
                 if (Test-Path -LiteralPath (Join-Path $env:SCOOP "shims/$name.exe")) { throw "Scoop shim remains: $name" }
             }

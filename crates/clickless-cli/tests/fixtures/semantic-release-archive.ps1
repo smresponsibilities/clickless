@@ -15,10 +15,20 @@ $repo = (Resolve-Path (Join-Path $PSScriptRoot '../../../..')).Path
 $archive = Join-Path $Evidence 'Clickless-windows-x64-semantic-candidate.zip'
 $expected = @('clickless.exe','clicklessctl.exe','clickless-settings.exe','README.md','LICENSE-MIT','LICENSE-APACHE')
 $files = @()
+$version = $null
+$sourceSha = $null
 $archiveHash = $null
 $launchPassed = $false
 $extractedRemoved = $false
 try {
+    $sourceSha = (& git -C $repo rev-parse HEAD | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $sourceSha -cne $env:GITHUB_SHA) { throw 'Release source commit does not match workflow SHA' }
+    $metadata = & cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot identify release workspace version' }
+    $packages = @($metadata.packages | Where-Object { $_.name -eq 'clickless' })
+    if ($packages.Count -ne 1) { throw 'Ambiguous Clickless package metadata' }
+    $version = $packages[0].version
+    if ($version -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$') { throw 'Unexpected candidate version' }
     foreach ($name in $expected) {
         $source = if ($name.EndsWith('.exe')) { Join-Path $BinaryDirectory $name } else { Join-Path $repo $name }
         Copy-Item -LiteralPath $source -Destination $stage
@@ -62,8 +72,8 @@ try {
         $files += [pscustomobject]@{ name=$name; bytes=(Get-Item -LiteralPath $installed).Length; sha256=$hash }
     }
     $ctl = Join-Path $extract 'clicklessctl.exe'
-    & $ctl --version
-    if ($LASTEXITCODE -ne 0) { throw 'Extracted version failed' }
+    $actual = (& $ctl --version | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $actual -cne "clickless $version") { throw "Extracted version mismatch: $actual" }
     & $ctl --help
     if ($LASTEXITCODE -ne 0) { throw 'Extracted help failed' }
     # The release build includes the default settings hosts; the earlier
@@ -80,6 +90,8 @@ try {
     @{
         scope='semantic-enabled default-feature release portable ZIP, no publishing, no package-manager or physical input claim'
         archive_sha256=$archiveHash
+        source_sha=$sourceSha
+        version=$version
         members=$files
         extracted_launch_passed=$launchPassed
         extracted_files_removed=$extractedRemoved

@@ -204,3 +204,7 @@ Run 48310265337: core/settings tests and Windows fixture preflight passed; fmt f
 ### Native acceptance host compatibility
 
 Use Windows PowerShell 5.1 child for both package-manager launch oracles, matching the existing WinForms C# assembly references rather than compiling the .NET Framework fixture under PowerShell 7. Require child exit code. Process-owned window lookup enumerates all top-level windows and checks PID/title, rather than relying on FindWindow's first result (which could mask the actual owned overlay). Bound daemon MainModule readiness before checking path. Run 48312440724 passed fmt/core/Windows fixture, native runtime in progress at inspection; new changes not yet run.
+
+### Exact package identity
+
+Require archive source SHA to equal GITHUB_SHA; derive actual Clickless version from locked Cargo metadata; compare extracted and installed executable version. Both local package manifests use the actual version and require complete six-member evidence, matching SHA, positive lengths and successful extraction/removal. Scoop additionally requires removal of its version directory. At inspection run 48312440724 passed native compile and phase/lifecycle regressions; hook interaction running. Latest package checks pending.

@@ -8,6 +8,22 @@ $archive = Join-Path $Evidence $archiveName
 $report = Get-Content -LiteralPath (Join-Path $Evidence 'windows-dependencies.json') -Raw | ConvertFrom-Json
 $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
 if ($hash -ne $report.sha256) { throw 'Archive changed after dependency audit' }
+$archiveResult = Get-Content -LiteralPath (Join-Path $Evidence 'semantic-release-archive-result.json') -Raw | ConvertFrom-Json
+if ($archiveResult.source_sha -cne $env:GITHUB_SHA -or $archiveResult.archive_sha256 -ine $hash -or
+    -not $archiveResult.extracted_launch_passed -or -not $archiveResult.extracted_files_removed) {
+    throw 'Archive evidence does not match successful acceptance of this workflow commit'
+}
+if ($archiveResult.version -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$') { throw 'Invalid candidate version evidence' }
+$expected = @('clickless.exe','clicklessctl.exe','clickless-settings.exe','README.md','LICENSE-MIT','LICENSE-APACHE')
+$members = @($archiveResult.members)
+if ($members.Count -ne $expected.Count -or
+    @($members.name | Sort-Object -Unique).Count -ne $expected.Count -or
+    @(Compare-Object ($expected | Sort-Object) ($members.name | Sort-Object) -CaseSensitive).Count -ne 0) {
+    throw 'Incomplete archive member evidence'
+}
+foreach ($member in $members) {
+    if ($member.sha256 -notmatch '^[0-9a-fA-F]{64}$' -or $member.bytes -le 0) { throw 'Invalid archive member hash or byte count' }
+}
 $root = Join-Path $env:RUNNER_TEMP ('semantic-winget-' + [guid]::NewGuid().ToString('N'))
 $served = Join-Path $root 'served'
 $install = Join-Path $root 'installed'
@@ -52,7 +68,7 @@ try {
     if (-not $ready) { throw 'Local archive server not ready' }
     @"
 PackageIdentifier: $packageId
-PackageVersion: 0.0.0
+PackageVersion: $($archiveResult.version)
 PackageLocale: en-US
 Publisher: Clickless CI
 PackageName: Clickless Semantic CI
@@ -88,11 +104,13 @@ ManifestVersion: 1.6.0
     $candidates = @($candidates | Sort-Object -Unique)
     if ($candidates.Count -ne 1) { throw 'Cannot independently identify installed WinGet directory' }
     $bin = $candidates[0]
-    $archiveResult = Get-Content -LiteralPath (Join-Path $Evidence 'semantic-release-archive-result.json') -Raw | ConvertFrom-Json
     foreach ($member in $archiveResult.members) {
         $path = Join-Path $bin $member.name
+        if ((Get-Item -LiteralPath $path).Length -ne $member.bytes) { throw "Installed member length mismatch: $($member.name)" }
         if ((Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash -ne $member.sha256) { throw "WinGet installed mismatched bytes: $($member.name)" }
     }
+    $actual = (& (Join-Path $bin 'clicklessctl.exe') --version | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $actual -cne "clickless $($archiveResult.version)") { throw "Installed version mismatch: $actual" }
     foreach ($alias in $aliases) {
         if (-not (Test-Path -LiteralPath (Join-Path $linkDir "$alias.exe"))) { throw "Missing WinGet link $alias" }
     }
