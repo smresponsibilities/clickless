@@ -811,11 +811,10 @@ impl Runtime {
                 self.controller.visible(),
                 &monitors,
                 snapshot.truncated(),
-                Some(
-                    session
-                        .scroll_direction
-                        .map_or("scroll / arrows pgup pgdn home end", ScrollDirection::status),
-                ),
+                Some(session.scroll_direction.map_or(
+                    "scroll / arrows pgup pgdn home end",
+                    ScrollDirection::status,
+                )),
             )?
         } else {
             semantic_frame_with_click(
