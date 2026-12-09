@@ -86,6 +86,21 @@ impl Capture {
         self.queue.clear();
     }
 
+    // An empty/unavailable result is informational, not an input mode.
+    // Keep ownership of earlier captured key-ups but never capture a new
+    // key because a status banner is visible.
+    fn key_during_status(
+        &mut self,
+        key: HookKey,
+        allowed: bool,
+        modifiers_held: bool,
+    ) -> Option<bool> {
+        if key.down && !key.injected {
+            self.cancelled = true;
+        }
+        self.key(key, allowed, false, modifiers_held)
+    }
+
     fn key(
         &mut self,
         key: HookKey,
@@ -360,17 +375,23 @@ impl Runtime {
                         == hwnd
             });
         let was_active = self.capture.active;
-        let outcome = self.capture.key(
-            HookKey {
-                id: PhysicalKeyId::from_windows(scan, key.flags & 1 != 0, key.vkCode),
-                vk: key.vkCode,
-                down,
-                injected,
-            },
-            allowed,
-            self.session.is_none() && self.retired.is_none() && self.status_until.is_none(),
-            modifiers,
-        );
+        let hook_key = HookKey {
+            id: PhysicalKeyId::from_windows(scan, key.flags & 1 != 0, key.vkCode),
+            vk: key.vkCode,
+            down,
+            injected,
+        };
+        let outcome = if self.status_until.is_some() {
+            self.capture
+                .key_during_status(hook_key, allowed, modifiers)
+        } else {
+            self.capture.key(
+                hook_key,
+                allowed,
+                self.session.is_none() && self.retired.is_none(),
+                modifiers,
+            )
+        };
         if !was_active && self.capture.active {
             // Record native foreground identity at key time, not after
             // a later message-loop drain may have changed focus.
@@ -490,8 +511,8 @@ impl Runtime {
     fn status(&mut self, status: SemanticStatus) -> Result<(), String> {
         let frame = status_frame(&crate::display::monitor_rects(), status)?;
         self.show(&frame)?;
-        self.capture.active = true;
-        self.capture.ready = false;
+        self.capture.cancel();
+        self.capture.cancelled = false;
         self.status_until = Some(Instant::now() + Duration::from_secs(2));
         Ok(())
     }
@@ -1113,6 +1134,42 @@ mod tests {
             Some(true)
         );
         assert!(capture.owners.is_empty());
+    }
+
+    #[test]
+    fn passive_status_restores_typing_and_balances_prior_keys() {
+        let mut capture = Capture::new(ACTIVATION);
+        assert_eq!(
+            capture.key(key(ACTIVATION, true, false), true, true, false),
+            Some(true)
+        );
+        // Stop the failed activation, retaining ownership until release.
+        capture.cancel();
+        capture.cancelled = false;
+        assert!(!capture.active);
+        assert_eq!(
+            capture.key_during_status(key(ACTIVATION, false, false), true, false),
+            Some(true)
+        );
+        assert!(!capture.cancelled);
+        // A home-row letter must reach the foreground on its first press.
+        assert_eq!(
+            capture.key_during_status(key(0x41, true, false), true, false),
+            None
+        );
+        assert!(capture.cancelled);
+        assert!(capture.queue.is_empty());
+        assert_eq!(
+            capture.key_during_status(key(0x41, false, false), true, false),
+            None
+        );
+        assert!(capture.owners.is_empty());
+        capture.cancelled = false;
+        assert_eq!(
+            capture.key(key(ACTIVATION, true, false), true, true, false),
+            Some(true)
+        );
+        assert!(capture.active);
     }
 
     #[test]
