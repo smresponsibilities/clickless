@@ -181,6 +181,48 @@ enum Reply {
     Verified(Result<SelectionToken, String>),
 }
 
+// Check the exact boundary between UI presentation and worker replies.
+// A reply never creates permission to dispatch just by arriving on a channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplyPhase {
+    Discovery,
+    Verification,
+}
+
+#[derive(Clone, Copy)]
+struct ReplyBoundary {
+    active: bool,
+    cancelled: bool,
+    ready: bool,
+    queued: bool,
+    scoped: bool,
+    presented: bool,
+    verification_until: Option<Instant>,
+    discovery_until: Instant,
+    session_until: Instant,
+}
+
+impl ReplyBoundary {
+    fn permits(self, phase: ReplyPhase, now: Instant) -> bool {
+        if !self.active || self.cancelled || self.ready || self.queued || now >= self.session_until {
+            return false;
+        }
+        match phase {
+            ReplyPhase::Discovery => {
+                !self.scoped
+                    && !self.presented
+                    && self.verification_until.is_none()
+                    && now < self.discovery_until
+            }
+            ReplyPhase::Verification => {
+                self.scoped
+                    && !self.presented
+                    && self.verification_until.is_some_and(|until| now < until)
+            }
+        }
+    }
+}
+
 struct Session {
     local: DaemonScope,
     request: Request,
@@ -619,6 +661,24 @@ impl Runtime {
         out: &mut impl OutputBackend,
     ) -> Result<(), String> {
         let session = self.session.as_mut().ok_or("No semantic session")?;
+        let phase = match &reply {
+            Reply::Discovered(_) => ReplyPhase::Discovery,
+            Reply::Verified(_) => ReplyPhase::Verification,
+        };
+        let boundary = ReplyBoundary {
+            active: self.capture.active,
+            cancelled: self.capture.cancelled,
+            ready: self.capture.ready,
+            queued: !self.capture.queue.is_empty(),
+            scoped: session.scope.is_some(),
+            presented: session.presentation.is_some(),
+            verification_until: session.verify_until,
+            discovery_until: session.discovery_until,
+            session_until: session.expires,
+        };
+        if !boundary.permits(phase, Instant::now()) {
+            return Err("Semantic reply arrived outside its presentation phase".into());
+        }
         match reply {
             Reply::Discovered(result) => {
                 let snapshot = result?;
@@ -641,6 +701,9 @@ impl Runtime {
                         candidates.len(),
                         snapshot.candidates().len()
                     ));
+                }
+                if !boundary.permits(phase, Instant::now()) {
+                    return Err("Semantic discovery expired before presentation".into());
                 }
                 if candidates.is_empty() {
                     self.stop();
@@ -676,9 +739,8 @@ impl Runtime {
                 let until = session
                     .verify_until
                     .ok_or("Unexpected semantic verification")?;
-                if Instant::now() >= until || self.capture.ready || !self.capture.queue.is_empty() {
-                    return Err("Semantic verification expired or interrupted".into());
-                }
+                // The phase gate above requires successful hide and a live
+                // verification deadline. Recheck time after the native oracle.
                 let requested = self
                     .controller
                     .selection()
@@ -688,8 +750,13 @@ impl Runtime {
                     .take_verified(requested, scope, millis(clock), Some(observed))
                     .ok_or("Semantic verification did not match")?;
                 let point = self.watch.checked_point(&session.local, token)?;
-                if Instant::now() >= until {
-                    return Err("Semantic point expired before output".into());
+                if Instant::now() >= until
+                    || !boundary.permits(phase, Instant::now())
+                    || [0x10, 0x11, 0x12, 0x5b, 0x5c]
+                        .iter()
+                        .any(|vk| unsafe { GetAsyncKeyState(*vk) } < 0)
+                {
+                    return Err("Semantic point expired or interrupted before output".into());
                 }
                 // Exactly one existing absolute pointer move. No click,
                 // invocation, inferred center, retry or automatic next mode.
@@ -825,6 +892,106 @@ mod tests {
             vk,
             down,
             injected,
+        }
+    }
+
+    fn boundary(now: Instant) -> ReplyBoundary {
+        ReplyBoundary {
+            active: true,
+            cancelled: false,
+            ready: false,
+            queued: false,
+            scoped: false,
+            presented: false,
+            verification_until: None,
+            discovery_until: now + IPC_BUDGET,
+            session_until: now + SESSION_BUDGET,
+        }
+    }
+
+    #[test]
+    fn discovery_reply_requires_current_pending_phase() {
+        let now = Instant::now();
+        let pending = boundary(now);
+        assert!(pending.permits(ReplyPhase::Discovery, now));
+        assert!(!pending.permits(ReplyPhase::Verification, now));
+        assert!(!pending.permits(ReplyPhase::Discovery, pending.discovery_until));
+        for changed in [
+            ReplyBoundary {
+                cancelled: true,
+                ..pending
+            },
+            ReplyBoundary {
+                active: false,
+                ..pending
+            },
+            ReplyBoundary {
+                ready: true,
+                ..pending
+            },
+            ReplyBoundary {
+                queued: true,
+                ..pending
+            },
+            ReplyBoundary {
+                scoped: true,
+                ..pending
+            },
+            ReplyBoundary {
+                presented: true,
+                ..pending
+            },
+        ] {
+            assert!(!changed.permits(ReplyPhase::Discovery, now));
+        }
+    }
+
+    #[test]
+    fn verification_reply_requires_hidden_presentation_and_live_deadline() {
+        let now = Instant::now();
+        let pending = ReplyBoundary {
+            scoped: true,
+            verification_until: Some(now + IPC_BUDGET),
+            ..boundary(now)
+        };
+        assert!(pending.permits(ReplyPhase::Verification, now));
+        assert!(!pending.permits(ReplyPhase::Discovery, now));
+        assert!(!pending.permits(ReplyPhase::Verification, now + IPC_BUDGET));
+        for changed in [
+            ReplyBoundary {
+                cancelled: true,
+                ..pending
+            },
+            ReplyBoundary {
+                active: false,
+                ..pending
+            },
+            ReplyBoundary {
+                ready: true,
+                ..pending
+            },
+            ReplyBoundary {
+                queued: true,
+                ..pending
+            },
+            ReplyBoundary {
+                scoped: false,
+                ..pending
+            },
+            ReplyBoundary {
+                presented: true,
+                ..pending
+            },
+            ReplyBoundary {
+                verification_until: None,
+                ..pending
+            },
+            ReplyBoundary {
+                session_until: now,
+                ..pending
+            },
+        ] {
+            assert!(!changed.permits(ReplyPhase::Verification, now));
         }
     }
 

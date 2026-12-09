@@ -154,3 +154,7 @@ Original resource candidate 30deae79 passed all four platform jobs and staged pr
 ### Interruption candidate progress
 
 New held-key and modifier cancellation tests plus native Escape/repeat/unknown/injected input interruption and exact-point recovery evidence are implemented on the candidate, not yet certified. Keep all original timing gates; still require physical modifier/input ownership checks, deterministic pending IPC/verification interruption, shutdown and installation acceptance.
+
+### Reply phase gate progress
+
+Original candidate run 48291035764 completed 9/9. New candidate adds explicit production reply phase/deadline/cancellation checks, modifier recheck before dispatch, and deterministic unit regressions for late/wrong-phase/hidden-state and cancelled verification. The independent 12-task source/hosted rubric is recorded in the competitor audit. Native forced-hide and pending IPC fault injection and production-package acceptance remain P0 gaps; no competitor hands-on result claimed.

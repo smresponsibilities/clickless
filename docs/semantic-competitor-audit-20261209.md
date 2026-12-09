@@ -36,3 +36,24 @@ Randomize tool and target order, same machine, display, keyboard layout, applica
 - Mouseless Wayland support is environment-specific; missed release after switch/sleep and modifier desync are regression scenarios. Unsupported compositor fails closed.
 
 After P0: explicit verified actions, deliberate grid/free refinement, repeat actions, search, scroll, settings polish, macOS/Linux providers, aliases and optional vision. Current gap against commercial tools is task completion and settings usability, not established comparative latency.
+
+## Independent task acceptance review — second pass
+
+Freeze the task rubric before evaluating the current candidate. Use Pass only for matching executable evidence, Partial for a narrower completed outcome, Not implemented for an absent capability, and Unverified for source-only or pending evidence. This is a desk-based, criteria-first review, not a blinded hands-on product trial. Reference vendors' capabilities are documentation claims; no numerical competitor performance score is justified.
+
+| Task (fixed acceptance) | Clickless current evidence | Verdict |
+|---|---|---|
+| Start semantic hints and show 50 targets | Original candidate run 48291035764, warm p95 319.596 ms | Pass (hosted original) |
+| Select exact native target without a click | Original hosted dense 20/20 and 100 stress transactions | Pass (hosted original) |
+| Complete intended semantic click | Move-only contract, no click | Not implemented |
+| Cancel visible labels and recover | Original native stale/focus/idle cases; immediate/repeat/unknown/injected extensions queued | Partial |
+| Cancel while asynchronous discovery/verification is pending | Pure controller and capture tests; explicit phase checks added, deterministic native interruption not run | Unverified |
+| Never dispatch if overlay hide fails | Synchronous hide before verification; phase gate rejects still-presented replies; actual forced native hide error absent | Unverified |
+| Navigate nested scroll areas | No semantic scrolling | Not implemented |
+| Search by accessible text, stable label aliases | No semantic search/aliases | Not implemented |
+| Use a nonaccessible canvas | Existing grid/free, deliberate semantic handoff absent | Partial |
+| Configure shortcut, persist, restart | Shared three-host controls and standalone-save serialization committed; CI pending | Unverified |
+| Native keyboard layouts, focus and display transitions | Hosted focus-loss only; physical layout and display transitions pending | Partial |
+| Clean install/restart/uninstall | Production feature-enabled package certification pending | Unverified |
+
+Original matching hosted results: 2 pass, 3 partial, 3 not implemented, 4 unverified out of 12 tasks. Do not call this 12-task performance a competitor win. Homerow documents click/search/scroll (https://github.com/nchudleigh/homerow), Mouseless documents configurable grid/free/actions and settings (https://mouseless.click/docs/using_mouseless.html), Mousemaster documents UI hints and off-hook detection (https://github.com/petoncle/mousemaster/blob/main/docs/configuration-reference.md). Mousemaster issue #74 reports cold hint mesh build delays on one specific system (https://github.com/petoncle/mousemaster/issues/74); release notes address overlay occlusion (#96), and issue list records stale overlays after window switch. Homerow issue list reports keyboard dead with no labels and activation leakage; these are useful adversarial tasks, not comparative failure rates. Use isolated physical hosts and anonymized task outcomes before making any comparative ranking.
