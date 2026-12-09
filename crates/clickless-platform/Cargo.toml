@@ -28,6 +28,7 @@ semantic-hints = [
     "windows-sys/Win32_System_JobObjects",
     "windows-sys/Win32_System_Pipes",
     "windows-sys/Win32_System_RemoteDesktop",
+    "windows-sys/Win32_System_StationsAndDesktops",
 ]
 winui3 = [
     "dep:winio-winui3",

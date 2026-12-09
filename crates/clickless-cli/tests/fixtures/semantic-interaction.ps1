@@ -1,0 +1,618 @@
+param(
+    [Parameter(Mandatory=$true)][string]$Executable,
+    [Parameter(Mandatory=$true)][string]$Evidence
+)
+$ErrorActionPreference = 'Stop'
+if ($env:GITHUB_ACTIONS -ne 'true') { throw 'Interaction fixture requires an isolated GitHub Actions desktop' }
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+. (Join-Path $PSScriptRoot 'semantic-oracle-win32.ps1')
+. (Join-Path $PSScriptRoot 'semantic-fixture-host.ps1')
+$oldDpi = [SemanticOracle]::SetThreadDpiAwarenessContext([IntPtr](-4))
+if ($oldDpi -eq [IntPtr]::Zero) { throw 'Cannot establish physical-pixel fixture DPI' }
+New-Item -ItemType Directory -Path $Evidence -Force | Out-Null
+$fixtureDir = Join-Path $env:RUNNER_TEMP ('clickless-semantic-oracle-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $fixtureDir | Out-Null
+$config = Join-Path $fixtureDir 'config.toml'
+[IO.File]::WriteAllText($config, '')
+$nonce = [uint32](Get-Random -Minimum 1000000 -Maximum 2000000000)
+$form = $null
+$button = $null
+$daemon = $null
+$before = [SemanticOracle]::Cursor()
+$oldHotkey = $env:CLICKLESS_SEMANTIC_HOTKEY
+$oldFixture = $env:CLICKLESS_SEMANTIC_TEST_INPUT
+$oldUi = $env:CLICKLESS_SETTINGS_UI
+$oldLocal = $env:LOCALAPPDATA
+$oldDialog = $env:CLICKLESS_NO_DIALOG
+$isolatedLocal = Join-Path $fixtureDir 'local'
+New-Item -ItemType Directory -Path $isolatedLocal -Force | Out-Null
+$script:overlayObserved = $false
+$script:labelPolls = 0
+$labelTitle = 'Clickless semantic overlay'
+function Pump([int]$milliseconds) {
+    # Only the auxiliary focus-loss window lives on this thread.
+    # The main WinForms provider has its own Application.Run STA loop.
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        [Windows.Forms.Application]::DoEvents()
+        $remaining = $milliseconds - $watch.ElapsedMilliseconds
+        if ($remaining -le 0) { break }
+        [SemanticOracle]::WaitForMessages([uint32]$remaining)
+    } while ($watch.ElapsedMilliseconds -lt $milliseconds)
+    [Windows.Forms.Application]::DoEvents()
+}
+function Until([string]$description, [int]$milliseconds, [scriptblock]$predicate) {
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        Pump 20
+        if (& $predicate) { return }
+        if ($daemon -and $daemon.HasExited) { throw "Daemon exited while waiting for $description" }
+    } while ($watch.ElapsedMilliseconds -lt $milliseconds)
+    throw "Timed out: $description"
+}
+function Assert-Foreground {
+    if ([SemanticOracle]::GetForegroundWindow() -ne $form.Handle) {
+        throw 'Fixture lost foreground; no further synthetic input permitted'
+    }
+}
+function Assert-Cursor([int]$x, [int]$y) {
+    $point = [SemanticOracle]::Cursor()
+    if ($point.X -ne $x -or $point.Y -ne $y) {
+        throw "Unexpected cursor position: $($point.X),$($point.Y), expected $x,$y"
+    }
+    if ($form.ClickCount -ne 0) { throw 'Semantic selection clicked the fixture' }
+}
+function Capture-Fixture {
+    Assert-Foreground
+    $origin = $form.PointToScreen([Drawing.Point]::Empty)
+    $bmp = New-Object Drawing.Bitmap($form.ClientSize.Width, $form.ClientSize.Height)
+    $graphics = [Drawing.Graphics]::FromImage($bmp)
+    try {
+        $dc = $graphics.GetHdc()
+        try {
+            [SemanticOracle]::Capture($dc, $origin.X, $origin.Y, $bmp.Width, $bmp.Height)
+        } finally {
+            $graphics.ReleaseHdc($dc)
+        }
+        Assert-Foreground
+    } finally {
+        $graphics.Dispose()
+    }
+    return $bmp
+}
+function Has-Label {
+    Assert-Foreground
+    if (-not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) { return $false }
+    $script:overlayObserved = $true
+    $script:labelPolls++
+    $bmp = Capture-Fixture
+    try {
+        if ($script:labelPolls -eq 1 -or $script:labelPolls % 5 -eq 0) {
+            $bmp.Save((Join-Path $Evidence ('native-observed-' + $script:labelPolls + '.png')), [Drawing.Imaging.ImageFormat]::Png)
+        }
+        # The single real button is independently located by WinForms.
+        # Verify the pixels of the displayed "a", not just HWND visibility.
+        $rows = @(0, 14, 1, 15, 17, 15, 0)
+        for ($row = 0; $row -lt 7; $row++) {
+            for ($col = 0; $col -lt 5; $col++) {
+                $x = $button.Left + 26 + 3 * $col
+                $y = $button.Top + 9 + 3 * $row
+                $pixel = $bmp.GetPixel($x, $y)
+                $lit = $pixel.R -gt 220 -and $pixel.G -gt 220 -and $pixel.B -gt 220
+                $dark = $pixel.R -lt 65 -and $pixel.G -lt 65 -and $pixel.B -lt 65
+                $expected = ($rows[$row] -band (1 -shl (4 - $col))) -ne 0
+                if (($expected -and -not $lit) -or (-not $expected -and -not $dark)) {
+                    return $false
+                }
+            }
+        }
+        return $true
+    } finally {
+        $bmp.Dispose()
+    }
+}
+# Use independent WinForms geometry and actual composited pixels, never
+# the worker's target ids, candidate list or renderer's internal frame.
+function Test-BadgePanel($bitmap, $control) {
+    $pixel = $bitmap.GetPixel($control.Left + 3, $control.Top + 3)
+    return ([Math]::Abs([int]$pixel.R - 24) -le 3 -and
+            [Math]::Abs([int]$pixel.G - 28) -le 3 -and
+            [Math]::Abs([int]$pixel.B - 38) -le 3)
+}
+function Test-DoubleGlyph($bitmap, $control, [string]$code) {
+    $glyphs = @{
+        l = @(12, 4, 4, 4, 4, 14, 0)
+        a = @(0, 14, 1, 15, 17, 15, 0)
+        s = @(0, 15, 16, 14, 1, 30, 0)
+    }
+    for ($letter = 0; $letter -lt 2; $letter++) {
+        $rows = $glyphs[[string]$code[$letter]]
+        for ($row = 0; $row -lt 7; $row++) {
+            for ($col = 0; $col -lt 5; $col++) {
+                $pixel = $bitmap.GetPixel(
+                    ($control.Left + 17 + 18 * $letter + 3 * $col),
+                    ($control.Top + 9 + 3 * $row))
+                $lit = $pixel.R -gt 220 -and $pixel.G -gt 220 -and $pixel.B -gt 220
+                $dark = $pixel.R -lt 65 -and $pixel.G -lt 65 -and $pixel.B -lt 65
+                $expected = ($rows[$row] -band (1 -shl (4 - $col))) -ne 0
+                if (($expected -and -not $lit) -or (-not $expected -and -not $dark)) {
+                    return $false
+                }
+            }
+        }
+    }
+    return $true
+}
+function Has-DenseFrame([bool]$narrowed) {
+    Assert-Foreground
+    if (-not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) { return $false }
+    $bmp = Capture-Fixture
+    try {
+        for ($i = 0; $i -lt 10; $i++) {
+            $expected = (-not $narrowed) -or $i -ge 8
+            if ((Test-BadgePanel $bmp $denseControls[$i]) -ne $expected) { return $false }
+        }
+        return ((Test-DoubleGlyph $bmp $denseControls[8] 'la') -and
+                (Test-DoubleGlyph $bmp $denseControls[9] 'ls'))
+    } finally { $bmp.Dispose() }
+}
+# Do not initialize a UIA client on the fixture's UI thread. UIA
+# documentation warns that same-process queries on the UI thread can
+# stall message dispatch. Query the synthetic control in a separate
+# process while continuously pumping the WinForms provider thread.
+function Get-IndependentPoint($control) {
+    $queryFile = Join-Path $fixtureDir 'query-point.ps1'
+    $resultFile = Join-Path $fixtureDir 'query-point.json'
+    Remove-Item -LiteralPath $resultFile -Force -ErrorAction SilentlyContinue
+    @'
+param([long]$Hwnd, [long]$Root, [string]$Result)
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase
+$rootElement = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$Root)
+if ($null -eq $rootElement) { throw 'Independent UIA root missing' }
+$element = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$Hwnd)
+$point = New-Object Windows.Point
+if (-not $element.TryGetClickablePoint([ref]$point)) {
+    throw 'Independent UIA point unavailable'
+}
+@{ x = $point.X; y = $point.Y } | ConvertTo-Json | Set-Content -LiteralPath $Result
+'@ | Set-Content -LiteralPath $queryFile -Encoding UTF8
+    $client = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList @(
+        '-NoProfile', '-NonInteractive', '-Mta', '-File', ('"' + $queryFile + '"'),
+        '-Hwnd', $control.Handle.ToInt64(), '-Root', $form.Handle.ToInt64(),
+        '-Result', ('"' + $resultFile + '"')
+    ) -WindowStyle Hidden -PassThru
+    try {
+        Until 'independent out-of-process UIA point' 10000 { $client.HasExited }
+        if ($client.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $resultFile)) {
+            throw "Independent UIA client failed: $($client.ExitCode)"
+        }
+        Assert-Foreground
+        $point = Get-Content -LiteralPath $resultFile -Raw | ConvertFrom-Json
+        return (New-Object Drawing.Point(
+            ([int][Math]::Round($point.x, [MidpointRounding]::AwayFromZero)),
+            ([int][Math]::Round($point.y, [MidpointRounding]::AwayFromZero))))
+    } finally {
+        if (-not $client.HasExited) { Stop-Process -Id $client.Id -Force }
+        $client.Dispose()
+    }
+}
+function Save-Fixture([string]$name) {
+    $image = Capture-Fixture
+    try { $image.Save((Join-Path $Evidence $name), [Drawing.Imaging.ImageFormat]::Png) }
+    finally { $image.Dispose() }
+}
+try {
+    $form = New-Object SemanticFixtureHost
+    $form.Show()
+    $button = $form.AddButton('Test target')
+    $button.SetBounds(120, 70, 200, 80)
+    Pump 100
+    $env:CLICKLESS_SEMANTIC_HOTKEY = 'F8'
+    $env:CLICKLESS_SEMANTIC_TEST_INPUT = "$($form.Handle.ToInt64()):$nonce"
+    $env:CLICKLESS_SETTINGS_UI = 'native'
+    $env:LOCALAPPDATA = $isolatedLocal
+    $env:CLICKLESS_NO_DIALOG = '1'
+    $daemon = Start-Process -FilePath $Executable -ArgumentList @('--no-tray', '--config', ('"' + $config + '"')) -PassThru
+    Until 'daemon grid overlay creation' 10000 {
+        [SemanticOracle]::OwnsWindow('Clickless grid overlay', [uint32]$daemon.Id)
+    }
+    $form.Activate()
+    [void][SemanticOracle]::SetForegroundWindow($form.Handle)
+    Until 'real fixture foreground' 3000 { [SemanticOracle]::GetForegroundWindow() -eq $form.Handle }
+    Pump 700
+    $start = $form.PointToScreen((New-Object Drawing.Point(30, 35)))
+    $center = $button.PointToScreen((New-Object Drawing.Point(100, 40)))
+    # Independently query the fixture control before enabling the hook's
+    # selection path. A provider point need not equal a geometric center.
+    $reported = Get-IndependentPoint $button
+    $expectedX = $reported.X
+    $expectedY = $reported.Y
+    $topLeft = $button.PointToScreen([Drawing.Point]::Empty)
+    $buttonRect = New-Object Drawing.Rectangle($topLeft.X, $topLeft.Y, $button.Width, $button.Height)
+    if (-not $buttonRect.Contains($expectedX, $expectedY)) {
+        throw 'Independent UIA point outside actual native button'
+    }
+    Write-Host "Independent UIA point within WinForms control: $expectedX,$expectedY (center $($center.X),$($center.Y))"
+    if (-not [SemanticOracle]::SetCursorPos($start.X, $start.Y)) { throw 'Cannot set fixture start cursor' }
+    Assert-Cursor $start.X $start.Y
+
+    # Production-style unmarked injected events must not activate the mode.
+    [SemanticOracle]::Key($form.Handle, 0x77, 0)
+    Pump 800
+    if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) {
+        throw 'Unmarked injected activation was accepted'
+    }
+    Assert-Cursor $start.X $start.Y
+
+    $activation = [Diagnostics.Stopwatch]::StartNew()
+    [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+    Until 'visible actual a badge' 2000 { Has-Label }
+    $visibleMs = $activation.ElapsedMilliseconds
+    Assert-Cursor $start.X $start.Y
+    $image = Capture-Fixture
+    try { $image.Save((Join-Path $Evidence 'native-semantic-label.png'), [Drawing.Imaging.ImageFormat]::Png) }
+    finally { $image.Dispose() }
+
+    [SemanticOracle]::Key($form.Handle, 0x1b, $nonce)
+    Until 'Escape hides native overlay' 1000 {
+        -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+    }
+    Assert-Cursor $start.X $start.Y
+    Pump 800
+
+    [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+    Until 'visible actual a badge after cancel' 2000 { Has-Label }
+    Assert-Cursor $start.X $start.Y
+    $selection = [Diagnostics.Stopwatch]::StartNew()
+    [SemanticOracle]::Key($form.Handle, 0x41, $nonce)
+    Until 'cursor reaches independently located button' 1500 {
+        $point = [SemanticOracle]::Cursor()
+        $point.X -eq $expectedX -and $point.Y -eq $expectedY
+    }
+    $moveMs = $selection.ElapsedMilliseconds
+    Assert-Foreground
+    if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) { throw 'Overlay remains visible after movement' }
+    Pump 250
+    Assert-Cursor $expectedX $expectedY
+    $image = Capture-Fixture
+    try { $image.Save((Join-Path $Evidence 'native-after-move.png'), [Drawing.Imaging.ImageFormat]::Png) }
+    finally { $image.Dispose() }
+    @{
+        activation_to_visible_ms = $visibleMs
+        selection_to_move_ms = $moveMs
+        sample_count = 1
+        cursor_matches_independent_uia_point_inside_native_button = $true
+        foreground_unchanged = $true
+        click_count = $form.ClickCount
+        escape_cancelled_without_move = $true
+        unmarked_injected_activation_rejected = $true
+    } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'native-result.json')
+
+    # Ten separate real native controls force two-character labels. Their
+    # locations are spaced to avoid overlap, so missing pixels cannot be
+    # explained by a collision. Keep the same foreground HWND and daemon.
+    $denseControls = @($button)
+    for ($i = 1; $i -lt 10; $i++) {
+        $control = $form.AddButton("Target $i")
+        $denseControls += $control
+    }
+    for ($i = 0; $i -lt 10; $i++) {
+        $denseControls[$i].SetBounds((20 + 100 * ($i % 4)), (25 + 65 * [Math]::Floor($i / 4)), 78, 44)
+    }
+    Pump 800
+    $denseTarget = $denseControls[9]
+    $reported = Get-IndependentPoint $denseTarget
+    $denseX = $reported.X
+    $denseY = $reported.Y
+    $topLeft = $denseTarget.PointToScreen([Drawing.Point]::Empty)
+    $denseRect = New-Object Drawing.Rectangle($topLeft.X, $topLeft.Y, $denseTarget.Width, $denseTarget.Height)
+    if (-not $denseRect.Contains($denseX, $denseY)) { throw 'Dense oracle point outside native control' }
+    $start = $form.PointToScreen((New-Object Drawing.Point(5, 5)))
+    if (-not [SemanticOracle]::SetCursorPos($start.X, $start.Y)) { throw 'Cannot set dense start cursor' }
+    [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+    Until 'ten actual dense badges including la and ls' 2000 { Has-DenseFrame $false }
+    Assert-Cursor $start.X $start.Y
+    Save-Fixture 'dense-all-labels.png'
+    [SemanticOracle]::Key($form.Handle, 0x4c, $nonce)
+    Until 'prefix l hides eight unrelated badges' 1000 { Has-DenseFrame $true }
+    Assert-Cursor $start.X $start.Y
+    Save-Fixture 'dense-prefix-l.png'
+    [SemanticOracle]::Key($form.Handle, 0x08, $nonce)
+    Until 'backspace restores all ten stable badges' 1000 { Has-DenseFrame $false }
+    Assert-Cursor $start.X $start.Y
+    Save-Fixture 'dense-backspace.png'
+    [SemanticOracle]::Key($form.Handle, 0x4c, $nonce)
+    Until 'prefix l restored' 1000 { Has-DenseFrame $true }
+    [SemanticOracle]::Key($form.Handle, 0x53, $nonce)
+    Until 'ls moves cursor to independently located last button' 1500 {
+        $point = [SemanticOracle]::Cursor()
+        $point.X -eq $denseX -and $point.Y -eq $denseY
+    }
+    Assert-Foreground
+    if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) { throw 'Dense overlay remains visible after movement' }
+    Pump 250
+    Assert-Cursor $denseX $denseY
+    Save-Fixture 'dense-after-move.png'
+    @{
+        native_controls = 10
+        actual_glyphs = @('la', 'ls')
+        prefix_narrowing = $true
+        backspace_restored = $true
+        exact_last_target_cursor = $true
+        click_count = $form.ClickCount
+    } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'dense-result.json')
+
+    # Reuse the independently located single control. Every negative
+    # scenario starts with a proven visible label, not just an HWND.
+    foreach ($control in $denseControls[1..9]) { $form.RemoveButton($control) }
+    $button.SetBounds(120, 70, 200, 80)
+    $start = $form.PointToScreen((New-Object Drawing.Point(5, 5)))
+    if (-not [SemanticOracle]::SetCursorPos($start.X, $start.Y)) { throw 'Cannot set abort start cursor' }
+    Pump 800
+    [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+    Until 'abort fixture visible label before target move' 2000 { Has-Label }
+    Save-Fixture 'abort-before-target-move.png'
+    # Change child geometry without changing the foreground root or its
+    # outer bounds. Only selected-target revalidation can reject this.
+    $button.SetBounds(135, 125, 200, 80)
+    Pump 100
+    [SemanticOracle]::Key($form.Handle, 0x41, $nonce)
+    Pump 800
+    Assert-Cursor $start.X $start.Y
+    Until 'stale target status expires' 3000 {
+        -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+    }
+    Save-Fixture 'abort-stale-target.png'
+    $button.SetBounds(120, 70, 200, 80)
+    Pump 800
+    [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+    Until 'visible label after stale target rejection' 2000 { Has-Label }
+    $other = New-Object Windows.Forms.Form
+    $other.Text = 'Synthetic focus-loss fixture'
+    $other.ClientSize = New-Object Drawing.Size(180, 100)
+    $other.StartPosition = [Windows.Forms.FormStartPosition]::CenterScreen
+    $other.ShowInTaskbar = $false
+    try {
+        $other.Show()
+        $other.Activate()
+        [void][SemanticOracle]::SetForegroundWindow($other.Handle)
+        Until 'second synthetic window has foreground' 2000 {
+            [SemanticOracle]::GetForegroundWindow() -eq $other.Handle
+        }
+        # Never send a selection key to the unrelated window.
+        Until 'focus loss retires old semantic overlay' 3500 {
+            -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+        }
+        Assert-Cursor $start.X $start.Y
+    } finally { $other.Close(); $other.Dispose() }
+    $form.Activate()
+    [void][SemanticOracle]::SetForegroundWindow($form.Handle)
+    Until 'original fixture regained foreground' 2000 {
+        [SemanticOracle]::GetForegroundWindow() -eq $form.Handle
+    }
+    # A previously valid label must not authorize a selection on return.
+    [SemanticOracle]::Key($form.Handle, 0x41, $nonce)
+    Pump 300
+    Assert-Cursor $start.X $start.Y
+    Save-Fixture 'abort-focus-loss.png'
+    [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+    Until 'visible label before idle expiry' 2000 { Has-Label }
+    Until 'idle session expires without input' 14000 {
+        -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+    }
+    [SemanticOracle]::Key($form.Handle, 0x41, $nonce)
+    Pump 300
+    Assert-Cursor $start.X $start.Y
+    Save-Fixture 'abort-idle-expired.png'
+    # Prove the same daemon can still complete a fresh transaction.
+    Pump 800
+    $reported = Get-IndependentPoint $button
+    [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+    Until 'visible label after all abort cases' 2000 { Has-Label }
+    [SemanticOracle]::Key($form.Handle, 0x41, $nonce)
+    Until 'fresh selection recovers after aborts' 1500 {
+        $point = [SemanticOracle]::Cursor()
+        $point.X -eq $reported.X -and $point.Y -eq $reported.Y
+    }
+    Assert-Cursor $reported.X $reported.Y
+    Assert-Foreground
+    Save-Fixture 'abort-recovered.png'
+    @{
+        stale_child_geometry_rejected = $true
+        focus_loss_cancelled = $true
+        stale_key_after_focus_return_rejected = $true
+        idle_expired = $true
+        stale_key_after_idle_rejected = $true
+        fresh_transaction_recovered = $true
+        click_count = $form.ClickCount
+    } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'abort-result.json')
+
+    # Measure actual visible 50-control presentation and exact verified
+    # pointer movement. Every sample is a separate activation, never a retry.
+    $workArea = [Windows.Forms.Screen]::FromHandle($form.Handle).WorkingArea
+    if ($workArea.Width -lt 800 -or $workArea.Height -lt 400) {
+        throw 'Benchmark requires at least 800x400 physical work area'
+    }
+    $form.ClientSize = New-Object Drawing.Size(800, 400)
+    $form.Location = New-Object Drawing.Point(
+        ($workArea.Left + [int][Math]::Floor(($workArea.Width - 800) / 2)),
+        ($workArea.Top + [int][Math]::Floor(($workArea.Height - 400) / 2)))
+    $benchControls = @($button)
+    for ($i = 1; $i -lt 50; $i++) {
+        $control = $form.AddButton("Test $i")
+        $benchControls += $control
+    }
+    for ($i = 0; $i -lt 50; $i++) {
+        $benchControls[$i].SetBounds(
+            (10 + 78 * ($i % 10)),
+            (25 + 70 * [Math]::Floor($i / 10)), 70, 48)
+    }
+    Pump 800
+    $reported = Get-IndependentPoint $button
+    $start = $form.PointToScreen((New-Object Drawing.Point(5, 5)))
+    function Has-BenchmarkFrame {
+        Assert-Foreground
+        if (-not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) { return $false }
+        $bmp = Capture-Fixture
+        try {
+            foreach ($control in $benchControls) {
+                if (-not (Test-BadgePanel $bmp $control)) { return $false }
+            }
+            # The first spatial target has the first short code a.
+            $rows = @(0,14,1,15,17,15,0)
+            for ($row = 0; $row -lt 7; $row++) {
+                for ($col = 0; $col -lt 5; $col++) {
+                    $pixel = $bmp.GetPixel(($button.Left + 26 + 3*$col), ($button.Top + 9 + 3*$row))
+                    $lit = $pixel.R -gt 220 -and $pixel.G -gt 220 -and $pixel.B -gt 220
+                    $dark = $pixel.R -lt 65 -and $pixel.G -lt 65 -and $pixel.B -lt 65
+                    $expected = ($rows[$row] -band (1 -shl (4 - $col))) -ne 0
+                    if (($expected -and -not $lit) -or (-not $expected -and -not $dark)) { return $false }
+                }
+            }
+            return $true
+        } finally { $bmp.Dispose() }
+    }
+    function Measure-Percentiles($values) {
+        $sorted = @($values | Sort-Object)
+        if ($sorted.Count -eq 0) { return $null }
+        return @{
+            n = $sorted.Count
+            p50_ms = $sorted[[int][Math]::Ceiling(0.50 * $sorted.Count) - 1]
+            p95_ms = $sorted[[int][Math]::Ceiling(0.95 * $sorted.Count) - 1]
+            p99_ms = $sorted[[int][Math]::Ceiling(0.99 * $sorted.Count) - 1]
+            max_ms = $sorted[-1]
+        }
+    }
+    $samples = @()
+    $benchmarkPath = Join-Path $Evidence 'benchmark-50-controls.json'
+    try {
+        for ($sample = 1; $sample -le 20; $sample++) {
+            Pump 800
+            Assert-Foreground
+            if (-not [SemanticOracle]::SetCursorPos($start.X, $start.Y)) { throw 'Cannot reset benchmark cursor' }
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+            Until "benchmark sample $sample all 50 badges" 2000 { Has-BenchmarkFrame }
+            $visible = $watch.Elapsed.TotalMilliseconds
+            Assert-Cursor $start.X $start.Y
+            if ($sample -eq 1) { Save-Fixture 'benchmark-50-visible.png' }
+            $watch.Restart()
+            [SemanticOracle]::Key($form.Handle, 0x41, $nonce)
+            Until "benchmark sample $sample exact move" 1500 {
+                $point = [SemanticOracle]::Cursor()
+                $point.X -eq $reported.X -and $point.Y -eq $reported.Y
+            }
+            $move = $watch.Elapsed.TotalMilliseconds
+            Assert-Cursor $reported.X $reported.Y
+            if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) { throw 'Benchmark overlay did not hide' }
+            $samples += [pscustomobject]@{
+                sample = $sample
+                activation_to_visible_ms = [Math]::Round($visible, 3)
+                selection_to_move_ms = [Math]::Round($move, 3)
+            }
+            Write-Host "Semantic benchmark sample $sample : visible=$visible ms move=$move ms"
+        }
+        Save-Fixture 'benchmark-50-after-move.png'
+    } finally {
+        $activationStats = Measure-Percentiles @($samples | ForEach-Object { $_.activation_to_visible_ms })
+        @{
+            runner = $env:RUNNER_OS
+            architecture = $env:RUNNER_ARCH
+            commit = $env:GITHUB_SHA
+            fixture_controls = 50
+            attempts_planned = 20
+            completed = $samples.Count
+            click_count = $form.ClickCount
+            polling_interval_ms = 20
+            activation_to_visible = $activationStats
+            selection_to_move = (Measure-Percentiles @($samples | ForEach-Object { $_.selection_to_move_ms }))
+            meets_500ms_p95_goal = ($samples.Count -eq 20 -and $activationStats.p95_ms -lt 500)
+            samples = $samples
+        } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $benchmarkPath
+        Get-Content -LiteralPath $benchmarkPath
+    }
+
+    # Complete the bounded 1,024-event own-hook sample set with benign
+    # marked F12 key pairs in this WinForms window (not a browser).
+    # Semantic activation/selection/abort samples are already included.
+    # No key identities or individual durations are written to disk.
+    $position = [SemanticOracle]::Cursor()
+    for ($batch = 0; $batch -lt 60; $batch++) {
+        for ($key = 0; $key -lt 10; $key++) {
+            [SemanticOracle]::Key($form.Handle, 0x7b, $nonce)
+        }
+        Pump 20
+    }
+    $hookLog = Join-Path $isolatedLocal 'clickless\clickless.log'
+    Until 'bounded hook metrics published outside callback' 3000 {
+        (Test-Path -LiteralPath $hookLog) -and
+        [bool](Select-String -LiteralPath $hookLog -Pattern 'semantic hook metrics: n=1024')
+    }
+    Assert-Foreground
+    Assert-Cursor $position.X $position.Y
+    if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) {
+        throw 'Ordinary hook benchmark activated semantic overlay'
+    }
+    $line = (Select-String -LiteralPath $hookLog -Pattern 'semantic hook metrics: n=1024' | Select-Object -Last 1).Line
+    if ($line -notmatch 'consumed=(\d+) passthrough=(\d+) p50_ns=(\d+) p95_ns=(\d+) p99_ns=(\d+) max_ns=(\d+)') {
+        throw 'Malformed hook metrics'
+    }
+    $hookResult = @{
+        n = 1024
+        consumed = [int]$Matches[1]
+        passthrough = [int]$Matches[2]
+        p50_ns = [long]$Matches[3]
+        p95_ns = [long]$Matches[4]
+        p99_ns = [long]$Matches[5]
+        max_ns = [long]$Matches[6]
+        meets_1ms_p99_goal = ([long]$Matches[5] -lt 1000000)
+        scope = 'Own callback processing for marked synthetic fixture events; excludes chained hooks'
+    }
+    if ($hookResult.consumed -lt 1 -or $hookResult.passthrough -lt 1 -or
+        ($hookResult.consumed + $hookResult.passthrough) -ne $hookResult.n) {
+        throw 'Hook sample accounting must include both event categories and exactly 1024 events'
+    }
+    if ($hookResult.p50_ns -gt $hookResult.p95_ns -or
+        $hookResult.p95_ns -gt $hookResult.p99_ns -or
+        $hookResult.p99_ns -gt $hookResult.max_ns) {
+        throw 'Hook latency percentiles are inconsistent'
+    }
+    $hookResult | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'hook-metrics.json')
+    Write-Host $line
+} catch {
+    @{
+        error = $_.Exception.Message
+        overlay_observed = $script:overlayObserved
+        visible_overlay_polls = $script:labelPolls
+        click_count = $(if ($form) { $form.ClickCount } else { $null })
+        foreground_matches_fixture = ($null -ne $form -and [SemanticOracle]::GetForegroundWindow() -eq $form.Handle)
+    } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'native-failure.json')
+    if ($form -and [SemanticOracle]::GetForegroundWindow() -eq $form.Handle) {
+        try {
+            $image = Capture-Fixture
+            try { $image.Save((Join-Path $Evidence 'native-failure.png'), [Drawing.Imaging.ImageFormat]::Png) }
+            finally { $image.Dispose() }
+        } catch { Write-Warning 'Failed to capture synthetic fixture on failure' }
+    }
+    throw
+} finally {
+    if ($daemon -and -not $daemon.HasExited) {
+        Stop-Process -Id $daemon.Id -Force
+        [void]$daemon.WaitForExit(3000)
+    }
+    if ($form) { $form.Dispose() }
+    [void][SemanticOracle]::SetCursorPos($before.X, $before.Y)
+    $env:CLICKLESS_SEMANTIC_HOTKEY = $oldHotkey
+    $env:CLICKLESS_SEMANTIC_TEST_INPUT = $oldFixture
+    $env:CLICKLESS_SETTINGS_UI = $oldUi
+    $env:LOCALAPPDATA = $oldLocal
+    $env:CLICKLESS_NO_DIALOG = $oldDialog
+    $log = Join-Path $isolatedLocal 'clickless\clickless.log'
+    if (Test-Path -LiteralPath $log) {
+        Copy-Item -LiteralPath $log -Destination (Join-Path $Evidence 'native-daemon.log')
+        Get-Content -LiteralPath $log
+    }
+    [void][SemanticOracle]::SetThreadDpiAwarenessContext($oldDpi)
+    Remove-Item -LiteralPath $fixtureDir -Recurse -Force
+}

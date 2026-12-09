@@ -31,6 +31,7 @@ use clickless_core::hints::snapshot::{
 };
 use clickless_core::hints::{MAX_TARGETS, Target};
 use std::collections::{HashMap, HashSet};
+pub mod daemon_scope;
 #[cfg(feature = "test-fixture-target")]
 #[doc(hidden)]
 pub mod fixture_validation;
@@ -245,6 +246,20 @@ fn decode_point(value: &VARIANT) -> Option<(i64, i64)> {
     Some((coords[0].round() as i64, coords[1].round() as i64))
 }
 
+// Some native controls omit the cached ClickablePoint property even when
+// UIA can return an actionable point through its dedicated live API.
+// A TRUE result is UIA evidence, not a locally inferred rectangle center.
+fn live_clickable_point(element: &IUIAutomationElement) -> Option<(i64, i64)> {
+    let mut point = POINT::default();
+    if !unsafe { element.GetClickablePoint(&mut point) }
+        .ok()?
+        .as_bool()
+    {
+        return None;
+    }
+    Some((i64::from(point.x), i64::from(point.y)))
+}
+
 // A bounded cache read avoids one GetRuntimeId RPC per discovered element.
 fn runtime_id(array: *const SAFEARRAY) -> Option<Vec<i32>> {
     if array.is_null()
@@ -349,10 +364,10 @@ fn candidate(
         if bounds.width <= 0 || bounds.height <= 0 {
             return None;
         }
-        let value = element
+        let provider_point = element
             .GetCachedPropertyValueEx(UIA_ClickablePointPropertyId, true)
-            .ok()?;
-        let provider_point = decode_point(&value)
+            .ok()
+            .and_then(|value| decode_point(&value))
             .filter(|&(x, y)| visible_bounds(bounds, window, monitors, (x, y)).is_some());
         let ((x, y), point_origin) = match provider_point {
             Some(point) => (point, PointOrigin::ProviderPoint),
@@ -599,7 +614,12 @@ impl ProbeSession {
         let mut points = HashMap::new();
         let mut retained = HashMap::new();
         let mut found = 0;
+        // Cap optional live point RPCs independently of the node limit.
+        // The existing cumulative supervisor deadline remains unchanged.
+        let mut live_point_budget = 64;
         let mut truncated = false;
+        #[cfg(feature = "test-fixture-target")]
+        let mut child_fetches = 0_usize;
         while let Some((element, depth, ancestors)) = stack.pop() {
             self.guard(window, started, revision)?;
             if visited >= MAX_NODES || depth > MAX_DEPTH {
@@ -619,7 +639,7 @@ impl ProbeSession {
             ]
             .contains(&role);
             let is_password = status.unwrap_or(text_bearing);
-            if let Some(candidate) = candidate(
+            if let Some(mut candidate) = candidate(
                 &element,
                 bounds,
                 &monitors,
@@ -632,6 +652,22 @@ impl ProbeSession {
                     break;
                 }
                 found += 1;
+                if self.fixture.is_none() && candidate.point_origin == PointOrigin::InferredCenter {
+                    if live_point_budget == 0 {
+                        truncated = true;
+                    } else {
+                        live_point_budget -= 1;
+                        self.guard(window, started, revision)?;
+                        if let Some((x, y)) = live_clickable_point(&element)
+                            && candidate.target.bounds.contains(x, y)
+                            && !occluders.iter().any(|rect| rect.contains(x, y))
+                        {
+                            candidate.point = (x, y);
+                            candidate.point_origin = PointOrigin::ProviderPoint;
+                        }
+                        self.guard(window, started, revision)?;
+                    }
+                }
                 if let Some(runtime_id) = cached_runtime_id(&element) {
                     retained.insert(
                         candidate.target.id,
@@ -648,12 +684,25 @@ impl ProbeSession {
                 }
             }
             self.guard(window, started, revision)?;
-            if status == Some(true) || (status.is_none() && text_bearing) {
+            if status == Some(true)
+                || (status.is_none() && text_bearing)
+                || role == UIA_ButtonControlTypeId
+            {
+                // UIA's Button control-view contract permits only passive
+                // Image/Text children. They cannot supply another supported
+                // target, so avoid a remote child-cache fetch per button.
+                // Container roles (including tree items, tabs and menus)
+                // must still be traversed; verification still hit-tests
+                // passive descendants against the exact selected identity.
                 continue;
             }
             // UIA does not offer a provider-side maximum child count.
             // Cap normal fanout before materializing local stack entries;
             // the existing supervisor deadline bounds blocked provider calls.
+            #[cfg(feature = "test-fixture-target")]
+            {
+                child_fetches += 1;
+            }
             let parent = unsafe { element.BuildUpdatedCache(&cache) }
                 .map_err(|_| "UIA tree traversal failed")?;
             self.guard(window, started, revision)?;
@@ -717,6 +766,14 @@ impl ProbeSession {
         )
         .map_err(|_| "Invalid native discovery snapshot")?
         .with_truncated(truncated);
+        #[cfg(feature = "test-fixture-target")]
+        if std::env::var_os("CLICKLESS_SEMANTIC_TEST_INPUT").is_some() {
+            crate::gui_error::log_event(&format!(
+                "semantic provider metrics: visited={visited} child_fetches={child_fetches} live_point_calls={} elapsed_us={}",
+                64 - live_point_budget,
+                started.elapsed().as_micros()
+            ));
+        }
         self.retained = Some(RetainedGeneration {
             epoch,
             generation,
@@ -803,6 +860,19 @@ impl ProbeSession {
             || occlusion::above(window.0)?.iter().any(|r| r.contains(x, y))
         {
             return Err("Native element geometry, identity or visibility changed".into());
+        }
+        if token.candidate.point_origin == PointOrigin::ProviderPoint {
+            // A live hit at the old point is not sufficient if the provider's
+            // actionable point has changed since discovery. Do not substitute
+            // a newly reported point: it was not the selected evidence.
+            let current =
+                unsafe { element.GetCurrentPropertyValueEx(UIA_ClickablePointPropertyId, true) }
+                    .ok()
+                    .and_then(|value| decode_point(&value))
+                    .or_else(|| live_clickable_point(element));
+            if current != Some((x, y)) {
+                return Err("Native clickable point changed".into());
+            }
         }
         // Native HWND hit test also works for virtual DOM descendants whose
         // UIA CurrentNativeWindowHandle is zero.

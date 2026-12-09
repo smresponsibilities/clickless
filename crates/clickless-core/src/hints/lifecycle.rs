@@ -111,13 +111,33 @@ impl Controller {
         now_ms: u64,
         snapshot: DiscoverySnapshot,
     ) -> Result<(), Failure> {
+        self.accept_correlated(request, scope, scope, now_ms, snapshot)
+    }
+
+    /// The caller must independently validate the local native scope before
+    /// correlating a worker reply. Process-local revision counters need not
+    /// agree; identity, generation, epoch and the original local scope must.
+    pub fn accept_correlated(
+        &mut self,
+        request: Request,
+        local_scope: Scope,
+        worker_scope: Scope,
+        now_ms: u64,
+        snapshot: DiscoverySnapshot,
+    ) -> Result<(), Failure> {
         if self.pending != Some(request) {
             return Err(Failure::Stale);
         }
         self.pending = None;
         self.observe_clock(now_ms)?;
-        if scope != request.scope
-            || Self::scope_of(&snapshot) != scope
+        let local = local_scope.window;
+        let worker = worker_scope.window;
+        if local_scope != request.scope
+            || local_scope.worker_epoch != worker_scope.worker_epoch
+            || local.token != worker.token
+            || local.process_id != worker.process_id
+            || local.process_creation != worker.process_creation
+            || Self::scope_of(&snapshot) != worker_scope
             || snapshot.generation() != request.generation
         {
             return Err(Failure::Stale);
@@ -310,6 +330,36 @@ mod tests {
         );
         c.accept(new, SCOPE, 3, snapshot(new, SCOPE)).unwrap();
         assert_eq!(c.visible().count(), 1);
+    }
+
+    #[test]
+    fn independent_revision_correlation_rejects_changed_local_scope() {
+        let mut c = Controller::default();
+        let worker = Scope {
+            window: WindowIdentity {
+                revision: 42,
+                ..SCOPE.window
+            },
+            ..SCOPE
+        };
+        let request = c.begin(SCOPE, 0, 10, 100).unwrap();
+        c.accept_correlated(request, SCOPE, worker, 1, snapshot(request, worker))
+            .unwrap();
+        assert!(matches!(c.press('a', worker, 2), Outcome::Selected { .. }));
+        assert_eq!(c.selection().unwrap().window, worker.window);
+        let request = c.begin(SCOPE, 3, 10, 100).unwrap();
+        let changed = Scope {
+            window: WindowIdentity {
+                revision: 2,
+                ..SCOPE.window
+            },
+            ..SCOPE
+        };
+        assert_eq!(
+            c.accept_correlated(request, changed, worker, 4, snapshot(request, worker)),
+            Err(Failure::Stale)
+        );
+        assert_eq!(c.visible().count(), 0);
     }
 
     #[test]

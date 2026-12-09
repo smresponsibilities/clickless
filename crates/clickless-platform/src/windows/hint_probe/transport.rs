@@ -57,6 +57,14 @@ pub fn worker_entry() -> Option<Result<(), String>> {
             last = request.request;
             let result: Result<Vec<u8>, String> = match request.kind {
                 Kind::Ping if payload.is_empty() => Ok(Vec::new()),
+                // Prepare COM and the foreground watcher, without querying
+                // any window or retaining any candidate until Discover.
+                Kind::Ping if payload == b"prepare" => (|| {
+                    if provider.is_none() {
+                        provider = Some(open_provider(fixture)?);
+                    }
+                    Ok(Vec::new())
+                })(),
                 Kind::Cancel | Kind::Shutdown if payload.is_empty() => {
                     if let Some(session) = &mut provider {
                         session.cancel();
@@ -243,6 +251,10 @@ impl Worker {
 
     pub fn ping(&mut self, until: Instant) -> Result<(), String> {
         self.transact(Kind::Ping, &[], until, empty_reply)
+    }
+
+    pub fn prepare(&mut self, until: Instant) -> Result<(), String> {
+        self.transact(Kind::Ping, b"prepare", until, empty_reply)
     }
 
     pub fn discover(

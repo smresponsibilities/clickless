@@ -104,9 +104,18 @@ unsafe impl Send for WindowsOverlay {}
 
 impl WindowsOverlay {
     pub fn new() -> Result<Self, String> {
+        Self::new_named("Clickless grid overlay")
+    }
+
+    #[cfg(feature = "semantic-hints")]
+    pub fn new_semantic() -> Result<Self, String> {
+        Self::new_named("Clickless semantic overlay")
+    }
+
+    fn new_named(title: &str) -> Result<Self, String> {
         register_class()?;
         let class_name = wide(CLASS_NAME);
-        let title = wide("Clickless grid overlay");
+        let title = wide(title);
         let hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_LAYERED
@@ -146,6 +155,38 @@ impl WindowsOverlay {
 
     pub fn is_visible(&self) -> bool {
         self.visible
+    }
+
+    /// Semantic frames are opaque badges, never pointer markers. Reuse the
+    /// existing layered window rather than creating a second overlay backend.
+    #[cfg(feature = "semantic-hints")]
+    pub fn show_semantic(
+        &mut self,
+        frame: &clickless_core::hints::presentation::SemanticFrame,
+    ) -> Result<(), String> {
+        let theme = OverlayTheme {
+            panel_alpha: 255,
+            ..OverlayTheme::default()
+        };
+        let previous = std::mem::replace(&mut self.theme, theme);
+        let result = self.render(frame.frame());
+        self.theme = previous;
+        result?;
+        if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(self.hwnd) } == 0 {
+            return Err("Semantic overlay did not become visible".into());
+        }
+        Ok(())
+    }
+
+    /// A semantic selection must not be verified until the real window is
+    /// hidden. ShowWindow's return value describes its previous visibility.
+    #[cfg(feature = "semantic-hints")]
+    pub fn hide_semantic(&mut self) -> Result<(), String> {
+        self.hide()?;
+        if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(self.hwnd) } != 0 {
+            return Err("Semantic overlay is still visible".into());
+        }
+        Ok(())
     }
 
     fn ensure_surface(

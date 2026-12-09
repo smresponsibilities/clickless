@@ -329,7 +329,7 @@ fn run_with_mode(gui: bool) -> Result<(), String> {
         // screen's Start practice button raises it, and the first-run copy
         // explains that capture is suspended before anything global happens.
         let practice: Option<clickless_platform::windows::practice_dialog::PracticeWindow> = None;
-        let home = if clickless_platform::windows::settings_process::use_gpui() {
+        let home = if no_tray || clickless_platform::windows::settings_process::use_gpui() {
             None
         } else {
             match clickless_platform::windows::home_window::HomeWindow::new(
