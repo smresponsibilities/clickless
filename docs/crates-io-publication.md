@@ -1,5 +1,13 @@
 # Crates.io publication
 
+## Current v0.1.3 publication gate (2026-12-09)
+
+The current workspace has **three** crates: `clickless-core`, `clickless-platform`, `clickless`. The historical eight-crate instructions and receipts below apply only to v0.1.1. For v0.1.3, publish only the current three packages in that order. The existing `scripts/publish.ps1` performs locked dry runs and uploads, skips already-published non-yanked versions, and stops on any failure.
+
+After the matching stable GitHub release is public and native approval has been recorded, the repository owner can manually dispatch **Publish reviewed registry version** from main with version `0.1.3` and the explicit confirmation selected. Configure an appropriately scoped `CARGO_REGISTRY_TOKEN` secret in the `crates-io-publish` GitHub environment; never paste it into the PR or logs. Protect that environment if additional review is needed. The workflow validates release state, annotated tag ancestry and workspace version before exposing the credential to the publication step. A successful upload triggers exact-version fresh Cargo installation on Ubuntu, Windows and both macOS runner architectures. No registry upload is attempted on PRs, pushes or release events. For a local equivalent, check out the reviewed tag and use `scripts/publish.ps1` only after owner approval. A partial immutable upload can be safely resumed only after reviewing registry receipts.
+
+Historical records follow; do not use their crate names, release ordering or default version for this release.
+
 Date: 2026-10-04. All eight packages, including installable CLI, published as 0.1.1.
 
 ## Status

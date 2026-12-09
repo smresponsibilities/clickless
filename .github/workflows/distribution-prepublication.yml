@@ -1,14 +1,5 @@
 name: Prepublication installed-package validation
 on:
-  pull_request:
-    branches: [main]
-    paths:
-      - '.github/workflows/distribution-prepublication.yml'
-      - 'scripts/prepare_prepublication.py'
-      - 'scripts/serve_prepublication.py'
-      - 'scripts/prepare_distribution.py'
-      - 'scripts/ci_package_linux_desktop.sh'
-      - 'scripts/install_ci_linux_desktop_deps.sh'
   workflow_call:
     inputs:
       candidate:
@@ -32,8 +23,8 @@ concurrency:
   cancel-in-progress: true
 jobs:
   installed:
-    # Automatic PR validation is scoped to the first release preparation branch.
-    if: inputs.candidate == true || github.event_name == 'workflow_dispatch' || (github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'ci/distribution-candidates')
+    # The release workflow passes the exact assembled artifact; manual mode accepts an explicit CI run.
+    if: inputs.candidate == true || github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
@@ -74,8 +65,8 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          SOURCE_RUN: ${{ inputs.source_run || '48071941313' }}
-          SOURCE_SHA: ${{ inputs.source_sha || 'db5c5d728f9da056509489a9d14bc6f70bba01ea' }}
+          SOURCE_RUN: ${{ inputs.source_run }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
           ARCHIVE: ${{ matrix.archive }}
         run: |
           python scripts/prepare_prepublication.py --run "$SOURCE_RUN" --sha "$SOURCE_SHA" --archive "$ARCHIVE" --out prepub/archives

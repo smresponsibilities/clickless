@@ -2,7 +2,8 @@ import hashlib
 import tempfile
 import unittest
 from pathlib import Path
-from release_candidate import NAMES, verify_candidate, verify_deb
+from unittest.mock import patch
+from release_candidate import NAMES, verify_candidate, verify_deb, verify_draft
 
 class ReleaseCandidateTests(unittest.TestCase):
     def setUp(self):
@@ -48,6 +49,31 @@ class ReleaseCandidateTests(unittest.TestCase):
             (root / name).write_bytes(b"wrong")
             with self.assertRaises(ValueError):
                 verify_deb(root, "0.1.3")
+
+    def test_draft_readback(self):
+        with tempfile.TemporaryDirectory() as folder:
+            deb = Path(folder)
+            name = "clickless_0.1.3-1_amd64.deb"
+            (deb / name).write_bytes(b"deb")
+            (deb / (name + ".sha256")).write_text(hashlib.sha256(b"deb").hexdigest() + "  " + name + "\n")
+            paths = list(self.root.iterdir()) + list(deb.iterdir())
+            assets = [{"id": i, "name": p.name, "size": p.stat().st_size,
+                       "digest": "sha256:" + hashlib.sha256(p.read_bytes()).hexdigest()}
+                      for i, p in enumerate(paths)]
+            release = {"tag_name": "v0.1.3", "draft": True, "prerelease": False, "id": 1, "assets": assets}
+            def readback(args, stdout, **kwargs):
+                stdout.write(paths[int(args[-1].rsplit("/", 1)[1])].read_bytes())
+            with patch("release_candidate.gh_json", return_value=[[release]]), patch(
+                    "release_candidate.subprocess.run", side_effect=readback):
+                result = verify_draft("smresponsibilities/clickless", "v0.1.3", self.root, deb)
+                self.assertEqual(set(result["assets"]), {p.name for p in paths})
+                release["draft"] = False
+                with self.assertRaises(ValueError):
+                    verify_draft("smresponsibilities/clickless", "v0.1.3", self.root, deb)
+                release["draft"] = True
+                assets[0]["digest"] = "sha256:" + "0" * 64
+                with self.assertRaises(ValueError):
+                    verify_draft("smresponsibilities/clickless", "v0.1.3", self.root, deb)
 
 if __name__ == "__main__":
     unittest.main()
