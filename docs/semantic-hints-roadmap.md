@@ -150,3 +150,7 @@ See the [execution contract](semantic-windows-mvp-execution.md#dec-9-exact-evide
 ### Settings candidate progress
 
 Original resource candidate 30deae79 passed all four platform jobs and staged preflight; universal macOS pending at inspection. The later candidate adds shared restart-only activation selectors across GPUI, WinUI and Win32, persisted activation IPC checks, and standalone-save serialization with runtime startup via the existing session-local guard. Current daemon must be quit before standalone Save, and then restarted. Do not claim live activation change, physical GUI acceptance or full P0 certification until new exact-head CI and installation tests complete.
+
+### Interruption candidate progress
+
+New held-key and modifier cancellation tests plus native Escape/repeat/unknown/injected input interruption and exact-point recovery evidence are implemented on the candidate, not yet certified. Keep all original timing gates; still require physical modifier/input ownership checks, deterministic pending IPC/verification interruption, shutdown and installation acceptance.

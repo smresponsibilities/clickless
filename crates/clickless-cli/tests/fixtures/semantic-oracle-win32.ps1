@@ -47,6 +47,21 @@ public static class SemanticOracle {
         keybd_event(vk, scan, 0, new UIntPtr(nonce));
         keybd_event(vk, scan, 2, new UIntPtr(nonce));
     }
+    // One held key, repeated downs, one matching up. No sleep or focus
+    // switch is allowed between events; release even if injection fails.
+    public static void RepeatKey(IntPtr hwnd, byte vk, uint nonce) {
+        if (GetForegroundWindow() != hwnd) throw new InvalidOperationException("Fixture is not foreground");
+        byte scan = (byte)MapVirtualKey(vk, 0);
+        keybd_event(vk, scan, 0, new UIntPtr(nonce));
+        try {
+            for (int i = 0; i < 4; i++) {
+                if (GetForegroundWindow() != hwnd) throw new InvalidOperationException("Fixture lost foreground");
+                keybd_event(vk, scan, 0, new UIntPtr(nonce));
+            }
+        } finally {
+            keybd_event(vk, scan, 2, new UIntPtr(nonce));
+        }
+    }
     public static POINT Cursor() {
         POINT p;
         if (!GetCursorPos(out p)) throw new InvalidOperationException("GetCursorPos failed");

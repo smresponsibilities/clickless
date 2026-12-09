@@ -431,6 +431,97 @@ try {
         click_count = $form.ClickCount
     } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'abort-result.json')
 
+    # Independent interruption cases outside the timed benchmark. Immediate
+    # Escape is intentionally race-tolerant: the unit test proves cancellation
+    # before presentation; this desktop test proves no eventual move/overlay.
+    if (-not [SemanticOracle]::SetCursorPos($start.X, $start.Y)) {
+        throw 'Cannot reset interruption fixture cursor'
+    }
+    Pump 800
+    [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+    [SemanticOracle]::Key($form.Handle, 0x1b, $nonce)
+    Pump 800
+    Assert-Cursor $start.X $start.Y
+    if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) {
+        throw 'Immediate Escape left a semantic overlay'
+    }
+
+    # Repeated activation downs must not cancel or begin a second session.
+    Pump 800
+    [SemanticOracle]::RepeatKey($form.Handle, 0x77, $nonce)
+    Until 'one visible session after activation repeats' 2000 { Has-Label }
+    Assert-Cursor $start.X $start.Y
+    $unknownDown = $form.F12DownCount
+    $unknownUp = $form.F12UpCount
+    [SemanticOracle]::Key($form.Handle, 0x7b, $nonce)
+    Until 'unknown key delivered and semantic overlay hidden' 1000 {
+        ($form.F12DownCount - $unknownDown) -eq 1 -and
+        ($form.F12UpCount - $unknownUp) -eq 1 -and
+        -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+    }
+    [SemanticOracle]::Key($form.Handle, 0x41, $nonce)
+    Pump 800
+    Assert-Cursor $start.X $start.Y
+    if (($form.F12DownCount - $unknownDown) -ne 1 -or
+        ($form.F12UpCount - $unknownUp) -ne 1) {
+        throw 'Unknown cancellation key delivery was duplicated'
+    }
+    if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) {
+        throw 'Unknown key cancellation resurrected a semantic overlay'
+    }
+
+    $unknownDeliveredDown = $form.F12DownCount - $unknownDown
+    $unknownDeliveredUp = $form.F12UpCount - $unknownUp
+
+    # Unmarked synthetic input must cancel an already visible session.
+    [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+    Until 'visible label before injected interruption' 2000 { Has-Label }
+    $injectedDown = $form.F12DownCount
+    $injectedUp = $form.F12UpCount
+    [SemanticOracle]::Key($form.Handle, 0x7b, 0)
+    Until 'injected key passed through and overlay hidden' 1000 {
+        ($form.F12DownCount - $injectedDown) -eq 1 -and
+        ($form.F12UpCount - $injectedUp) -eq 1 -and
+        -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+    }
+    [SemanticOracle]::Key($form.Handle, 0x41, $nonce)
+    Pump 800
+    Assert-Cursor $start.X $start.Y
+    if (($form.F12DownCount - $injectedDown) -ne 1 -or
+        ($form.F12UpCount - $injectedUp) -ne 1) {
+        throw 'Injected cancellation key delivery was duplicated'
+    }
+    if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) {
+        throw 'Injected cancellation resurrected a semantic overlay'
+    }
+
+    # Fresh provider-correlated selection must still work on the same daemon.
+    $reported = Get-IndependentPoint $button
+    [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+    Until 'visible label after interruption cases' 2000 { Has-Label }
+    [SemanticOracle]::Key($form.Handle, 0x41, $nonce)
+    Until 'fresh exact move after interruptions' 1500 {
+        $point = [SemanticOracle]::Cursor()
+        $point.X -eq $reported.X -and $point.Y -eq $reported.Y
+    }
+    Pump 250
+    Assert-Cursor $reported.X $reported.Y
+    Assert-Foreground
+    if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) {
+        throw 'Recovery left a semantic overlay'
+    }
+    @{
+        immediate_escape_no_move = $true
+        activation_repeat_visible = $true
+        unknown_key_down_delivered = $unknownDeliveredDown
+        unknown_key_up_delivered = $unknownDeliveredUp
+        injected_key_down_delivered = ($form.F12DownCount - $injectedDown)
+        injected_key_up_delivered = ($form.F12UpCount - $injectedUp)
+        stale_label_after_cancel_no_move = $true
+        fresh_exact_move = $true
+        click_count = $form.ClickCount
+    } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'interruption-result.json')
+
     # Measure actual visible 50-control presentation and exact verified
     # pointer movement. Every sample is a separate activation, never a retry.
     $workArea = [Windows.Forms.Screen]::FromHandle($form.Handle).WorkingArea

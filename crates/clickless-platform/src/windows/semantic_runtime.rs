@@ -100,7 +100,10 @@ impl Capture {
             }
             return None;
         }
-        if !allowed {
+        // A modifier chord must not resolve a label, including when the
+        // modifier was held before the hook observed its down event.
+        // Cancelling does not discard ownership of previously held keys.
+        if !allowed || (key.down && modifiers_held) {
             self.cancel();
         }
         if !key.down {
@@ -264,7 +267,7 @@ impl Runtime {
             return Some(false);
         };
         let modifiers = down
-            && key.vkCode == self.capture.activation
+            && (self.capture.active || key.vkCode == self.capture.activation)
             && [0x10, 0x11, 0x12, 0x5b, 0x5c]
                 .iter()
                 .any(|vk| unsafe { GetAsyncKeyState(*vk) } < 0);
@@ -706,15 +709,18 @@ impl Runtime {
         self.reap();
         if !allowed {
             self.capture.cancel();
-            if self.warm.is_some() {
+            if self.warm.is_some() || self.capture.cancelled {
                 self.stop();
             }
-        } else if self.session.is_none() && self.status_until.is_none() && !self.capture.active {
-            self.warm_worker()?;
+            return Ok(());
         }
+        // Cancellation wins over both worker warming and queued replies.
         if self.capture.cancelled {
             self.stop();
             return Ok(());
+        }
+        if self.session.is_none() && self.status_until.is_none() && !self.capture.active {
+            self.warm_worker()?;
         }
         if let Some(until) = self.status_until {
             if Instant::now() >= until {
@@ -891,6 +897,115 @@ mod tests {
             None
         );
         assert!(!capture.active);
+    }
+
+    #[test]
+    fn modifier_held_without_observed_down_cancels_before_label() {
+        let mut capture = Capture::new(ACTIVATION);
+        capture.key(key(ACTIVATION, true, false), true, true, false);
+        capture.key(key(ACTIVATION, false, false), true, true, false);
+        capture.queue.clear();
+        capture.ready = true;
+        assert_eq!(
+            capture.key(key(0x41, true, false), true, false, true),
+            None
+        );
+        assert!(capture.cancelled);
+        assert!(capture.queue.is_empty());
+        assert_eq!(
+            capture.key(key(0x41, false, false), false, false, false),
+            None
+        );
+        assert!(capture.owners.is_empty());
+    }
+
+    #[test]
+    fn unknown_key_cancels_and_keeps_held_captured_key_owned() {
+        let mut capture = Capture::new(ACTIVATION);
+        capture.key(key(ACTIVATION, true, false), true, true, false);
+        capture.queue.clear();
+        capture.ready = true;
+        assert_eq!(
+            capture.key(key(0x41, true, false), true, false, false),
+            Some(true)
+        );
+        assert_eq!(capture.queue.len(), 1);
+        assert_eq!(
+            capture.key(key(0x7b, true, false), true, false, false),
+            None
+        );
+        assert!(capture.cancelled);
+        assert!(capture.queue.is_empty());
+        assert_eq!(
+            capture.key(key(0x41, true, false), false, false, false),
+            Some(true)
+        );
+        assert_eq!(
+            capture.key(key(0x7b, false, false), false, false, false),
+            None
+        );
+        assert_eq!(
+            capture.key(key(0x41, false, false), false, false, false),
+            Some(true)
+        );
+        assert_eq!(
+            capture.key(key(ACTIVATION, false, false), false, false, false),
+            Some(true)
+        );
+        assert!(capture.owners.is_empty());
+        // Model the pump completing cancellation; a new activation is allowed.
+        capture.cancelled = false;
+        assert_eq!(
+            capture.key(key(ACTIVATION, true, false), true, true, false),
+            Some(true)
+        );
+        assert_eq!(capture.queue.pop_front(), Some(Intent::Activate));
+    }
+
+    #[test]
+    fn injected_release_does_not_clear_physical_ownership() {
+        let mut capture = Capture::new(ACTIVATION);
+        capture.key(key(ACTIVATION, true, false), true, true, false);
+        assert_eq!(
+            capture.key(key(ACTIVATION, false, true), true, false, false),
+            Some(false)
+        );
+        assert!(capture.cancelled);
+        assert!(!capture.owners.is_empty());
+        assert_eq!(
+            capture.key(key(ACTIVATION, false, false), false, false, false),
+            Some(true)
+        );
+        assert!(capture.owners.is_empty());
+    }
+
+    #[test]
+    fn ordinary_held_key_and_blocked_scope_prevent_activation() {
+        let mut capture = Capture::new(ACTIVATION);
+        capture.key(key(0x7b, true, false), true, true, false);
+        assert_eq!(
+            capture.key(key(ACTIVATION, true, false), true, true, false),
+            None
+        );
+        capture.key(key(0x7b, false, false), true, true, false);
+        // A repeated F8 cannot switch ownership after F12 is released.
+        assert_eq!(
+            capture.key(key(ACTIVATION, true, false), true, true, false),
+            None
+        );
+        capture.key(key(ACTIVATION, false, false), true, true, false);
+        assert!(capture.owners.is_empty());
+        assert_eq!(
+            capture.key(key(ACTIVATION, true, false), false, true, false),
+            None
+        );
+        capture.key(key(ACTIVATION, false, false), true, true, false);
+        assert!(!capture.active);
+        assert!(capture.queue.is_empty());
+        assert_eq!(
+            capture.key(key(ACTIVATION, true, false), true, true, false),
+            Some(true)
+        );
     }
 
     #[test]
