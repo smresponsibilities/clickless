@@ -231,7 +231,13 @@ try {
     $form.Activate()
     [void][SemanticOracle]::SetForegroundWindow($form.Handle)
     Until 'real fixture foreground' 3000 { [SemanticOracle]::GetForegroundWindow() -eq $form.Handle }
-    Pump 700
+    # Wait for the initial authenticated COM preparation, not a guessed delay.
+    # The timed discovery itself retains the original 500 ms deadline.
+    $readyLog = Join-Path $isolatedLocal 'clickless\clickless.log'
+    Until 'initial semantic worker prepared' 5000 {
+        (Test-Path -LiteralPath $readyLog) -and
+            (Select-String -LiteralPath $readyLog -SimpleMatch 'semantic fixture: worker prepared' -Quiet)
+    }
     $start = $form.PointToScreen((New-Object Drawing.Point(30, 35)))
     $center = $button.PointToScreen((New-Object Drawing.Point(100, 40)))
     # Independently query the fixture control before enabling the hook's

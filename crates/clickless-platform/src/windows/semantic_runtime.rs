@@ -1,4 +1,4 @@
-//! Opt-in move-only semantic runtime. The hook records bounded key intent;
+//! Opt-in semantic runtime (move-only by default). The hook records bounded key intent;
 //! worker IPC and layered-window presentation happen outside the callback.
 use super::hint_probe::daemon_scope::{DaemonScope, DaemonWatch};
 use super::hint_probe::transport::Worker;
@@ -617,6 +617,8 @@ impl Runtime {
         }
         self.epoch = self.epoch.checked_add(1).ok_or("Worker epoch exhausted")?;
         let epoch = self.epoch;
+        #[cfg(feature = "test-fixture-target")]
+        let report_ready = self.fixture_input.is_some();
         let executable = std::env::current_exe().map_err(|_| "Worker executable unavailable")?;
         let (discover, discover_rx) = sync_channel::<Discover>(1);
         let (commands, command_rx) = sync_channel::<Command>(1);
@@ -637,6 +639,10 @@ impl Runtime {
                         return;
                     }
                 };
+                #[cfg(feature = "test-fixture-target")]
+                if report_ready {
+                    crate::gui_error::log_event("semantic fixture: worker prepared");
+                }
                 let Ok(discovery) = discover_rx.recv_timeout(Duration::from_secs(60)) else {
                     return;
                 };
@@ -1263,16 +1269,18 @@ impl Runtime {
             return Ok(());
         }
         if let Some(session) = self.session.as_mut() {
-            if Instant::now() >= session.expires
-                || (session.scope.is_none() && Instant::now() >= session.discovery_until)
-                || session
-                    .verify_until
-                    .is_some_and(|until| Instant::now() >= until)
-                || session
-                    .search_until
-                    .is_some_and(|until| Instant::now() >= until)
-            {
-                return Err("Semantic session expired".into());
+            let now = Instant::now();
+            if now >= session.expires {
+                return Err("Semantic session lifetime expired".into());
+            }
+            if session.scope.is_none() && now >= session.discovery_until {
+                return Err("Semantic discovery deadline expired".into());
+            }
+            if session.verify_until.is_some_and(|until| now >= until) {
+                return Err("Semantic verification deadline expired".into());
+            }
+            if session.search_until.is_some_and(|until| now >= until) {
+                return Err("Semantic search deadline expired".into());
             }
             if session.last_check.elapsed() >= Duration::from_millis(100) {
                 self.watch.still_current(&session.local)?;

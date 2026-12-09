@@ -94,13 +94,24 @@ jobs:
           cargo test -p clickless-platform --locked --no-default-features --features semantic-hints --lib general_help_stays_inside_content_viewport
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p clickless-platform --locked --no-default-features --features semantic-hints --lib switching_settings_pages_resets_content_position
-      - name: Windows semantic hook interaction oracle
+      - name: Build Windows semantic interaction fixture
+        id: semantic-fixture-build
         shell: powershell
         run: |
           cargo build -p clickless --no-default-features --features semantic-hints,test-fixture-target --locked
           if ($LASTEXITCODE -ne 0) { throw 'Semantic fixture build failed' }
+      - name: Windows semantic hook interaction oracle
+        shell: powershell
+        run: |
           & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-interaction.ps1" -Executable "$env:GITHUB_WORKSPACE\target\debug\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence"
+      - name: Independent semantic name search and explicit click
+        if: ${{ !cancelled() && steps.semantic-fixture-build.outcome == 'success' }}
+        shell: powershell
+        run: |
           & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-interaction.ps1" -Executable "$env:GITHUB_WORKSPACE\target\debug\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence\parity-search-click" -ParityOnly
+      - name: Independent native nested scroll isolation
+        if: ${{ !cancelled() && steps.semantic-fixture-build.outcome == 'success' }}
+        run: cargo test -p clickless --no-default-features --features semantic-hints,test-fixture-target --locked --test semantic_worker native_nested_scroll_changes_only_selected_region -- --exact --show-output
       - name: Native hung-provider containment and recovery
         run: cargo test -p clickless --no-default-features --features semantic-hints,test-fixture-target --locked --test semantic_worker hung_wm_getobject_times_out_and_respawns_healthy_worker -- --exact --show-output
       - name: Edge semantic hook interaction oracle
