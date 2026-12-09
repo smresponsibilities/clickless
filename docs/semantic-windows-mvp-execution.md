@@ -106,3 +106,17 @@ Add optional top-level `semantic_hotkey = "F8"` or `"F9"` in TOML for the featur
 ### Candidate compile preflight repair
 
 Run 48290499802 passed core, native fixture and fmt but failed no-default all-target compile (job 148256572732) because gpui_sample references the feature-gated UI module. Declare its existing gpui-settings requirement in Cargo.toml. All-feature builds still compile the example; no-default all-target check remains mandatory. Same fix on PR #14. Re-certification pending.
+
+### Dec 9 exact evidence and containment follow-up
+
+Historical run [48286308038](https://github.com/smresponsibilities/clickless/actions/runs/48286308038) completed all six jobs. Windows job 148241864541 reports checkout merge SHA 3d29d917547ef49fc7beca5ff9d1c979d2f086f6. PR #14 head cfe5ec3e and candidate 30deae79 both passed staged core/fmt/native fixture/minimal runtime; full matrices still active at inspection ([PR run 48290993440](https://github.com/smresponsibilities/clickless/actions/runs/48290993440), [candidate run 48291035764](https://github.com/smresponsibilities/clickless/actions/runs/48291035764)). The previous E0433 in gpui_sample (job 148256572732) is resolved. Do not promote until the full candidate gates pass.
+
+| Windows job | Activation p50/p95/p99/max ms | Selection p50/p95/p99/max ms | Own hook p50/p95/p99/max us |
+|---|---|---|---|
+| 148241864541 historical | 250.050/286.423/309.924/309.924 | 31.139/43.753/43.818/43.818 | 1.2/13.9/21/65.6 |
+| 148266451085 PR merge b61436d8 | 393.487/431.731/439.188/439.188 | 31.374/40.883/41.662/41.662 | 5.2/11.8/18/62.4 |
+| 148258510145 candidate 30deae79 | 298.361/319.596/457.451/457.451 | 31.945/43.047/43.280/43.280 | 4.3/13.2/19.3/48.1 |
+
+Each job logged 20/20 dense attempts, zero fixture clicks and 1024 hook events (110 consumed, 914 passthrough). Candidate dense scans: 51 visited, one child fetch and 50 live point RPCs each; provider elapsed 218456–367247 us. Candidate native stress: 100/100, zero fixture clicks, 11 same-image child samples each one; handles 145→146, threads 3 in sampled windows, cumulative daemon CPU 421.875→1171.875 ms. Independent F12 down/up exact-count assertions passed by successful job completion; prior hook JSON not echoed to log. No continuous resource or physical key proof. Candidate divergence from PR head: merge base c602069b, four ahead and one behind; the GPUI example fix is independently present on both.
+
+Follow-up repairs: native fixture uses actual TOML F8 with the override unset, echoes aggregate hook JSON, checks delayed cursor/click/overlay invariants between transactions, verifies the same-image child's worker argument without printing authentication command lines, and observes bounded exit of the final identified worker after daemon termination. Keep all original deadlines, counts, gates and assertions. Candidate CI now shares the no-cancel protection used by the semantic PR. New checks are unverified until remote preflight and native execution. No local Rust/PowerShell/.NET toolchain or Windows desktop available; static text checks only. GUI settings, additional interruption matrix, production install and physical testing remain open.

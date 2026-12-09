@@ -13,7 +13,8 @@ New-Item -ItemType Directory -Path $Evidence -Force | Out-Null
 $fixtureDir = Join-Path $env:RUNNER_TEMP ('clickless-semantic-oracle-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $fixtureDir | Out-Null
 $config = Join-Path $fixtureDir 'config.toml'
-[IO.File]::WriteAllText($config, '')
+# Exercise persisted activation rather than the developer override.
+[IO.File]::WriteAllText($config, 'semantic_hotkey = "F8"')
 $nonce = [uint32](Get-Random -Minimum 1000000 -Maximum 2000000000)
 $form = $null
 $button = $null
@@ -210,7 +211,7 @@ try {
     $button = $form.AddButton('Test target')
     $button.SetBounds(120, 70, 200, 80)
     Pump 100
-    $env:CLICKLESS_SEMANTIC_HOTKEY = 'F8'
+    Remove-Item Env:CLICKLESS_SEMANTIC_HOTKEY -ErrorAction SilentlyContinue
     $env:CLICKLESS_SEMANTIC_TEST_INPUT = "$($form.Handle.ToInt64()):$nonce"
     $env:CLICKLESS_SETTINGS_UI = 'native'
     $env:LOCALAPPDATA = $isolatedLocal
@@ -594,6 +595,7 @@ try {
         throw 'Hook latency percentiles are inconsistent'
     }
     $hookResult | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'hook-metrics.json')
+    Get-Content -LiteralPath (Join-Path $Evidence 'hook-metrics.json')
     Write-Host $line
 
     # Separate resource stress phase; never include WMI enumeration in
@@ -607,6 +609,9 @@ try {
     $script:resourceStressActive = $true
     $resourceSamples = @()
     $resourceCompleted = 0
+    $daemonExitObserved = $false
+    $workerExitObserved = $false
+    $expectedCursor = $null
     $resourcePath = Join-Path $Evidence 'semantic-resource-stress.json'
     $workerName = [IO.Path]::GetFileName($Executable)
     function Get-ResourceSample([int]$iteration) {
@@ -614,7 +619,13 @@ try {
         if ($daemon.HasExited) { throw 'Daemon exited during resource stress' }
         $workers = @(Get-CimInstance -ClassName Win32_Process -Filter "ParentProcessId = $($daemon.Id)" |
             Where-Object { $_.Name -ieq $workerName })
-        if ($workers.Count -gt 1) { throw 'More than one semantic worker exists' }
+        if ($workers.Count -gt 1) { throw 'More than one same-image child exists' }
+        foreach ($worker in $workers) {
+            # Never log command lines: authentication arguments are private.
+            if ($worker.CommandLine -notmatch '(?:^|\s)--a11y-worker(?:\s|$)') {
+                throw 'Same-image child could not be identified as an accessibility worker'
+            }
+        }
         return [pscustomobject]@{
             iteration = $iteration
             daemon_handles = $daemon.HandleCount
@@ -623,6 +634,7 @@ try {
             daemon_private_bytes = $daemon.PrivateMemorySize64
             daemon_cpu_ms = $daemon.TotalProcessorTime.TotalMilliseconds
             worker_count = $workers.Count
+            worker_pid = $(if ($workers.Count -eq 1) { [int]$workers[0].ProcessId } else { $null })
         }
     }
     try {
@@ -630,6 +642,12 @@ try {
         for ($iteration = 1; $iteration -le 100; $iteration++) {
             Pump 800
             Assert-Foreground
+            if ($null -ne $expectedCursor) {
+                Assert-Cursor $expectedCursor.X $expectedCursor.Y
+                if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) {
+                    throw 'Semantic overlay reappeared after a completed transaction'
+                }
+            }
             if (-not [SemanticOracle]::SetCursorPos($start.X, $start.Y)) {
                 throw 'Cannot reset resource fixture cursor'
             }
@@ -643,12 +661,14 @@ try {
                     $point.X -eq $reported.X -and $point.Y -eq $reported.Y
                 }
                 Assert-Cursor $reported.X $reported.Y
+                $expectedCursor = $reported
             } else {
                 [SemanticOracle]::Key($form.Handle, 0x1b, $nonce)
                 Until "resource iteration $iteration cancelled" 1500 {
                     -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
                 }
                 Assert-Cursor $start.X $start.Y
+                $expectedCursor = $start
             }
             if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) {
                 throw 'Resource stress overlay survived completed transaction'
@@ -656,6 +676,10 @@ try {
             $resourceCompleted++
             if ($iteration % 10 -eq 0) {
                 Pump 800
+                Assert-Cursor $expectedCursor.X $expectedCursor.Y
+                if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) {
+                    throw 'Semantic overlay survived resource sampling delay'
+                }
                 $resourceSamples += Get-ResourceSample $iteration
             }
         }
@@ -668,13 +692,35 @@ try {
         if ($lateHandles -gt ($earlyHandles + 8)) {
             throw "Resource stress daemon handle count grew: $earlyHandles to $lateHandles"
         }
+        # Retain a live process handle before terminating the daemon.
+        $lastSample = $resourceSamples[-1]
+        if ($lastSample.worker_count -ne 1) {
+            throw 'No identified warm worker available for containment check'
+        }
+        $workerProcess = [Diagnostics.Process]::GetProcessById($lastSample.worker_pid)
+        try {
+            $null = $workerProcess.Handle
+            Stop-Process -Id $daemon.Id -Force
+            $daemonExitObserved = $daemon.WaitForExit(3000)
+            if (-not $daemonExitObserved) { throw 'Daemon did not exit after termination' }
+            $workerExitObserved = $workerProcess.WaitForExit(3000)
+            if (-not $workerExitObserved) { throw 'Observed worker survived daemon termination' }
+            Assert-Cursor $expectedCursor.X $expectedCursor.Y
+            if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) {
+                throw 'Semantic overlay survived daemon termination'
+            }
+        } finally {
+            $workerProcess.Dispose()
+        }
     } finally {
         @{
             planned = 100
             completed = $resourceCompleted
             click_count = $form.ClickCount
             handle_growth_budget = 8
-            scope = 'sampled daemon metrics and direct same-image child count, not continuous leak proof'
+            daemon_exit_observed = $daemonExitObserved
+            worker_exit_observed = $workerExitObserved
+            scope = 'sampled daemon metrics and identified direct worker count; final observed worker exit, not continuous leak proof'
             samples = $resourceSamples
         } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $resourcePath
         Get-Content -LiteralPath $resourcePath
