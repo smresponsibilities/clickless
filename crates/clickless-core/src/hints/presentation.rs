@@ -95,7 +95,11 @@ pub fn semantic_frame_with_click<'a>(
     click: bool,
 ) -> Result<SemanticFrame, &'static str> {
     let status = if click {
-        Some(if partial { "click / partial / esc" } else { "click / enter: move / esc" })
+        Some(if partial {
+            "click / partial / esc"
+        } else {
+            "click / enter: move / esc"
+        })
     } else {
         None
     };
@@ -200,7 +204,11 @@ pub fn semantic_frame_with_status<'a>(
 /// Query UI contains no selectable labels. Only bounded ASCII input from
 /// the explicit search mode is displayed, never provider names.
 pub fn query_frame(monitors: &[Rect], query: &str) -> Result<SemanticFrame, &'static str> {
-    if query.len() > 24 || !query.bytes().all(|b| b.is_ascii_alphanumeric() || b == b' ') {
+    if query.len() > 24
+        || !query
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b' ')
+    {
         return Err("Invalid semantic query");
     }
     let mut frame = semantic_frame(std::iter::empty(), monitors, false)?;
@@ -266,10 +274,15 @@ mod tests {
             }],
         )
         .unwrap();
-        let frame =
-            semantic_frame_with_click(session.visible(), &[monitor], false, true).unwrap();
+        let frame = semantic_frame_with_click(session.visible(), &[monitor], false, true).unwrap();
         assert!(frame.directly_visible(42));
-        assert!(frame.frame().cells.iter().any(|c| c.label == "click / enter: move / esc"));
+        assert!(
+            frame
+                .frame()
+                .cells
+                .iter()
+                .any(|c| c.label == "click / enter: move / esc")
+        );
     }
 
     #[test]

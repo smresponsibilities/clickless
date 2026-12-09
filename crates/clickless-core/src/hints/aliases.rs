@@ -94,23 +94,14 @@ mod tests {
             allocate(&[1, 2], &[(1, "a"), (1, "s")]),
             Err(AliasError::Conflict)
         );
-        assert_eq!(
-            allocate(&[1], &[(2, "a")]),
-            Err(AliasError::UnknownTarget)
-        );
-        assert_eq!(
-            allocate(&[1], &[(1, "X")]),
-            Err(AliasError::InvalidLabel)
-        );
+        assert_eq!(allocate(&[1], &[(2, "a")]), Err(AliasError::UnknownTarget));
+        assert_eq!(allocate(&[1], &[(1, "X")]), Err(AliasError::InvalidLabel));
     }
 
     #[test]
     fn full_capacity_and_exhaustion_are_explicit() {
         let ids: Vec<_> = (0..MAX_TARGETS as u64).collect();
         assert_eq!(allocate(&ids, &[]).unwrap().len(), MAX_TARGETS);
-        assert_eq!(
-            allocate(&ids, &[(0, "a")]),
-            Err(AliasError::Exhausted)
-        );
+        assert_eq!(allocate(&ids, &[(0, "a")]), Err(AliasError::Exhausted));
     }
 }

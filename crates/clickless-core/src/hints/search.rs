@@ -32,10 +32,7 @@ pub struct SearchMatch {
 /// Returns only target IDs and quality, never the input names. Unknown
 /// protection must be rejected by the provider before constructing an entry.
 /// Matching is Unicode lowercase, not locale-specific normalization.
-pub fn rank(
-    entries: &[(Candidate, &str)],
-    query: &str,
-) -> Result<Vec<SearchMatch>, SearchError> {
+pub fn rank(entries: &[(Candidate, &str)], query: &str) -> Result<Vec<SearchMatch>, SearchError> {
     if entries.len() > MAX_TARGETS {
         return Err(SearchError::TooMany);
     }

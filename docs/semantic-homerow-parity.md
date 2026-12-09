@@ -39,3 +39,7 @@ F6 in a ready semantic session initiates a distinct new generation that caches U
 ### Cross-mode and post-hover safety follow-up
 
 Click now performs two independent worker verifications under the same original 500ms deadline: PrepareClick retains the generation on first successful check, daemon moves only to that verified point, and final Verify consumes the generation after hover-induced UI changes. No click without exact second verification/current cursor, and repeated preparation fails. Search filtering regression proves hidden labels cannot select and original labels remain unchanged. Modal hook test covers F6/F7/arrow pass-through outside the session, explicit query chars and scroll directions, and balanced releases. Exact-head native execution remains pending. Scroll RPC is the sole explicitly authorized provider action; ordinary discovery/verify/search still do not invoke actions.
+
+### First integrated candidate CI
+
+PR run 48331171719 at 53616a2 passed core/workspace tests and Windows fixture preflight; rustfmt alone failed, blocking native runtime. Applied all 65 exact formatter hunks from job 148399827107 without changing feature logic. Native Windows action/search/scroll compilation and independent interaction evidence still outstanding.

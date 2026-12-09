@@ -93,18 +93,23 @@ pub fn worker_entry() -> Option<Result<(), String>> {
                     Ok(encode_snapshot(&snapshot))
                 })(),
                 Kind::Search => (|| {
-                    let (generation, query) = payload.split_at_checked(8)
+                    let (generation, query) = payload
+                        .split_at_checked(8)
                         .ok_or("Invalid semantic search")?;
                     let generation = u64::from_le_bytes(generation.try_into().unwrap());
-                    let query = std::str::from_utf8(query).map_err(|_| "Invalid semantic search")?;
+                    let query =
+                        std::str::from_utf8(query).map_err(|_| "Invalid semantic search")?;
                     let session = provider.as_ref().ok_or("Provider unavailable")?;
                     let ids = session.search(request.epoch, generation, query)?;
                     Ok(ids.into_iter().flat_map(u64::to_le_bytes).collect())
                 })(),
                 Kind::Scroll => (|| {
                     use clickless_core::hints::scroll::ScrollDirection;
-                    let (header, token) = payload.split_at_checked(9).ok_or("Invalid scroll request")?;
-                    let direction = ScrollDirection::decode(header[0]).ok_or("Invalid scroll direction")?;
+                    let (header, token) = payload
+                        .split_at_checked(9)
+                        .ok_or("Invalid scroll request")?;
+                    let direction =
+                        ScrollDirection::decode(header[0]).ok_or("Invalid scroll direction")?;
                     let deadline = u64::from_le_bytes(header[1..].try_into().unwrap());
                     let token = decode_token(token).map_err(|_| "Invalid scroll token")?;
                     if token.worker_epoch != request.epoch {
@@ -308,13 +313,18 @@ impl Worker {
         until: Instant,
     ) -> Result<DiscoverySnapshot, String> {
         let epoch = self.epoch;
-        self.transact(Kind::DiscoverScroll, &generation.to_le_bytes(), until, |bytes| {
-            let snapshot = decode_snapshot(bytes).map_err(|_| "Invalid scroll snapshot")?;
-            if snapshot.worker_epoch() != epoch || snapshot.generation() != generation {
-                return Err("Stale scroll discovery reply".into());
-            }
-            Ok(snapshot)
-        })
+        self.transact(
+            Kind::DiscoverScroll,
+            &generation.to_le_bytes(),
+            until,
+            |bytes| {
+                let snapshot = decode_snapshot(bytes).map_err(|_| "Invalid scroll snapshot")?;
+                if snapshot.worker_epoch() != epoch || snapshot.generation() != generation {
+                    return Err("Stale scroll discovery reply".into());
+                }
+                Ok(snapshot)
+            },
+        )
     }
 
     pub fn scroll(
@@ -324,7 +334,10 @@ impl Worker {
         until: Instant,
     ) -> Result<SelectionToken, String> {
         use windows_sys::Win32::System::SystemInformation::GetTickCount64;
-        let remaining = until.saturating_duration_since(Instant::now()).as_millis().min(500) as u64;
+        let remaining = until
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .min(500) as u64;
         if remaining == 0 {
             return Err("Semantic scroll deadline expired".into());
         }
@@ -347,7 +360,8 @@ impl Worker {
         query: &str,
         until: Instant,
     ) -> Result<Vec<u64>, String> {
-        if generation == 0 || query.trim().is_empty()
+        if generation == 0
+            || query.trim().is_empty()
             || query.len() > clickless_core::hints::search::MAX_QUERY_BYTES
         {
             return Err("Invalid semantic search".into());
@@ -358,7 +372,8 @@ impl Worker {
             if bytes.len() % 8 != 0 || bytes.len() / 8 > clickless_core::hints::MAX_TARGETS {
                 return Err("Invalid semantic search reply".into());
             }
-            let ids: Vec<_> = bytes.chunks_exact(8)
+            let ids: Vec<_> = bytes
+                .chunks_exact(8)
                 .map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap()))
                 .collect();
             let unique: std::collections::HashSet<_> = ids.iter().copied().collect();

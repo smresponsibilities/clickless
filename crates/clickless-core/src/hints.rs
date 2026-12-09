@@ -6,8 +6,8 @@ use std::collections::HashSet;
 // Bounded, UI-independent lifecycle for asynchronous discovery. A caller
 // owns the clock and invalidates scope on foreground, permission or display
 // changes. The native provider must still revalidate at dispatch time.
-pub mod allocator;
 pub mod aliases;
+pub mod allocator;
 pub mod geometry;
 pub mod key_ownership;
 pub mod lifecycle;
@@ -131,13 +131,14 @@ impl HintSession {
     }
 
     pub fn visible(&self) -> impl Iterator<Item = &Hint> {
-        self.hints
-            .iter()
-            .filter(move |h| {
-                self.active
-                    && h.label.starts_with(&self.prefix)
-                    && self.filtered.as_ref().is_none_or(|ids| ids.contains(&h.target.id))
-            })
+        self.hints.iter().filter(move |h| {
+            self.active
+                && h.label.starts_with(&self.prefix)
+                && self
+                    .filtered
+                    .as_ref()
+                    .is_none_or(|ids| ids.contains(&h.target.id))
+        })
     }
 
     /// Keep the immutable labels; a search can only narrow the current
@@ -148,7 +149,9 @@ impl HintSession {
         }
         let set: HashSet<_> = ids.iter().copied().collect();
         if set.len() != ids.len()
-            || !set.iter().all(|id| self.hints.iter().any(|h| h.target.id == *id))
+            || !set
+                .iter()
+                .all(|id| self.hints.iter().any(|h| h.target.id == *id))
         {
             return false;
         }
@@ -187,7 +190,10 @@ impl HintSession {
             .iter()
             .find(|h| {
                 h.label == self.prefix
-                    && self.filtered.as_ref().is_none_or(|ids| ids.contains(&h.target.id))
+                    && self
+                        .filtered
+                        .as_ref()
+                        .is_none_or(|ids| ids.contains(&h.target.id))
             })
             .map(|h| h.target);
         if let Some(target) = exact {
@@ -270,7 +276,13 @@ mod tests {
         assert!(!session.filter(&[1, 1]));
         assert!(!session.filter(&[99]));
         assert!(session.filter(&[2]));
-        assert_eq!(session.visible().map(|h| h.label.as_str()).collect::<Vec<_>>(), ["d"]);
+        assert_eq!(
+            session
+                .visible()
+                .map(|h| h.label.as_str())
+                .collect::<Vec<_>>(),
+            ["d"]
+        );
         assert_eq!(session.press('a', 7), Outcome::NoMatch);
         assert_eq!(session.press('s', 7), Outcome::NoMatch);
         assert_eq!(

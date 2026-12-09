@@ -9,10 +9,13 @@ use clickless_core::hints::Outcome;
 use clickless_core::hints::key_ownership::{KeyOwnership, Owner, PhysicalKeyId};
 use clickless_core::hints::lifecycle::{Controller, Request, Scope};
 use clickless_core::hints::presentation::{
-    SemanticFrame, SemanticStatus, query_frame, semantic_frame_with_click, semantic_frame_with_status, status_frame,
+    SemanticFrame, SemanticStatus, query_frame, semantic_frame_with_click,
+    semantic_frame_with_status, status_frame,
 };
-use clickless_core::hints::snapshot::{DiscoverySnapshot, PointOrigin, SelectionToken, SemanticRole};
 use clickless_core::hints::scroll::ScrollDirection;
+use clickless_core::hints::snapshot::{
+    DiscoverySnapshot, PointOrigin, SelectionToken, SemanticRole,
+};
 use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
 use std::thread::{self, JoinHandle};
@@ -173,7 +176,11 @@ impl Capture {
             && (key.vk == self.activation
                 || matches!(key.vk, ESC | BACKSPACE | ENTER | SEARCH | SCROLL)
                 || direction.is_some()
-                || if self.query_mode { query_char.is_some() } else { label(key.vk).is_some() });
+                || if self.query_mode {
+                    query_char.is_some()
+                } else {
+                    label(key.vk).is_some()
+                });
         let owner = if activation || semantic_key {
             Owner::Captured
         } else {
@@ -208,7 +215,11 @@ impl Capture {
             } else if key.vk == SEARCH {
                 Intent::StartSearch
             } else if key.vk == ENTER {
-                if self.query_mode { Intent::SubmitSearch } else { Intent::ToggleClick }
+                if self.query_mode {
+                    Intent::SubmitSearch
+                } else {
+                    Intent::ToggleClick
+                }
             } else if let Some(ch) = query_char {
                 Intent::QueryChar(ch)
             } else if let Some(letter) = label(key.vk) {
@@ -243,9 +254,20 @@ struct Verify {
 enum Command {
     Verify(Verify),
     PrepareClick(Verify),
-    DiscoverScroll { generation: u64, until: Instant },
-    Scroll { token: SelectionToken, direction: ScrollDirection, until: Instant },
-    Search { generation: u64, query: String, until: Instant },
+    DiscoverScroll {
+        generation: u64,
+        until: Instant,
+    },
+    Scroll {
+        token: SelectionToken,
+        direction: ScrollDirection,
+        until: Instant,
+    },
+    Search {
+        generation: u64,
+        query: String,
+        until: Instant,
+    },
 }
 
 enum Reply {
@@ -448,8 +470,7 @@ impl Runtime {
             injected,
         };
         let outcome = if self.status_until.is_some() {
-            self.capture
-                .key_during_status(hook_key, allowed, modifiers)
+            self.capture.key_during_status(hook_key, allowed, modifiers)
         } else {
             self.capture.key(
                 hook_key,
@@ -645,12 +666,20 @@ impl Runtime {
                                 break;
                             }
                         }
-                        Command::Scroll { token, direction, until } => {
+                        Command::Scroll {
+                            token,
+                            direction,
+                            until,
+                        } => {
                             let result = worker.scroll(token, direction, until);
                             let _ = reply_tx.send(Reply::Scrolled(result));
                             break;
                         }
-                        Command::Search { generation, query, until } => {
+                        Command::Search {
+                            generation,
+                            query,
+                            until,
+                        } => {
                             let result = worker.search(generation, &query, until);
                             let failed = result.is_err();
                             if reply_tx.send(Reply::Searched(result)).is_err() || failed {
@@ -769,12 +798,21 @@ impl Runtime {
         let session = self.session.as_ref().ok_or("No semantic session")?;
         let frame = if session.scroll_mode {
             semantic_frame_with_status(
-                self.controller.visible(), &monitors, snapshot.truncated(),
-                Some(session.scroll_direction.map_or("scroll / arrows then label", ScrollDirection::status)),
+                self.controller.visible(),
+                &monitors,
+                snapshot.truncated(),
+                Some(
+                    session
+                        .scroll_direction
+                        .map_or("scroll / arrows then label", ScrollDirection::status),
+                ),
             )?
         } else {
             semantic_frame_with_click(
-                self.controller.visible(), &monitors, snapshot.truncated(), session.click_armed,
+                self.controller.visible(),
+                &monitors,
+                snapshot.truncated(),
+                session.click_armed,
             )?
         };
         self.show(&frame)?;
@@ -799,8 +837,10 @@ impl Runtime {
             if session.query.is_some() {
                 return Err("Finish search before scrolling".into());
             }
-            let request = self.controller.begin(session.local.controller_scope(self.epoch),
-                now, 500, 10_000).map_err(|_| "Cannot begin scroll generation")?;
+            let request = self
+                .controller
+                .begin(session.local.controller_scope(self.epoch), now, 500, 10_000)
+                .map_err(|_| "Cannot begin scroll generation")?;
             session.request = request;
             session.scope = None;
             session.presentation = None;
@@ -811,7 +851,12 @@ impl Runtime {
             self.capture.ready = false;
             let until = Instant::now() + IPC_BUDGET;
             session.discovery_until = until;
-            session.commands.try_send(Command::DiscoverScroll { generation: request.generation(), until })
+            session
+                .commands
+                .try_send(Command::DiscoverScroll {
+                    generation: request.generation(),
+                    until,
+                })
                 .map_err(|_| "Semantic scroll discovery unavailable".to_string())?;
             let frame = status_frame(&session.local.monitor_rects(), SemanticStatus::Scanning)?;
             self.show(&frame)?;
@@ -827,7 +872,10 @@ impl Runtime {
         if session.scroll_mode && matches!(intent, Intent::StartSearch | Intent::ToggleClick) {
             return Err("Scroll mode cannot search or click".into());
         }
-        if session.scroll_mode && session.scroll_direction.is_none() && matches!(intent, Intent::Letter(_)) {
+        if session.scroll_mode
+            && session.scroll_direction.is_none()
+            && matches!(intent, Intent::Letter(_))
+        {
             return Err("Choose scroll direction before selecting a region".into());
         }
         if intent == Intent::StartSearch {
@@ -841,7 +889,9 @@ impl Runtime {
         if let Some(query) = session.query.as_mut() {
             match intent {
                 Intent::QueryChar(ch) if query.len() < MAX_QUERY => query.push(ch),
-                Intent::Backspace => { query.pop(); }
+                Intent::Backspace => {
+                    query.pop();
+                }
                 Intent::SubmitSearch if !query.trim().is_empty() => {
                     let query = session.query.take().ok_or("Search unavailable")?;
                     self.capture.query_mode = false;
@@ -849,11 +899,14 @@ impl Runtime {
                     session.presentation = None;
                     let until = Instant::now() + IPC_BUDGET;
                     session.search_until = Some(until);
-                    session.commands.try_send(Command::Search {
-                        generation: session.request.generation(),
-                        query,
-                        until,
-                    }).map_err(|_| "Semantic search unavailable".to_string())?;
+                    session
+                        .commands
+                        .try_send(Command::Search {
+                            generation: session.request.generation(),
+                            query,
+                            until,
+                        })
+                        .map_err(|_| "Semantic search unavailable".to_string())?;
                     return Ok(());
                 }
                 Intent::QueryChar(_) | Intent::SubmitSearch => return Ok(()),
@@ -871,8 +924,11 @@ impl Runtime {
                 session.click_armed = !session.click_armed;
                 return self.redraw();
             }
-            Intent::StartSearch | Intent::QueryChar(_) | Intent::SubmitSearch
-            | Intent::StartScroll | Intent::ScrollDirection(_) => {
+            Intent::StartSearch
+            | Intent::QueryChar(_)
+            | Intent::SubmitSearch
+            | Intent::StartScroll
+            | Intent::ScrollDirection(_) => {
                 return Err("Unexpected semantic query intent".into());
             }
         };
@@ -916,7 +972,9 @@ impl Runtime {
                 } else {
                     Command::Verify(Verify { token, until })
                 };
-                session.commands.try_send(command)
+                session
+                    .commands
+                    .try_send(command)
                     .map_err(|_| "Semantic verification unavailable".to_string())?;
                 #[cfg(feature = "test-fixture-target")]
                 if session.fixture_fault == Some(FixtureFault::HoldVerification) {
@@ -938,11 +996,19 @@ impl Runtime {
     ) -> Result<(), String> {
         let session = self.session.as_mut().ok_or("No semantic session")?;
         if let Reply::Searched(result) = reply {
-            let until = session.search_until.take().ok_or("Unexpected search reply")?;
-            if !self.capture.active || self.capture.cancelled || self.capture.ready
-                || !self.capture.queue.is_empty() || session.presentation.is_some()
-                || session.query.is_some() || session.verify_until.is_some()
-                || Instant::now() >= until || Instant::now() >= session.expires
+            let until = session
+                .search_until
+                .take()
+                .ok_or("Unexpected search reply")?;
+            if !self.capture.active
+                || self.capture.cancelled
+                || self.capture.ready
+                || !self.capture.queue.is_empty()
+                || session.presentation.is_some()
+                || session.query.is_some()
+                || session.verify_until.is_some()
+                || Instant::now() >= until
+                || Instant::now() >= session.expires
             {
                 return Err("Semantic search reply expired".into());
             }
@@ -951,10 +1017,14 @@ impl Runtime {
             let ids = result?;
             // The provider may retain candidates omitted from the daemon's
             // filtered snapshot. Never add an unknown result to this session.
-            let snapshot = self.controller.snapshot().ok_or("Semantic snapshot missing")?;
-            let ids: Vec<_> = ids.into_iter().filter(|id| {
-                snapshot.candidates().iter().any(|c| c.target.id == *id)
-            }).collect();
+            let snapshot = self
+                .controller
+                .snapshot()
+                .ok_or("Semantic snapshot missing")?;
+            let ids: Vec<_> = ids
+                .into_iter()
+                .filter(|id| snapshot.candidates().iter().any(|c| c.target.id == *id))
+                .collect();
             if !self.controller.filter(&ids, scope, millis(clock)) {
                 return Err("Semantic search scope changed".into());
             }
@@ -1000,9 +1070,11 @@ impl Runtime {
                     .copied()
                     .filter(|c| {
                         if session.scroll_mode {
-                            c.role == SemanticRole::Other && c.point_origin == PointOrigin::InferredCenter
+                            c.role == SemanticRole::Other
+                                && c.point_origin == PointOrigin::InferredCenter
                         } else {
-                            c.point_origin == PointOrigin::ProviderPoint && c.role != SemanticRole::Other
+                            c.point_origin == PointOrigin::ProviderPoint
+                                && c.role != SemanticRole::Other
                         }
                     })
                     .collect();
@@ -1052,8 +1124,12 @@ impl Runtime {
                 }
                 let observed = result?;
                 let scope = session.scope.ok_or("Semantic scope missing")?;
-                let requested = self.controller.selection().ok_or("Selection token missing")?;
-                self.controller.take_verified(requested, scope, millis(clock), Some(observed))
+                let requested = self
+                    .controller
+                    .selection()
+                    .ok_or("Selection token missing")?;
+                self.controller
+                    .take_verified(requested, scope, millis(clock), Some(observed))
                     .ok_or("Native scroll receipt did not match")?;
                 // The provider has already accepted the one explicit scroll.
                 // Do not move/click, retry, or infer that late cancellation
@@ -1066,7 +1142,10 @@ impl Runtime {
                     return Err("Unexpected click preparation".into());
                 }
                 let observed = result?;
-                let token = self.controller.selection().ok_or("Selection token missing")?;
+                let token = self
+                    .controller
+                    .selection()
+                    .ok_or("Selection token missing")?;
                 if observed != token {
                     return Err("Click preparation did not match selection".into());
                 }
@@ -1083,7 +1162,9 @@ impl Runtime {
                 self.watch.still_current(&session.local)?;
                 session.click_positioned = true;
                 // Same original deadline; a second UIA check after hover.
-                session.commands.try_send(Command::Verify(Verify { token, until }))
+                session
+                    .commands
+                    .try_send(Command::Verify(Verify { token, until }))
                     .map_err(|_| "Post-move click verification unavailable".to_string())?;
                 Ok(())
             }
@@ -1187,7 +1268,9 @@ impl Runtime {
                 || session
                     .verify_until
                     .is_some_and(|until| Instant::now() >= until)
-                || session.search_until.is_some_and(|until| Instant::now() >= until)
+                || session
+                    .search_until
+                    .is_some_and(|until| Instant::now() >= until)
             {
                 return Err("Semantic session expired".into());
             }
@@ -1497,18 +1580,30 @@ mod tests {
         capture.key(key(ACTIVATION, false, false), true, false, false);
         capture.queue.clear();
         capture.ready = true;
-        assert_eq!(capture.key(key(SEARCH, true, false), true, false, false), Some(true));
+        assert_eq!(
+            capture.key(key(SEARCH, true, false), true, false, false),
+            Some(true)
+        );
         capture.key(key(SEARCH, false, false), true, false, false);
         assert_eq!(capture.queue.pop_front(), Some(Intent::StartSearch));
         capture.query_mode = true;
-        assert_eq!(capture.key(key(0x5a, true, false), true, false, false), Some(true));
+        assert_eq!(
+            capture.key(key(0x5a, true, false), true, false, false),
+            Some(true)
+        );
         capture.key(key(0x5a, false, false), true, false, false);
         assert_eq!(capture.queue.pop_front(), Some(Intent::QueryChar('z')));
         capture.query_mode = false;
         capture.scroll_mode = true;
-        assert_eq!(capture.key(key(0x28, true, false), true, false, false), Some(true));
+        assert_eq!(
+            capture.key(key(0x28, true, false), true, false, false),
+            Some(true)
+        );
         capture.key(key(0x28, false, false), true, false, false);
-        assert_eq!(capture.queue.pop_front(), Some(Intent::ScrollDirection(ScrollDirection::Down)));
+        assert_eq!(
+            capture.queue.pop_front(),
+            Some(Intent::ScrollDirection(ScrollDirection::Down))
+        );
         assert!(capture.owners.is_empty());
     }
 
