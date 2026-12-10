@@ -1,0 +1,233 @@
+name: Chocolatey and Binstall acceptance
+
+on:
+  pull_request:
+    paths:
+      - 'packaging/chocolatey/**'
+      - 'crates/clickless-cli/Cargo.toml'
+      - 'scripts/verify_installed_prebuilt.py'
+      - '.github/workflows/prebuilt-package-acceptance.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  VERSION: '0.1.3'
+
+jobs:
+  binstall:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            kind: windows
+            target: x86_64-pc-windows-msvc
+            archive: cargo-binstall-x86_64-pc-windows-msvc.zip
+            sha: 31ac80fa69a258bf7b763693af63273f2b5beb8b836427649f75b5d4a6b30a95
+            asset: Clickless-windows-x64.zip
+            format: zip
+          - os: ubuntu-24.04
+            kind: linux
+            target: x86_64-unknown-linux-gnu
+            archive: cargo-binstall-x86_64-unknown-linux-musl.tgz
+            sha: c8e8f2b51819b8b58603d38419898a610b9e571182a3344afe5e728004c62609
+            asset: Clickless-linux-x64.tar.gz
+            format: tgz
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check package manifest metadata for future publication
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          ASSET: ${{ matrix.asset }}
+          FORMAT: ${{ matrix.format }}
+        run: |
+          python - <<'PY'
+          import os, tomllib
+          from pathlib import Path
+          m = tomllib.loads(Path("crates/clickless-cli/Cargo.toml").read_text())
+          o = m["package"]["metadata"]["binstall"]["overrides"][os.environ["TARGET"]]
+          assert o["pkg-url"] == "{ repo }/releases/download/v{ version }/" + os.environ["ASSET"]
+          assert o["pkg-fmt"] == os.environ["FORMAT"]
+          assert o["bin-dir"] == ("{ bin }{ binary-ext }" if os.environ["FORMAT"] == "zip" else "{ bin }")
+          PY
+      - name: Fetch and verify pinned Cargo Binstall tool
+        shell: bash
+        env:
+          ARCHIVE: ${{ matrix.archive }}
+          SHA: ${{ matrix.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/binstall-tool" "$RUNNER_TEMP/binstall-evidence"
+          curl --fail --location --retry 3 "https://github.com/cargo-bins/cargo-binstall/releases/download/v1.29.0/$ARCHIVE" -o "$RUNNER_TEMP/$ARCHIVE"
+          python - "$RUNNER_TEMP/$ARCHIVE" "$SHA" <<'PY'
+          import hashlib, sys
+          from pathlib import Path
+          assert hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest() == sys.argv[2]
+          PY
+          printf "Verified pinned tool archive %s SHA256 %s\n" "$ARCHIVE" "$SHA" > "$RUNNER_TEMP/binstall-evidence/tool-archive.txt"
+          if [[ "$ARCHIVE" == *.zip ]]; then
+            python -m zipfile -e "$RUNNER_TEMP/$ARCHIVE" "$RUNNER_TEMP/binstall-tool"
+          else
+            tar -xzf "$RUNNER_TEMP/$ARCHIVE" -C "$RUNNER_TEMP/binstall-tool"
+          fi
+          find "$RUNNER_TEMP/binstall-tool" -type f
+      - name: Install actual published prebuilt binaries without source fallback
+        shell: bash
+        id: installed
+        env:
+          TARGET: ${{ matrix.target }}
+          ASSET: ${{ matrix.asset }}
+          FORMAT: ${{ matrix.format }}
+          KIND: ${{ matrix.kind }}
+        run: |
+          set -euo pipefail
+          suffix=""
+          if [ "$KIND" = windows ]; then suffix=.exe; fi
+          tool="$(find "$RUNNER_TEMP/binstall-tool" -type f -name "cargo-binstall$suffix")"
+          test -f "$tool"
+          evidence="$RUNNER_TEMP/binstall-evidence"
+          "$tool" --help > "$evidence/tool-help.txt"
+          for option in --targets --root --pkg-url --pkg-fmt --bin-dir --strategies --dry-run --no-confirm; do
+            grep -q -- "$option" "$evidence/tool-help.txt"
+          done
+          root="$RUNNER_TEMP/binstall-root"
+          test ! -e "$root"
+          args=(--no-confirm --disable-telemetry --no-discover-github-token --strategies crate-meta-data --maximum-resolution-timeout 90 --targets "$TARGET" --root "$root" --pkg-url "https://github.com/smresponsibilities/clickless/releases/download/v{ version }/$ASSET" --pkg-fmt "$FORMAT" --bin-dir '{ bin }{ binary-ext }')
+          "$tool" "${args[@]}" --dry-run "clickless@$VERSION" 2>&1 | tee "$evidence/dry-run.log"
+          for name in clickless clicklessctl clickless-settings; do
+            test ! -e "$root/bin/$name$suffix"
+          done
+          "$tool" "${args[@]}" "clickless@$VERSION" 2>&1 | tee "$evidence/install.log"
+          echo 'ok=true' >> "$GITHUB_OUTPUT"
+          python scripts/verify_installed_prebuilt.py "$VERSION" "$KIND" "$root/bin" | tee "$evidence/hashes.json"
+      - name: Linux runtime and desktop prerequisites
+        if: runner.os == 'Linux'
+        run: bash scripts/install_ci_linux_desktop_deps.sh
+      - name: Windows runtime prerequisite
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $p = Join-Path $env:RUNNER_TEMP 'WindowsAppRuntimeInstall-x64.exe'
+          Invoke-WebRequest 'https://aka.ms/windowsappsdk/2.7/2.7.0/windowsappruntimeinstall-x64.exe' -OutFile $p
+          if ((Get-FileHash -LiteralPath $p).Hash -ne 'ed1ac8aa9497473389a288017c7fc352c382ba8df6c08f36ddb5815bff283b2a') { throw 'Runtime hash mismatch' }
+          $signature = Get-AuthenticodeSignature -LiteralPath $p
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'Microsoft Corporation') { throw 'Runtime signature invalid' }
+          $result = Start-Process -FilePath $p -ArgumentList '--quiet' -Wait -PassThru
+          if ($result.ExitCode -ne 0) { throw 'Runtime install failed' }
+      - name: Verify installed version after native prerequisites
+        shell: bash
+        env:
+          KIND: ${{ matrix.kind }}
+        run: |
+          set -euo pipefail
+          suffix=""
+          if [ "$KIND" = windows ]; then suffix=.exe; fi
+          ctl="$RUNNER_TEMP/binstall-root/bin/clicklessctl$suffix"
+          test "$("$ctl" --version | tr -d '\r')" = "clickless $VERSION"
+          "$ctl" --help > "$RUNNER_TEMP/binstall-evidence/clickless-help.txt"
+      - name: Linux installed desktop
+        if: runner.os == 'Linux'
+        run: bash scripts/ci_package_linux_desktop.sh "$RUNNER_TEMP/binstall-root/bin" "$RUNNER_TEMP/binstall-evidence"
+      - name: Windows installed desktop
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          & ./scripts/capture_windows_desktop.ps1 -App clickless -InstallDir "$env:RUNNER_TEMP/binstall-root/bin" -OutputDir "$env:RUNNER_TEMP/binstall-evidence"
+      - name: Remove tracked prebuilt installation
+        if: always() && steps.installed.outputs.ok == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/binstall-root"
+          cargo uninstall clickless --root "$root" 2>&1 | tee "$RUNNER_TEMP/binstall-evidence/uninstall.log"
+          for name in clickless clicklessctl clickless-settings; do
+            test ! -e "$root/bin/$name" && test ! -e "$root/bin/$name.exe"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: binstall-${{ matrix.kind }}-evidence
+          path: ${{ runner.temp }}/binstall-evidence
+          if-no-files-found: error
+
+  chocolatey:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Pack and validate PowerShell syntax
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $evidence = Join-Path $env:RUNNER_TEMP 'chocolatey-evidence'
+          $out = Join-Path $env:RUNNER_TEMP 'chocolatey-packages'
+          New-Item -ItemType Directory -Force -Path $evidence,$out | Out-Null
+          foreach ($file in Get-ChildItem packaging/chocolatey/tools/*.ps1) {
+            $tokens = $null; $errors = $null
+            $null = [System.Management.Automation.Language.Parser]::ParseFile($file.FullName,[ref]$tokens,[ref]$errors)
+            if ($errors.Count) { throw ($errors | Out-String) }
+          }
+          choco pack packaging/chocolatey/clickless.nuspec --outputdirectory "$out"
+          if ($LASTEXITCODE -ne 0) { throw 'Chocolatey pack failed' }
+          if (!(Test-Path "$out/clickless.0.1.3.nupkg")) { throw 'Missing expected package' }
+      - name: Install candidate with real dependencies
+        id: installed
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'chocolatey-packages'
+          $evidence = Join-Path $env:RUNNER_TEMP 'chocolatey-evidence'
+          choco install clickless --version 0.1.3 --source "$out;https://community.chocolatey.org/api/v2/" --yes --no-progress --limit-output | Tee-Object -FilePath "$evidence/install.log"
+          if ($LASTEXITCODE -ne 0) { throw "Chocolatey install failed: $LASTEXITCODE" }
+          'ok=true' >> $env:GITHUB_OUTPUT
+      - name: Verify installed archive bytes, shims and native desktop
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:ChocolateyInstall 'lib/clickless/tools'
+          $evidence = Join-Path $env:RUNNER_TEMP 'chocolatey-evidence'
+          python scripts/verify_installed_prebuilt.py 0.1.3 windows "$dir" | Tee-Object -FilePath "$evidence/hashes.json"
+          if ($LASTEXITCODE -ne 0) { throw 'Installed hash mismatch' }
+          foreach ($name in @('clickless','clicklessctl','clickless-settings')) {
+            if (!(Test-Path (Join-Path $env:ChocolateyInstall "bin/$name.exe"))) { throw "Missing shim: $name" }
+          }
+          & ./scripts/capture_windows_desktop.ps1 -App clickless -InstallDir $dir -OutputDir $evidence
+      - name: Uninstall and verify package and shims removed
+        if: always() && steps.installed.outputs.ok == 'true'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $evidence = Join-Path $env:RUNNER_TEMP 'chocolatey-evidence'
+          choco uninstall clickless --yes --no-progress | Tee-Object -FilePath "$evidence/uninstall.log"
+          if ($LASTEXITCODE -ne 0) { throw "Chocolatey uninstall failed: $LASTEXITCODE" }
+          foreach ($name in @('clickless','clicklessctl','clickless-settings')) {
+            if ((Test-Path (Join-Path $env:ChocolateyInstall "lib/clickless/tools/$name.exe")) -or (Test-Path (Join-Path $env:ChocolateyInstall "bin/$name.exe"))) { throw "Leftover installed $name" }
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: chocolatey-local-evidence
+          path: ${{ runner.temp }}/chocolatey-evidence
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chocolatey-candidate
+          path: ${{ runner.temp }}/chocolatey-packages/clickless.0.1.3.nupkg
+          if-no-files-found: error
