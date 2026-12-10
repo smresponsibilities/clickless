@@ -75,8 +75,9 @@ jobs:
           from pathlib import Path
           assert hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest() == sys.argv[2]
           PY
+          printf "Verified pinned tool archive %s SHA256 %s\n" "$ARCHIVE" "$SHA" > "$RUNNER_TEMP/binstall-evidence/tool-archive.txt"
           if [[ "$ARCHIVE" == *.zip ]]; then
-            unzip -q "$RUNNER_TEMP/$ARCHIVE" -d "$RUNNER_TEMP/binstall-tool"
+            python -m zipfile -e "$RUNNER_TEMP/$ARCHIVE" "$RUNNER_TEMP/binstall-tool"
           else
             tar -xzf "$RUNNER_TEMP/$ARCHIVE" -C "$RUNNER_TEMP/binstall-tool"
           fi
