@@ -58,7 +58,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           exit 0
   published-release:
-    if: github.event_name != 'pull_request' && (github.event_name != 'release' || !github.event.release.prerelease)
+    # First-party packaging PRs must exercise the real public bytes as well as fixtures.
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (github.event_name != 'release' || !github.event.release.prerelease)
     needs: tests
     runs-on: windows-latest
     timeout-minutes: 20
@@ -79,7 +80,10 @@ jobs:
             $tags = gh api --paginate 'repos/smresponsibilities/clickless/releases?per_page=100' --jq '.[] | select(.draft == false and .prerelease == false and .published_at != null) | .tag_name'
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $latest = @($tags | Where-Object { $_ -match '^v\d+\.\d+\.\d+$' } | Sort-Object { [version]($_.Substring(1)) } -Descending | Select-Object -First 1)
-            if ($latest.Count -eq 0) { Write-Host 'No published stable release; nothing to package'; exit 0 }
+            if ($latest.Count -eq 0) {
+              if ($env:GITHUB_EVENT_NAME -eq 'pull_request') { throw 'No public stable release for packaging PR acceptance' }
+              Write-Host 'No published stable release; nothing to package'; exit 0
+            }
             $version = $latest[0].Substring(1)
           }
           if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid stable version' }
@@ -118,19 +122,63 @@ jobs:
           New-Item -ItemType Directory -Force -Path $evidence | Out-Null
           winget settings --enable LocalManifestFiles
           if ($LASTEXITCODE -ne 0) { throw 'Local manifest setting failed' }
-          winget install --manifest "winget-out/manifests/s/smresponsibilities/clickless/$env:VERSION" --scope user --silent --accept-package-agreements --accept-source-agreements --disable-interactivity
-          if ($LASTEXITCODE -ne 0) { throw "WinGet install failed: $LASTEXITCODE" }
+          # --scope is a hard requirement inherited by dependencies. Let WinGet
+          # prefer user scope while permitting the elevated Windows App Runtime.
+          # Never skip dependencies or preinstall the runtime to hide resolution failures.
+          $roots = @(
+            (Join-Path $env:LOCALAPPDATA 'Microsoft/WinGet/Packages'),
+            (Join-Path $env:ProgramFiles 'WinGet/Packages')
+          )
+          function Find-ClicklessDirectories {
+            foreach ($root in $roots) {
+              if (Test-Path -LiteralPath $root -PathType Container) {
+                Get-ChildItem -LiteralPath $root -Directory | Where-Object { $_.Name -like 'smresponsibilities.clickless*' }
+              }
+            }
+          }
+          if (@(Find-ClicklessDirectories).Count -ne 0) { throw 'Expected clean Clickless installation state' }
+          $didInstall = $false
           try {
-            $root = Join-Path $env:LOCALAPPDATA 'Microsoft/WinGet/Packages'
-            $dirs = @(Get-ChildItem -LiteralPath $root -Directory | Where-Object { $_.Name -like 'smresponsibilities.clickless*' })
+            winget install --manifest "winget-out/manifests/s/smresponsibilities/clickless/$env:VERSION" --dependency-source winget --silent --accept-package-agreements --accept-source-agreements --disable-interactivity --verbose-logs
+            if ($LASTEXITCODE -ne 0) { throw "WinGet install failed: $LASTEXITCODE" }
+            $didInstall = $true
+            $dirs = @(Find-ClicklessDirectories)
+            if ($dirs.Count -ne 1) { throw 'Expected exactly one portable package directory' }
             $installed = @($dirs | ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Recurse -File -Filter clickless.exe })
-            if ($installed.Count -ne 1) { throw "Expected exactly one installed Clickless executable" }
+            if ($installed.Count -ne 1) { throw 'Expected exactly one installed Clickless executable' }
             $dir = $installed[0].DirectoryName
+            $reference = Join-Path $env:RUNNER_TEMP 'clickless-winget-reference'
+            Expand-Archive -LiteralPath 'winget-out/Clickless-windows-x64.zip' -DestinationPath $reference
+            $hashes = foreach ($name in @('clickless.exe','clicklessctl.exe','clickless-settings.exe')) {
+              $binary = Join-Path $dir $name
+              if (!(Test-Path -LiteralPath $binary -PathType Leaf)) { throw "Missing installed $name" }
+              $hash = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash
+              if ($hash -ne (Get-FileHash -LiteralPath (Join-Path $reference $name) -Algorithm SHA256).Hash) { throw "Installed binary mismatch: $name" }
+              [pscustomobject]@{ name = $name; sha256 = $hash }
+            }
+            $actual = (& (Join-Path $dir 'clicklessctl.exe') --version | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0 -or $actual -ne "clickless $env:VERSION") { throw "Unexpected installed version: $actual" }
+            $runtime = @(Get-AppxPackage -Name 'Microsoft.WindowsAppRuntime.2*' | Select-Object Name,Version,Architecture,PackageFamilyName)
+            if ($runtime.Count -eq 0) { throw 'Windows App Runtime 2 package not registered for the current user' }
+            $scope = if ($dirs[0].FullName.StartsWith($roots[0], [System.StringComparison]::OrdinalIgnoreCase)) { 'user' } else { 'machine' }
+            [pscustomobject]@{ version = $actual; scope = $scope; path = $dir; hashes = @($hashes); runtime = $runtime } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $evidence 'installed-package.json')
             & ./scripts/capture_windows_desktop.ps1 -App clickless -InstallDir $dir -OutputDir $evidence
           } finally {
-            winget uninstall --id smresponsibilities.clickless --exact --scope user --disable-interactivity --silent
-            if ($LASTEXITCODE -ne 0) { throw "WinGet uninstall failed: $LASTEXITCODE" }
-            if ($dir -and (Test-Path (Join-Path $dir 'clickless.exe'))) { throw 'Installed executable remains after removal' }
+            try {
+              if ($didInstall) {
+                # This package was installed from a local manifest, not the catalog.
+                # Resolve it against the same local manifest, not the winget source.
+                winget uninstall --manifest "winget-out/manifests/s/smresponsibilities/clickless/$env:VERSION" --accept-source-agreements --disable-interactivity --silent --verbose-logs
+                if ($LASTEXITCODE -ne 0) { throw "WinGet uninstall failed: $LASTEXITCODE" }
+                if (@(Find-ClicklessDirectories | ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Recurse -File -Filter clickless.exe }).Count -ne 0) { throw 'Installed executable remains after removal' }
+                'Uninstalled and executable absent' | Set-Content -LiteralPath (Join-Path $evidence 'uninstall.txt')
+              }
+            } finally {
+              $logs = Join-Path $env:LOCALAPPDATA 'Packages/Microsoft.DesktopAppInstaller_8wekyb3d8bbwe/LocalState/DiagOutputDir'
+              if (Test-Path -LiteralPath $logs -PathType Container) {
+                Copy-Item -LiteralPath $logs -Destination (Join-Path $evidence 'winget-logs') -Recurse -Force
+              }
+            }
           }
       - uses: actions/upload-artifact@v4
         if: always() && steps.release.outputs.version != ''
