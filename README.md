@@ -22,6 +22,7 @@ A keyboard-driven pointer controller written in Rust. Navigate screen coordinate
   - [Low-Level System Hooks & Event Flow](#low-level-system-hooks--event-flow)
 - [Architecture & Crate Structure](#architecture--crate-structure)
 - [Getting Started](#getting-started)
+  - [Install a released binary](#install-a-released-binary)
   - [Prerequisites](#prerequisites)
   - [Compilation & Building](#compilation--building)
 - [Usage](#usage)
@@ -115,6 +116,52 @@ OS-specific code stays in `clickless-platform`. Core and configuration remain pl
 ---
 
 ## Getting Started
+
+### Install a released binary
+
+[Download Clickless v0.1.3](https://github.com/smresponsibilities/clickless/releases/tag/v0.1.3). The release includes Windows x64, a universal macOS app, Linux x64, Ubuntu 24.04 amd64 DEB, and SHA-256 checksums. Verify the archive against the release checksum before running it.
+
+**Windows (Scoop)**
+
+```powershell
+scoop bucket add smresponsibilities https://github.com/smresponsibilities/scoop-bucket
+scoop install smresponsibilities/clickless
+clicklessctl --version
+```
+
+Install the Microsoft Visual C++ x64 Redistributable and [Windows App Runtime 2](https://aka.ms/windowsappsdk/2.0/latest/windowsappruntimeinstall-x64.exe) from Microsoft if missing. The Scoop package documents these prerequisites; it does not automatically install them.
+
+**macOS (personal Homebrew tap)**
+
+```bash
+brew tap smresponsibilities/tap
+brew install --cask smresponsibilities/tap/clickless
+clicklessctl --version
+```
+
+The macOS app is ad-hoc signed, not notarized. Grant Accessibility permission only if you trust the downloaded application. macOS support remains experimental.
+
+**Linux x86_64 (personal Homebrew tap)**
+
+```bash
+brew tap smresponsibilities/tap
+brew install smresponsibilities/tap/clickless-linux
+clicklessctl --version
+```
+
+Requires a compatible X11 session, system libraries and input-device permissions. The Linux package is experimental; this is not Wayland support.
+
+**Ubuntu 24.04 amd64**
+
+Download `clickless_0.1.3-1_amd64.deb` and its `.sha256` sidecar from the release, then run in the download directory:
+
+```bash
+sha256sum -c clickless_0.1.3-1_amd64.deb.sha256
+sudo apt install ./clickless_0.1.3-1_amd64.deb
+clicklessctl --version
+```
+
+The [public package acceptance run](https://github.com/smresponsibilities/clickless/actions/runs/48435716879) verified Scoop and both Homebrew installations, launches and removal. These are personal repositories, not official Scoop Extras or Homebrew core/cask catalog listings. WinGet catalog submission remains separate.
 
 ### Prerequisites
 
