@@ -1,0 +1,37 @@
+name: Temporary Clickless About update
+on:
+  push:
+    branches: [temp/update-about-20261210]
+    paths: [.github/workflows/temp-update-about.yml]
+permissions: {}
+jobs:
+  update:
+    if: github.repository == 'smresponsibilities/clickless'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      GH_TOKEN: ${{ secrets.TEMP_ABOUT_TOKEN }}
+    steps:
+      - name: Update and verify repository metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::Set TEMP_ABOUT_TOKEN with Administration write access, then rerun this job."
+            exit 1
+          fi
+          repo=smresponsibilities/clickless
+          homepage=https://shivammahajan.com/clickless/
+          added=keyboard,keyboard-navigation,mouse-control,keynav,vim,windows,macos,linux,x11,pointer
+          before=$(gh api "repos/$repo/topics" --jq '.names')
+          expected=$(jq -cn --argjson before "$before" --arg added "$added" '$before + ($added | split(",")) | unique')
+          if [ "$(jq 'length' <<<"$expected")" -gt 20 ]; then
+            echo "::error::Topic limit exceeded; no changes made."
+            exit 1
+          fi
+          gh repo edit "$repo" --homepage "$homepage" --add-topic "$added"
+          actual=$(gh api "repos/$repo/topics" --jq '.names')
+          actual_homepage=$(gh api "repos/$repo" --jq '.homepage')
+          test "$actual_homepage" = "$homepage"
+          jq -en --argjson expected "$expected" --argjson actual "$actual" '$expected - $actual | length == 0'
+          gh repo view "$repo" --json homepageUrl,repositoryTopics
