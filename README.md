@@ -261,14 +261,9 @@ cargo run --release -p clickless-core --example grid_bench -- --check-budget
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for development gates, native input safety checks and reporting bugs. For planned improvements and limitations, see [open issues](https://github.com/smresponsibilities/clickless/issues). [Engineering case study](https://shivammahajan.com/projects/clickless/).
 
-## Author & Connect
+## Author
 
-Engineered by **Shivam Mahajan** — Systems, Backend & Distributed Systems Engineer.
-
-- **Portfolio**: [https://shivammahajan.com/](https://shivammahajan.com/)
-- **Project Case Studies**: [https://shivammahajan.com/projects/](https://shivammahajan.com/projects/)
-- **GitHub**: [@smresponsibilities](https://github.com/smresponsibilities)
-- **LinkedIn**: [Shivam Mahajan](https://www.linkedin.com/in/mahajanshivam/)
+Built by [Shivam Mahajan](https://shivammahajan.com/).
 
 ## License & Attribution
 
