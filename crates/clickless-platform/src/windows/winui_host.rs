@@ -112,7 +112,8 @@ pub mod enabled {
     static XAML_SPAWN: Once = Once::new();
     // Cold Windows App SDK initialization can exceed five seconds on a busy
     // host. Keep the first-start budget bounded; ordinary UI requests retain
-    // their existing five-second deadline.
+    // their existing five-second deadline; first-window construction has a
+    // separate bounded budget in winui_windows.rs.
     const XAML_STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
     /// Starts the XAML thread on first use and waits for its bounded startup budget.
