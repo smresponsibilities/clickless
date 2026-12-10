@@ -56,7 +56,8 @@ class Preflight(unittest.TestCase):
         self.assertIn("Installed executable remains after removal", workflow)
         uninstalls = [line.strip() for line in workflow.splitlines() if line.strip().startswith("winget uninstall ")]
         self.assertEqual(len(uninstalls), 1)
-        self.assertIn("--source winget", uninstalls[0])
+        self.assertIn('--manifest "winget-out/manifests/s/smresponsibilities/clickless/$env:VERSION"', uninstalls[0])
+        self.assertNotIn("--source winget", uninstalls[0])
         self.assertIn("--accept-source-agreements", uninstalls[0])
         self.assertNotIn("--scope", uninstalls[0])
 
