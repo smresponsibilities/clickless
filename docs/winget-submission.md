@@ -16,3 +16,9 @@ References:
 - https://learn.microsoft.com/en-us/windows/package-manager/package/repository
 - https://learn.microsoft.com/en-us/windows/apps/windows-app-sdk/deploy-unpackaged-apps
 - https://github.com/microsoft/winget-pkgs/pull/483906 (Windows App Runtime 2 package)
+
+## Published v0.1.3 scope regression
+
+[First public acceptance run 48435716589](https://github.com/smresponsibilities/clickless/actions/runs/48435716589) validated all three manifests, then stopped during dependency resolution: `No suitable installer found for manifest: Microsoft.WindowsAppRuntime.2 version 2.7.0`. The [upstream runtime installer](https://github.com/microsoft/winget-pkgs/blob/master/manifests/m/Microsoft/WindowsAppRuntime/2/2.7.0/Microsoft.WindowsAppRuntime.2.installer.yaml) requires elevation. WinGet's [documented dependency scope limitation](https://github.com/microsoft/winget-pkgs/issues/152555) means forcing `--scope user` can eliminate suitable dependency installers; ordinary preference is not a requirement. Remove the hard scope argument from install/uninstall, select the public winget dependency source, and accept either default portable root. Keep both declared dependencies; do not preinstall the runtime or use --skip-dependencies to obtain a pass.
+
+First-party packaging PRs now run real published-release acceptance in addition to fixture validation. Record actual scope, exact installed hashes for all three executables, version, registered App Runtime packages, native desktop evidence, uninstall result and available WinGet logs. Do not submit externally until the actual public-package test passes. No released bytes, tag, checksum or runtime code changes. This change tests the suspected scope fix; native execution determines whether any additional upstream installer restrictions remain.

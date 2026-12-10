@@ -41,6 +41,20 @@ class Preflight(unittest.TestCase):
         with self.assertRaises(ValueError):
             module.manifests("0.1.3", "2026-12-08", "", "PLACEHOLDER")
 
+    def test_real_install_does_not_force_dependency_scope(self):
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/winget-preflight.yml").read_text()
+        installs = [line.strip() for line in workflow.splitlines() if line.strip().startswith("winget install --manifest ")]
+        self.assertEqual(len(installs), 1)
+        command = installs[0]
+        self.assertNotIn("--scope", command)
+        self.assertNotIn("--skip-dependencies", command)
+        self.assertIn("--dependency-source winget", command)
+        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", workflow)
+        self.assertIn("Installed binary mismatch", workflow)
+        self.assertIn("Windows App Runtime 2 package not registered", workflow)
+        self.assertIn("capture_windows_desktop.ps1", workflow)
+        self.assertIn("Installed executable remains after removal", workflow)
+
     def test_reject_corrupt_hash_and_non_pe(self):
         with tempfile.TemporaryDirectory() as temp:
             p = Path(temp) / module.ARCHIVE
