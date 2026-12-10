@@ -155,6 +155,9 @@ jobs:
       - name: Linux X11 overlay smoke test
         if: runner.os == 'Linux'
         run: xvfb-run -a cargo test -p clickless-platform t03_x11_smoke_maps_and_unmaps_grid --locked -- --ignored
+      - name: Enforce CPU grid raster frame budget
+        if: runner.os == 'Linux'
+        run: cargo run --locked --release -p clickless-core --example grid_bench -- --check-budget
       - name: Verify crate archives
         run: cargo package --workspace --locked
       - name: Slow canonical state and fuzz tests in release mode
@@ -339,7 +342,7 @@ jobs:
           ditto "$RUNNER_TEMP/verify-zip/Clickless.app" "$install_dir/Clickless.app"
           codesign --verify --deep --strict "$install_dir/Clickless.app"
           "$install_dir/Clickless.app/Contents/MacOS/clicklessctl" --version
-          bash scripts/with_ci_desktop.sh "$RUNNER_TEMP/gui-venv/bin/python" scripts/capture_unix_desktop.py --app clickless --bin-dir "$install_dir/Clickless.app/Contents/MacOS" --out "$RUNNER_TEMP/unix-desktop" --allow-unavailable-macos
+          bash scripts/with_ci_desktop.sh "$RUNNER_TEMP/gui-venv/bin/python" scripts/capture_unix_desktop.py --app clickless --bin-dir "$install_dir/Clickless.app/Contents/MacOS" --out "$RUNNER_TEMP/unix-desktop"
       - uses: actions/upload-artifact@v4
         if: ${{ always() && runner.os != 'Windows' }}
         with:
