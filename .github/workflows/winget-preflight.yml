@@ -166,7 +166,7 @@ jobs:
           } finally {
             try {
               if ($didInstall) {
-                winget uninstall --id smresponsibilities.clickless --exact --disable-interactivity --silent
+                winget uninstall --id smresponsibilities.clickless --exact --source winget --accept-source-agreements --disable-interactivity --silent
                 if ($LASTEXITCODE -ne 0) { throw "WinGet uninstall failed: $LASTEXITCODE" }
                 if (@(Find-ClicklessDirectories | ForEach-Object { Get-ChildItem -LiteralPath $_.FullName -Recurse -File -Filter clickless.exe }).Count -ne 0) { throw 'Installed executable remains after removal' }
                 'Uninstalled and executable absent' | Set-Content -LiteralPath (Join-Path $evidence 'uninstall.txt')

@@ -54,6 +54,11 @@ class Preflight(unittest.TestCase):
         self.assertIn("Windows App Runtime 2 package not registered", workflow)
         self.assertIn("capture_windows_desktop.ps1", workflow)
         self.assertIn("Installed executable remains after removal", workflow)
+        uninstalls = [line.strip() for line in workflow.splitlines() if line.strip().startswith("winget uninstall ")]
+        self.assertEqual(len(uninstalls), 1)
+        self.assertIn("--source winget", uninstalls[0])
+        self.assertIn("--accept-source-agreements", uninstalls[0])
+        self.assertNotIn("--scope", uninstalls[0])
 
     def test_reject_corrupt_hash_and_non_pe(self):
         with tempfile.TemporaryDirectory() as temp:
