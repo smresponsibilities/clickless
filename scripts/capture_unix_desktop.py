@@ -102,6 +102,8 @@ def main():
     p.add_argument("--bin-dir", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--allow-unavailable-macos", action="store_true")
+    p.add_argument("--clickless-runtime-name", choices=["clickless", "Clickless"],
+                   help="Use the installed registry binary name instead of the bundle executable")
     p.add_argument("--clickless-default-tray", action="store_true",
                    help="Launch the normal runtime with its optional tray integration")
     a = p.parse_args()
@@ -130,7 +132,7 @@ def main():
                      ("diypets-creator", r"DIYPets Studio", [])] if a.app == "diypets"
                     else [("clickless-settings", r"Clickless", ["--gpui"])])
             if a.app == "clickless":
-                exe = a.bin_dir / ("Clickless" if mac else "clickless")
+                exe = a.bin_dir / (a.clickless_runtime_name or ("Clickless" if mac else "clickless"))
                 runtime_args = [] if a.clickless_default_tray else ["--no-tray"]
                 daemon = subprocess.Popen([str(exe.resolve()), *runtime_args], cwd=tmp, start_new_session=True,
                                           stdout=(a.out/"runtime-stdout.txt").open("wb"),

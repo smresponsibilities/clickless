@@ -13,37 +13,157 @@ on:
         required: true
         type: string
 
+  pull_request:
+    paths:
+      - '.github/workflows/registry-install.yml'
+      - 'scripts/capture_windows_desktop.ps1'
+      - 'scripts/capture_unix_desktop.py'
+      - 'scripts/ci_package_linux_desktop.sh'
+      - 'scripts/install_ci_linux_desktop_deps.sh'
+      - 'scripts/verify_registry_desktop.py'
+      - 'scripts/test_verify_registry_desktop.py'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/registry-install.yml'
+      - 'scripts/capture_windows_desktop.ps1'
+      - 'scripts/capture_unix_desktop.py'
+      - 'scripts/ci_package_linux_desktop.sh'
+      - 'scripts/install_ci_linux_desktop_deps.sh'
+      - 'scripts/verify_registry_desktop.py'
+      - 'scripts/test_verify_registry_desktop.py'
+
+permissions:
+  contents: read
+
 env:
   CARGO_BUILD_JOBS: 2
 
 jobs:
   install:
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, windows-latest, macos-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test evidence validation
+        run: python scripts/test_verify_registry_desktop.py
+      - name: Resolve public stable registry version
+        shell: bash
+        env:
+          REQUESTED: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$REQUESTED"
+          if [ -z "$version" ]; then
+            version="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name' | sed 's/^v//')"
+          fi
+          [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          echo "VERSION_TO_TEST=$version" >> "$GITHUB_ENV"
       - name: Install Linux build dependency
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y clang cmake pkg-config libasound2-dev libfontconfig1-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-render0-dev libxcb-randr0-dev libxcb-keysyms1-dev libegl1-mesa-dev libvulkan-dev
-      - name: Install published package
+      - name: Install Linux runtime and private desktop dependencies
+        if: runner.os == 'Linux'
+        run: bash scripts/install_ci_linux_desktop_deps.sh
+      - name: Install Microsoft-signed Windows App SDK runtime
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path $env:RUNNER_TEMP 'WindowsAppRuntimeInstall-x64.exe'
+          Invoke-WebRequest 'https://aka.ms/windowsappsdk/2.0/latest/windowsappruntimeinstall-x64.exe' -OutFile $installer
+          $signature = Get-AuthenticodeSignature -LiteralPath $installer
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'Microsoft Corporation') { throw 'Invalid Windows App SDK installer signature' }
+          $p = Start-Process -FilePath $installer -ArgumentList '--quiet' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Windows App SDK installation failed: $($p.ExitCode)" }
+      - name: Install exact published registry package
+        id: installed
         shell: bash
-        env:
-          VERSION_TO_TEST: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          if [[ ! "$VERSION_TO_TEST" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-            echo 'Expected release version such as 0.1.1' >&2
-            exit 1
-          fi
-          cargo install clickless --version "=$VERSION_TO_TEST" --locked --root "$RUNNER_TEMP/clickless-install"
-          bin="$RUNNER_TEMP/clickless-install/bin"
+          root="$RUNNER_TEMP/clickless-install"
+          evidence="$RUNNER_TEMP/registry-desktop"
+          mkdir -p "$evidence"
+          test ! -e "$root"
+          cargo install clickless --version "=$VERSION_TO_TEST" --locked --root "$root" 2>&1 | tee "$evidence/install.log"
+          echo 'passed=true' >> "$GITHUB_OUTPUT"
+      - name: Verify installed executables and CLI failure paths
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/clickless-install"
+          evidence="$RUNNER_TEMP/registry-desktop"
+          bin="$root/bin"
           suffix=""
           if [ "$RUNNER_OS" = Windows ]; then suffix=".exe"; fi
           for name in clickless clicklessctl clickless-settings; do test -f "$bin/$name$suffix"; done
-          test "$("$bin/clicklessctl$suffix" --version | tr -d '\r')" = "clickless $VERSION_TO_TEST"
-          "$bin/clicklessctl$suffix" --help
+          ctl="$bin/clicklessctl$suffix"
+          test "$("$ctl" --version | tr -d '\r')" = "clickless $VERSION_TO_TEST"
+          "$ctl" --version > "$evidence/version.txt"
+          "$ctl" --help > "$evidence/help.txt"
+          "$ctl" --check-config > "$evidence/default-config.txt"
+          printf '[settings\ninvalid' > "$evidence/invalid.toml"
+          if "$ctl" --check-config --config "$evidence/invalid.toml" > "$evidence/invalid-config.txt" 2>&1; then
+            echo 'Invalid config accepted' >&2; exit 1
+          fi
+          if "$ctl" --unknown > "$evidence/unknown-option.txt" 2>&1; then
+            echo 'Unknown CLI argument accepted' >&2; exit 1
+          fi
+      - name: Windows installed desktop acceptance
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = Join-Path $env:RUNNER_TEMP 'clickless-install/bin'
+          $evidence = Join-Path $env:RUNNER_TEMP 'registry-desktop'
+          & ./scripts/capture_windows_desktop.ps1 -App clickless -InstallDir $bin -OutputDir $evidence
+          $prefix = (Resolve-Path -LiteralPath $bin).Path.TrimEnd('\') + '\'
+          $live = @(Get-Process -Name clickless,clickless-settings -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase) })
+          if ($live.Count -ne 0) { throw 'Registry-installed GUI processes remain after capture cleanup' }
+      - name: Linux installed desktop acceptance
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash scripts/ci_package_linux_desktop.sh "$RUNNER_TEMP/clickless-install/bin" "$RUNNER_TEMP/registry-desktop"
+      - name: macOS installed desktop acceptance
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install Pillow==12.0.0
+          python scripts/capture_unix_desktop.py --app clickless --bin-dir "$RUNNER_TEMP/clickless-install/bin" --out "$RUNNER_TEMP/registry-desktop" --clickless-runtime-name clickless
+      - name: Require real owned Settings window and screenshot
+        shell: bash
+        run: python scripts/verify_registry_desktop.py "$RUNNER_TEMP/registry-desktop" "$RUNNER_OS" "$VERSION_TO_TEST"
+      - name: Uninstall exact registry package and verify removal
+        if: always() && steps.installed.outputs.passed == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/clickless-install"
+          evidence="$RUNNER_TEMP/registry-desktop"
+          cargo uninstall clickless --root "$root" 2>&1 | tee "$evidence/uninstall.log"
+          suffix=""
+          if [ "$RUNNER_OS" = Windows ]; then suffix=".exe"; fi
+          for name in clickless clicklessctl clickless-settings; do test ! -e "$root/bin/$name$suffix"; done
+          cargo install --list --root "$root" > "$evidence/remaining-packages.txt"
+          if grep -q '^clickless v' "$evidence/remaining-packages.txt"; then exit 1; fi
+          printf 'All three executables removed\n' > "$evidence/uninstall-passed.txt"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: clickless-registry-desktop-${{ matrix.os }}
+          path: ${{ runner.temp }}/registry-desktop
+          if-no-files-found: error
