@@ -58,8 +58,12 @@ fn on_ui_with_timeout<T: Send + 'static>(
     if !dispatcher.TryEnqueue(&handler).map_err(|e| e.to_string())? {
         return Err("WinUI dispatcher is shutting down".into());
     }
-    rx.recv_timeout(timeout)
-        .map_err(|e| format!("WinUI request failed after {} seconds: {e}", timeout.as_secs()))?
+    rx.recv_timeout(timeout).map_err(|e| {
+        format!(
+            "WinUI request failed after {} seconds: {e}",
+            timeout.as_secs()
+        )
+    })?
 }
 
 struct UiWindow {

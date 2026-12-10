@@ -24,7 +24,7 @@ Verify your download using [SHA256SUMS.txt](https://github.com/smresponsibilitie
 ### Windows — portable ZIP
 
 1. Extract the ZIP into a folder.
-2. Install the [Microsoft Visual C++ x64 Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe) and [Windows App Runtime 2](https://aka.ms/windowsappsdk/2.0/latest/windowsappruntimeinstall-x64.exe) if missing.
+2. Install the [Microsoft Visual C++ x64 Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe) (`Microsoft.VCRedist.2015+.x64`) and [Windows App Runtime 2](https://aka.ms/windowsappsdk/2.0/latest/windowsappruntimeinstall-x64.exe) if missing.
 3. Run `clickless.exe`. Open `clickless-settings.exe` to change bindings or use Practice.
 4. Use the tray menu to pause or quit Clickless.
 
