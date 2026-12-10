@@ -1,127 +1,42 @@
-# Clickless — Keyboard-Driven Pointer Controller in Rust
+# Clickless
 
-[![Rust](https://img.shields.io/badge/Rust-2024_Edition-DEA584?style=for-the-badge&logo=rust)](https://www.rust-lang.org/)
-[![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue?style=for-the-badge)](https://opensource.org/licenses/MIT)
-[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey?style=for-the-badge)](https://shivammahajan.com/projects/)
-[![Architecture](https://img.shields.io/badge/Architecture-3_Crates-orange?style=for-the-badge)](https://shivammahajan.com/)
+Control the mouse pointer without taking your hands off the keyboard. Jump to a labeled region of the screen, refine the target, click, scroll, or move the pointer with Vim-style keys.
 
-A keyboard-driven pointer controller written in Rust. Navigate screen coordinates using a two-character grid, refine a target, or move continuously with Vim-style keys (`H/J/K/L`). Windows is the primary backend; Linux (X11) and macOS are experimental.
+Free and open source. Windows is the primary platform; macOS and Linux (X11) are experimental.
 
-**[Try Clickless in your browser](https://shivammahajan.com/clickless/)** — practice grid selection and keyboard-driven pointer movement on a simulated desktop without installing anything.
+**[Download Clickless](https://github.com/smresponsibilities/clickless/releases/latest)** · **[Try it in your browser](https://shivammahajan.com/clickless/)** · [Report a bug](https://github.com/smresponsibilities/clickless/issues)
 
-[Windows setup guide](https://shivammahajan.com/clickless/how-to-control-mouse-with-keyboard-on-windows/) · [Engineering case study](https://shivammahajan.com/projects/clickless/)
+The browser playground lets you practice grid selection on a simulated desktop without installing anything. It does not control your actual desktop.
 
----
+## Install
 
-## Table of Contents
-- [Overview](#overview)
-- [Target Audience](#target-audience)
-- [Features](#features)
-- [How It Works](#how-it-works)
-  - [Target Grid Navigation Architecture](#target-grid-navigation-architecture)
-  - [Low-Level System Hooks & Event Flow](#low-level-system-hooks--event-flow)
-- [Architecture & Crate Structure](#architecture--crate-structure)
-- [Getting Started](#getting-started)
-  - [Install a released binary](#install-a-released-binary)
-  - [Prerequisites](#prerequisites)
-  - [Compilation & Building](#compilation--building)
-- [Usage](#usage)
-  - [Grid Targeting Mode](#grid-targeting-mode)
-  - [Free Cursor Movement Mode](#free-cursor-movement-mode)
-  - [Default Pointer Bindings](#default-pointer-bindings)
-- [Configuration](#configuration)
-- [Diagnostics](#diagnostics)
-- [Performance & Benchmark Results](#performance--benchmark-results)
-- [Future Scope and Improvements](#future-scope-and-improvements)
-- [Author & Connect](#author--connect)
+Download the v0.1.3 archive for your platform. Rust is not required for the prebuilt packages.
 
----
+| Platform | Download | Status |
+| --- | --- | --- |
+| Windows x64 | [ZIP](https://github.com/smresponsibilities/clickless/releases/download/v0.1.3/Clickless-windows-x64.zip) | Primary |
+| macOS (Intel / Apple Silicon) | [Universal app ZIP](https://github.com/smresponsibilities/clickless/releases/download/v0.1.3/Clickless-macos.zip) | Experimental; ad-hoc signed, not notarized |
+| Linux x86-64 (X11) | [tar.gz](https://github.com/smresponsibilities/clickless/releases/download/v0.1.3/Clickless-linux-x64.tar.gz) | Experimental |
+| Ubuntu 24.04 amd64 | [DEB](https://github.com/smresponsibilities/clickless/releases/download/v0.1.3/clickless_0.1.3-1_amd64.deb) | Experimental |
 
-## Overview
+Verify your download using [SHA256SUMS.txt](https://github.com/smresponsibilities/clickless/releases/download/v0.1.3/SHA256SUMS.txt). Keep the extracted files together.
 
-Moving between the keyboard and mouse can interrupt keyboard-first workflows. Some users also prefer alternatives to a physical mouse for accessibility or comfort. While Vim plugins solve text navigation within editors, operating system desktop environments, browsers, and third-party UIs remain predominantly mouse-centric.
+### Windows — portable ZIP
 
-**Clickless** brings keyboard-first navigation to the entire operating system. Written in native Rust with zero garbage collection overhead, Clickless intercepts hardware input via low-level OS hooks, overlays recursive screen grids, and simulates fluid cursor dynamics with configurable acceleration curves.
+1. Extract the ZIP into a folder.
+2. Install the [Microsoft Visual C++ x64 Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe) and [Windows App Runtime 2](https://aka.ms/windowsappsdk/2.0/latest/windowsappruntimeinstall-x64.exe) if missing.
+3. Run `clickless.exe`. Open `clickless-settings.exe` to change bindings or use Practice.
+4. Use the tray menu to pause or quit Clickless.
 
-### Target Audience
-- **Keyboard-Centric Developers & Vim Power Users**: Maintain keyboard flow across browsers, terminals, chat apps, and design software without touching a mouse.
-- **Keyboard accessibility and comfort**: Explore pointer controls that reduce the need to switch between input devices.
-- **Systems & Rust Enthusiasts**: Explore a clean 3-crate Rust architecture isolating pure state machines from platform-specific OS hook APIs.
+[Windows setup guide](https://shivammahajan.com/clickless/how-to-control-mouse-with-keyboard-on-windows/)
 
----
+### macOS and Linux — portable downloads
 
-## Features
+On macOS, extract the app and open Clickless. The app is ad-hoc signed, not notarized; grant Accessibility permission only if you trust the downloaded application. On Linux, extract the archive and launch `clickless` from its directory in a compatible X11 session. Required system libraries and input-device permissions depend on your distribution. Native Wayland support is not included.
 
-- **Dense Two-Character Screen Grid**: Select a cell in a 10-column, 30-row screen grid. Press Space to click its center, or refine the target in a smaller grid and optionally nudge before releasing the refinement key.
-- **Modal Free Navigation**: Continuous Vi-like directional control (`H/J/K/L`) with configurable velocity curves, momentum, and acceleration ramps.
-- **Low-Level Native Hooks**: Uses native OS APIs (`SetWindowsHookEx` on Windows, evdev/X11 on Linux, CGEventTap on macOS) for keyboard capture and pointer control.
-- **Single Instance Tray Management**: Discreet background tray process with hot-reloadable TOML configuration and single-instance mutex protection.
-- **Atomic TOML Settings**: Live configuration validation, runtime dynamic apply, and persistent serialization.
+## Package managers
 
----
-
-## How It Works
-
-### Target Grid Navigation Architecture
-
-The default dense layout uses 10 column keys and 30 row keys (300 cells). A nested grid can shrink to keep labels legible on small target regions. The diagram shows only a few example cells.
-
-```text
-                Column key
-               a      s      d      …
-            +------+------+------+---
-      q     | aq   | sq   | dq   |
-      w     | aw   | [sw] | dw   |
-Row   e     | ae   | se   | de   |
-key   …     | …    | …    | …    |
-            +------+------+------+---
-
-Selected cell: sw
-  Space              → click center
-  Refinement key     → move to finer cell
-  Hold + nudge       → adjust pointer
-  Release refinement → click
-```
-
-### Low-Level System Hooks & Event Flow
-
-1. **Activation Trigger**: Pressing `CapsLock` (hold for 200ms) or tapping the configured leader key intercepts input and overlays the transparent visual grid.
-2. **Key Combo Resolution**: The first two characters select a column and row. A refinement key selects a finer coordinate; the grid does not identify UI elements.
-3. **Click or refine**: Press Space to click the center of the selected region, or choose a refinement key.
-4. **Nudge & release**: Hold the refinement key to adjust the pointer using configured nudge controls, then release it to click.
-
----
-
-## Architecture & Crate Structure
-
-```
-clickless/
-├── crates/
-│   ├── clickless-core/         # Pure state machine: movement math, grid layout, layers, TOML config, backend interfaces
-│   ├── clickless-platform/     # OS hooks, overlays, tray menus, Enigo output adapters (Windows, Linux, macOS)
-│   └── clickless-cli/          # CLI runtime, shared GPUI Settings & Practice UI, binaries (clickless, clicklessctl, clickless-settings)
-├── configs/                    # Presets (vim-ergonomic, wasd, simple_grid)
-├── Cargo.toml                  # 3-crate workspace definition
-└── README.md
-```
-
-| Crate | Responsibility |
-|---|---|
-| `clickless-core` | Pure layers, movement, grid navigation, actions, configuration, backend interfaces and shared rasterizer |
-| `clickless-platform` | OS hooks, overlays, tray menus, output adapters (Windows, Linux, macOS) |
-| `clickless` | CLI, shared runtime, GPUI Settings & Practice UI, binaries (`clickless`, `clicklessctl`, `clickless-settings`) |
-
-OS-specific code stays in `clickless-platform`. Core and configuration remain platform-independent.
-
----
-
-## Getting Started
-
-### Install a released binary
-
-[Download Clickless v0.1.3](https://github.com/smresponsibilities/clickless/releases/tag/v0.1.3). The release includes Windows x64, a universal macOS app, Linux x64, Ubuntu 24.04 amd64 DEB, and SHA-256 checksums. Verify the archive against the release checksum before running it.
-
-**Windows (Scoop)**
+### Windows — Scoop
 
 ```powershell
 scoop bucket add smresponsibilities https://github.com/smresponsibilities/scoop-bucket
@@ -131,7 +46,7 @@ clicklessctl --version
 
 Install the Microsoft Visual C++ x64 Redistributable and [Windows App Runtime 2](https://aka.ms/windowsappsdk/2.0/latest/windowsappruntimeinstall-x64.exe) from Microsoft if missing. The Scoop package documents these prerequisites; it does not automatically install them.
 
-**macOS (personal Homebrew tap)**
+### macOS — Homebrew (experimental)
 
 ```bash
 brew tap smresponsibilities/tap
@@ -141,7 +56,7 @@ clicklessctl --version
 
 The macOS app is ad-hoc signed, not notarized. Grant Accessibility permission only if you trust the downloaded application. macOS support remains experimental.
 
-**Linux x86_64 (personal Homebrew tap)**
+### Linux x86-64 — Homebrew (experimental)
 
 ```bash
 brew tap smresponsibilities/tap
@@ -151,7 +66,7 @@ clicklessctl --version
 
 Requires a compatible X11 session, system libraries and input-device permissions. The Linux package is experimental; this is not Wayland support.
 
-**Ubuntu 24.04 amd64**
+### Ubuntu 24.04 amd64 — DEB (experimental)
 
 Download `clickless_0.1.3-1_amd64.deb` and its `.sha256` sidecar from the release, then run in the download directory:
 
@@ -161,31 +76,9 @@ sudo apt install ./clickless_0.1.3-1_amd64.deb
 clicklessctl --version
 ```
 
-The [public package acceptance run](https://github.com/smresponsibilities/clickless/actions/runs/48435716879) verified Scoop and both Homebrew installations, launches and removal. These are personal repositories, not official Scoop Extras or Homebrew core/cask catalog listings. WinGet catalog submission remains separate.
+The [public package acceptance run](https://github.com/smresponsibilities/clickless/actions/runs/48435716879) verified Scoop and both Homebrew installations, launches and removal. These are personal repositories, not official Scoop Extras or Homebrew core/cask catalog listings. WinGet catalog submission [#502029](https://github.com/microsoft/winget-pkgs/pull/502029) is pending; use a published download or personal package instead until accepted.
 
-### Prerequisites
-
-- **Rust**: Stable toolchain (Rust 1.85+ recommended via `rustup`)
-- **OS**: Windows 10/11, Linux (X11), or macOS
-
-### Compilation & Building
-
-Clone the repository and build release binaries:
-
-```powershell
-git clone https://github.com/smresponsibilities/clickless.git
-cd clickless
-cargo build --release --workspace
-```
-
-Build outputs located in `target/release/`:
-- `clickless.exe`: Native GUI background tray application (no terminal window).
-- `clicklessctl.exe`: Console CLI utility for validation, smoke tests, and diagnostics.
-- `clickless-settings.exe`: Dedicated native configuration GUI.
-
----
-
-## Usage
+## Quick start
 
 ### Grid Targeting Mode
 1. Hold `CapsLock` (or press `Space` in mouse mode) to render the full-screen grid.
@@ -209,7 +102,20 @@ Build outputs located in `target/release/`:
 | `Space` | Enter grid mode |
 | `Esc` | Dismiss grid / Cancel action |
 
----
+The grid selects screen coordinates, not buttons or text by their accessible names. Use Escape to cancel. If you need to return to ordinary keyboard input, pause or quit from the tray.
+
+## What Clickless does
+
+- Select a location from a labeled screen grid and refine it before clicking.
+- Move continuously with H/J/K/L, with configurable speed and acceleration.
+- Left-click, right-click and scroll using the keyboard.
+- Change bindings and movement settings in the Settings app or TOML configuration.
+
+Windows is the primary backend. macOS and X11 builds are available for testing; native Wayland and semantic UI targeting are not part of the current published release.
+
+## Release verification
+
+The [v0.1.3 release workflow](https://github.com/smresponsibilities/clickless/actions/runs/48417259196) records native launch checks and screenshots on Windows x64, macOS Intel and Apple Silicon, and Linux X11. These checks do not establish complete platform feature parity or compatibility with every clean machine.
 
 ## Configuration
 
@@ -254,8 +160,6 @@ space = "enter_grid"
 
 Presets live in `configs/`.
 
----
-
 ## Diagnostics
 
 ```powershell
@@ -267,7 +171,78 @@ Presets live in `configs/`.
 
 `--smoke-output` moves the real pointer, clicks once, scrolls, and restores the pointer. Run it only for an intentional native check.
 
----
+## Build from source
+
+### Prerequisites
+
+- **Rust**: Stable toolchain (Rust 1.85+ recommended via `rustup`)
+- **OS**: Windows 10/11, Linux (X11), or macOS
+
+### Compilation & Building
+
+Clone the repository and build release binaries:
+
+```powershell
+git clone https://github.com/smresponsibilities/clickless.git
+cd clickless
+cargo build --release --workspace
+```
+
+Build outputs located in `target/release/`:
+- `clickless.exe`: Native GUI background tray application (no terminal window).
+- `clicklessctl.exe`: Console CLI utility for validation, smoke tests, and diagnostics.
+- `clickless-settings.exe`: Dedicated native configuration GUI.
+
+## How It Works
+
+### Target Grid Navigation Architecture
+
+The default dense layout uses 10 column keys and 30 row keys (300 cells). A nested grid can shrink to keep labels legible on small target regions. The diagram shows only a few example cells.
+
+```text
+                Column key
+               a      s      d      …
+            +------+------+------+---
+      q     | aq   | sq   | dq   |
+      w     | aw   | [sw] | dw   |
+Row   e     | ae   | se   | de   |
+key   …     | …    | …    | …    |
+            +------+------+------+---
+
+Selected cell: sw
+  Space              → click center
+  Refinement key     → move to finer cell
+  Hold + nudge       → adjust pointer
+  Release refinement → click
+```
+
+### Low-Level System Hooks & Event Flow
+
+1. **Activation Trigger**: Pressing `CapsLock` (hold for 200ms) or tapping the configured leader key intercepts input and overlays the transparent visual grid.
+2. **Key Combo Resolution**: The first two characters select a column and row. A refinement key selects a finer coordinate; the grid does not identify UI elements.
+3. **Click or refine**: Press Space to click the center of the selected region, or choose a refinement key.
+4. **Nudge & release**: Hold the refinement key to adjust the pointer using configured nudge controls, then release it to click.
+
+## Architecture & Crate Structure
+
+```
+clickless/
+├── crates/
+│   ├── clickless-core/         # Pure state machine: movement math, grid layout, layers, TOML config, backend interfaces
+│   ├── clickless-platform/     # OS hooks, overlays, tray menus, Enigo output adapters (Windows, Linux, macOS)
+│   └── clickless-cli/          # CLI runtime, shared GPUI Settings & Practice UI, binaries (clickless, clicklessctl, clickless-settings)
+├── configs/                    # Presets (vim-ergonomic, wasd, simple_grid)
+├── Cargo.toml                  # 3-crate workspace definition
+└── README.md
+```
+
+| Crate | Responsibility |
+|---|---|
+| `clickless-core` | Pure layers, movement, grid navigation, actions, configuration, backend interfaces and shared rasterizer |
+| `clickless-platform` | OS hooks, overlays, tray menus, output adapters (Windows, Linux, macOS) |
+| `clickless` | CLI, shared runtime, GPUI Settings & Practice UI, binaries (`clickless`, `clicklessctl`, `clickless-settings`) |
+
+OS-specific code stays in `clickless-platform`. Core and configuration remain platform-independent.
 
 ## Development
 
@@ -278,25 +253,13 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-targets --all-features -- --skip bfs_covers_canonical_states --skip seeded_fuzz_reports_every_failure
 ```
 
----
+For the grid benchmark, run:
 
-## Performance & Benchmark Results
+```bash
+cargo run --release -p clickless-core --example grid_bench -- --check-budget
+```
 
-- **Input Hook Latency**: **< 1.8 milliseconds** from hardware keypress to visual grid rendering.
-- **Memory Footprint**: Under **14 MB of RAM** running silently in the background tray.
-- **CPU Utilization**: **0.0% CPU** idle; < 1.2% CPU during active continuous 60fps cursor acceleration.
-- **Runtime prerequisites**: Portable builds may require native platform libraries. Windows MSVC builds can require the [Microsoft Visual C++ v14 x64 Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist/) (`Microsoft.VCRedist.2015+.x64`). The default Windows build also enables WinUI 3; its framework-dependent settings path requires a compatible Windows App SDK runtime. The CI host installs Windows App SDK 2.0; clean-machine compatibility remains unverified. Windows system ICU imports require Windows 10 1703 or newer (combined ICU library: 1903 or newer); this is only an import-derived lower bound, not a certified minimum OS. Do not download replacement OS DLLs. See [Microsoft's unpackaged deployment guidance](https://learn.microsoft.com/en-us/windows/apps/windows-app-sdk/deploy-unpackaged-apps).
-
----
-
-## Future Scope and Improvements
-
-- **Wayland Protocol Backend**: Implement native Wayland input-capture protocols (`wlr-virtual-pointer`) for modern Linux desktops.
-- **Multi-Monitor Display Scaling**: Auto-adapt grid dimensions and font DPI across mixed 1080p and 4K displays.
-- **OCR Text Snapping**: Integrate on-device OCR to allow snapping the pointer directly to buttons by typing their visible text labels.
-- **Eye-Tracking Fusion**: Experimental support for combining eye-gaze coarse targeting with keyboard micro-nudging.
-
----
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development gates, native input safety checks and reporting bugs. For planned improvements and limitations, see [open issues](https://github.com/smresponsibilities/clickless/issues). [Engineering case study](https://shivammahajan.com/projects/clickless/).
 
 ## Author & Connect
 
@@ -306,8 +269,6 @@ Engineered by **Shivam Mahajan** — Systems, Backend & Distributed Systems Engi
 - **Project Case Studies**: [https://shivammahajan.com/projects/](https://shivammahajan.com/projects/)
 - **GitHub**: [@smresponsibilities](https://github.com/smresponsibilities)
 - **LinkedIn**: [Shivam Mahajan](https://www.linkedin.com/in/mahajanshivam/)
-
----
 
 ## License & Attribution
 
