@@ -127,7 +127,7 @@ jobs:
           RUST_BACKTRACE: '1'
         run: cargo test --locked --workspace --all-targets --all-features
       - name: Ten fresh WinUI cold-start acceptance runs
-        if: runner.os == 'Windows' && (github.workflow == 'Release assets' || github.head_ref == 'fix/winui-cold-start-release-20261210')
+        if: runner.os == 'Windows'
         shell: pwsh
         env:
           RUST_BACKTRACE: '1'

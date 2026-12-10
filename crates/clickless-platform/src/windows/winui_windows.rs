@@ -24,7 +24,19 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 pub(crate) static PRACTICE_OPEN_REQUEST: AtomicBool = AtomicBool::new(false);
 static COMPLETED_LEADER: Mutex<Option<LogicalKey>> = Mutex::new(None);
 
+const UI_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+// First native XAML window construction can load framework resources lazily,
+// after the dispatcher is already ready. Keep that separate from normal requests.
+const UI_CREATE_TIMEOUT: Duration = Duration::from_secs(20);
+
 pub(crate) fn on_ui<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    on_ui_with_timeout(UI_REQUEST_TIMEOUT, f)
+}
+
+fn on_ui_with_timeout<T: Send + 'static>(
+    timeout: Duration,
     f: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     let dispatcher = ensure_xaml_thread()?;
@@ -46,8 +58,12 @@ pub(crate) fn on_ui<T: Send + 'static>(
     if !dispatcher.TryEnqueue(&handler).map_err(|e| e.to_string())? {
         return Err("WinUI dispatcher is shutting down".into());
     }
-    rx.recv_timeout(Duration::from_secs(5))
-        .map_err(|e| format!("WinUI request failed: {e}"))?
+    rx.recv_timeout(timeout).map_err(|e| {
+        format!(
+            "WinUI request failed after {} seconds: {e}",
+            timeout.as_secs()
+        )
+    })?
 }
 
 struct UiWindow {
@@ -371,7 +387,7 @@ pub struct HomeWindow {
 
 impl HomeWindow {
     pub fn new(enabled: bool, leader: LogicalKey, completed: bool) -> Result<Self, String> {
-        on_ui(move || {
+        on_ui_with_timeout(UI_CREATE_TIMEOUT, move || {
             let ui = UiWindow::build("Clickless", 760, 620, HOME_XAML)?;
             let view = Arc::new(Mutex::new(HomeView::build(enabled, leader, completed)));
             let pending = Arc::new(Mutex::new(None));
@@ -592,7 +608,7 @@ pub struct PracticeWindow {
 }
 impl PracticeWindow {
     pub fn new() -> Result<Self, String> {
-        on_ui(|| {
+        on_ui_with_timeout(UI_CREATE_TIMEOUT, || {
             let ui = UiWindow::build("Clickless Practice", 800, 650, PRACTICE_XAML)?;
             let state = Arc::new(Mutex::new(PracticeState {
                 lesson: None,
