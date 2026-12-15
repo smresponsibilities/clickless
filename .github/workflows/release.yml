@@ -84,31 +84,23 @@ jobs:
     needs: tested-builds
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: clickless-release-Windows
-          path: dist
+          path: incoming/windows
       - uses: actions/download-artifact@v4
         with:
           name: clickless-release-Linux
-          path: dist
+          path: incoming/linux
       - uses: actions/download-artifact@v4
         with:
           name: clickless-macos-universal
-          path: macos
-      - name: Verify exact package set and generate checksums
-        shell: bash
-        run: |
-          set -euo pipefail
-          (cd macos && sha256sum -c Clickless-macos.zip.sha256)
-          cp macos/Clickless-macos.zip dist/
-          cd dist
-          test "$(find . -maxdepth 1 -type f | wc -l)" -eq 3
-          for f in Clickless-windows-x64.zip Clickless-linux-x64.tar.gz Clickless-macos.zip; do
-            test -s "$f"
-          done
-          sha256sum Clickless-windows-x64.zip Clickless-linux-x64.tar.gz Clickless-macos.zip > SHA256SUMS.txt
-          sha256sum -c SHA256SUMS.txt
+          path: incoming/macos
+      - name: Verify exact per-platform artifact ownership and generate checksums
+        run: python3 scripts/release_candidate.py dist --assemble incoming
       - uses: actions/upload-artifact@v4
         with:
           name: clickless-release-candidate
