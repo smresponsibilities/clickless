@@ -104,6 +104,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: clickless-release-candidate
+          overwrite: ${{ github.run_attempt > 1 }}
           path: dist/*
           if-no-files-found: error
 
@@ -173,5 +174,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: clickless-draft-readback
+          overwrite: ${{ github.run_attempt > 1 }}
           path: draft-evidence.json
           if-no-files-found: error
