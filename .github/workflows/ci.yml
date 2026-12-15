@@ -150,6 +150,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: winui-cold-start-evidence
+          overwrite: ${{ github.run_attempt > 1 }}
           path: ${{ runner.temp }}/winui-cold-start
           if-no-files-found: ignore
       - name: Linux X11 overlay smoke test
@@ -255,6 +256,7 @@ jobs:
         if: ${{ always() && runner.os == 'Linux' }}
         with:
           name: clickless-linux-desktop-session-logs
+          overwrite: ${{ github.run_attempt > 1 }}
           path: ${{ runner.temp }}/clickless-desktop-session
           if-no-files-found: warn
 
@@ -280,6 +282,7 @@ jobs:
         if: runner.os == 'Windows'
         with:
           name: clickless-windows-dependency-report
+          overwrite: ${{ github.run_attempt > 1 }}
           path: windows-dependencies.json
           if-no-files-found: error
       - name: Install portable Windows archive and capture desktop UI
@@ -306,6 +309,7 @@ jobs:
         if: ${{ always() && runner.os == 'Windows' && (steps.windows_desktop.outcome == 'success' || steps.windows_desktop.outcome == 'failure') }}
         with:
           name: clickless-windows-desktop
+          overwrite: ${{ github.run_attempt > 1 }}
           path: ${{ runner.temp }}/clickless-desktop-evidence
           if-no-files-found: error
 
@@ -319,6 +323,7 @@ jobs:
         if: runner.os == 'Linux'
         with:
           name: clickless-linux-abi-report
+          overwrite: ${{ github.run_attempt > 1 }}
           path: linux-abi-report.txt
           if-no-files-found: error
 
@@ -327,6 +332,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: clickless-release-${{ runner.os }}
+          overwrite: ${{ github.run_attempt > 1 }}
           path: dist/*
           if-no-files-found: error
 
@@ -347,6 +353,7 @@ jobs:
         if: ${{ always() && runner.os != 'Windows' }}
         with:
           name: clickless-desktop-${{ runner.os }}-${{ runner.arch }}
+          overwrite: ${{ github.run_attempt > 1 }}
           path: ${{ runner.temp }}/unix-desktop
           if-no-files-found: warn
       - name: Inspect native macOS deployment targets and linked libraries
@@ -364,6 +371,7 @@ jobs:
         if: runner.os == 'macOS'
         with:
           name: clickless-macos-abi-${{ runner.arch }}
+          overwrite: ${{ github.run_attempt > 1 }}
           path: macos-abi-report.txt
           if-no-files-found: error
 
@@ -372,6 +380,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: clickless-macos-native-${{ runner.arch }}
+          overwrite: ${{ github.run_attempt > 1 }}
           path: |
             target/release/Clickless-macos.zip
             target/release/Clickless-macos.zip.sha256
@@ -384,8 +393,12 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          pattern: clickless-macos-native-*
-          path: native
+          name: clickless-macos-native-ARM64
+          path: native/clickless-macos-native-ARM64
+      - uses: actions/download-artifact@v4
+        with:
+          name: clickless-macos-native-X64
+          path: native/clickless-macos-native-X64
       - name: Assemble and verify universal release candidate
         shell: bash
         run: |
@@ -417,6 +430,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: clickless-macos-universal
+          overwrite: ${{ github.run_attempt > 1 }}
           path: |
             target/release/Clickless-macos.zip
             target/release/Clickless-macos.zip.sha256
