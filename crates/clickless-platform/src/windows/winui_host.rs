@@ -57,10 +57,9 @@ pub mod enabled {
     use winui3::Microsoft::UI::Xaml::XamlTypeInfo::XamlControlsXamlMetaDataProvider;
     use winui3::Microsoft::UI::Xaml::{
         Application, ApplicationInitializationCallback, IApplication3, IApplication3_Vtbl,
-        IApplicationFactory,
-        IApplicationFactory_Vtbl, IApplicationOverrides, IApplicationOverrides_Impl,
-        LaunchActivatedEventArgs, ResourceDictionary, RoutedEventHandler, TextWrapping, Thickness,
-        Window,
+        IApplicationFactory, IApplicationFactory_Vtbl, IApplicationOverrides,
+        IApplicationOverrides_Impl, LaunchActivatedEventArgs, ResourceDictionary,
+        RoutedEventHandler, TextWrapping, Thickness, Window,
     };
     use winui3::Windows::UI::Xaml::Interop::TypeName;
 
@@ -198,8 +197,8 @@ pub mod enabled {
         // Set and verify the lifetime policy on the STA before publishing
         // its dispatcher to the runtime or tests.
         set_explicit_dispatcher_shutdown(&app)?;
-        let dispatcher = DispatcherQueue::GetForCurrentThread()
-            .map_err(|error| error.to_string())?;
+        let dispatcher =
+            DispatcherQueue::GetForCurrentThread().map_err(|error| error.to_string())?;
 
         // The application object must outlive the pump; the callback scope does
         // not, so hand ownership to the process.
@@ -216,10 +215,7 @@ pub mod enabled {
     #[repr(C)]
     struct Application3ShutdownVtbl {
         base: IInspectable_Vtbl,
-        get: unsafe extern "system" fn(
-            *mut std::ffi::c_void,
-            *mut i32,
-        ) -> windows_core::HRESULT,
+        get: unsafe extern "system" fn(*mut std::ffi::c_void, *mut i32) -> windows_core::HRESULT,
         set: unsafe extern "system" fn(*mut std::ffi::c_void, i32) -> windows_core::HRESULT,
     }
 
@@ -237,9 +233,8 @@ pub mod enabled {
         // SAFETY: QI verified IApplication3. The pinned projection and SDK IDL
         // agree on the IInspectable base and both property accessor slots.
         // This runs exclusively on the XAML STA in Application::Start.
-        let vtable = unsafe {
-            &*std::ptr::from_ref(policy.vtable()).cast::<Application3ShutdownVtbl>()
-        };
+        let vtable =
+            unsafe { &*std::ptr::from_ref(policy.vtable()).cast::<Application3ShutdownVtbl>() };
         let mut actual = -1;
         unsafe {
             (vtable.set)(policy.as_raw(), ON_EXPLICIT_SHUTDOWN)
@@ -250,7 +245,9 @@ pub mod enabled {
                 .map_err(|error| format!("Read WinUI dispatcher shutdown mode: {error}"))?;
         }
         if actual != ON_EXPLICIT_SHUTDOWN {
-            return Err(format!("Unexpected WinUI dispatcher shutdown mode: {actual}"));
+            return Err(format!(
+                "Unexpected WinUI dispatcher shutdown mode: {actual}"
+            ));
         }
         Ok(())
     }
