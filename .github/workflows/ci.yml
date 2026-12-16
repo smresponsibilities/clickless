@@ -141,8 +141,8 @@ jobs:
             cargo test --locked -p clickless-platform --lib --all-features 'windows::winui_windows::tests::' -- --test-threads=1 2>&1 | Tee-Object -FilePath $log
             if ($LASTEXITCODE -ne 0) { throw "WinUI cold-start attempt $i failed" }
             $result = Get-Content -Raw $log
-            if ($result -notmatch 'test result: ok\. (\d+) passed; 0 failed' -or [int]$Matches[1] -lt 5) {
-              throw "WinUI cold-start attempt $i did not execute all five native tests"
+            if ($result -notmatch 'test result: ok\. (\d+) passed; 0 failed' -or [int]$Matches[1] -lt 6) {
+              throw "WinUI cold-start attempt $i did not execute all six native tests"
             }
           }
       - name: Retain cold-start regression evidence
