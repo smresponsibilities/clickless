@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-from release_candidate import NAMES, verify_candidate, verify_deb, verify_draft
+from release_candidate import NAMES, verify_candidate, verify_deb, verify_draft, assemble_candidate
 
 class ReleaseCandidateTests(unittest.TestCase):
     def setUp(self):
@@ -14,6 +14,30 @@ class ReleaseCandidateTests(unittest.TestCase):
             (self.root / name).write_bytes(name.encode())
         (self.root / "SHA256SUMS.txt").write_text("".join(
             f"{hashlib.sha256(name.encode()).hexdigest()}  {name}\n" for name in NAMES))
+
+    def test_platform_assembly_rejects_collisions(self):
+        import shutil
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "in"
+            for group, name in (("windows", "Clickless-windows-x64.zip"),
+                                ("linux", "Clickless-linux-x64.tar.gz"),
+                                ("macos", "Clickless-macos.zip")):
+                target = source / group
+                target.mkdir(parents=True)
+                shutil.copyfile(self.root / name, target / name)
+            mac = source / "macos" / "Clickless-macos.zip"
+            mac.with_name(mac.name + ".sha256").write_text(
+                hashlib.sha256(mac.read_bytes()).hexdigest() + "  " + mac.name + "\n")
+            self.assertEqual(assemble_candidate(source, root / "out"), verify_candidate(self.root))
+            duplicate = source / "linux" / "Clickless-windows-x64.zip"
+            duplicate.write_bytes(b"collision")
+            with self.assertRaises(ValueError):
+                assemble_candidate(source, root / "duplicate")
+            duplicate.unlink()
+            mac.write_bytes(b"tampered")
+            with self.assertRaises(ValueError):
+                assemble_candidate(source, root / "tampered")
 
     def test_exact_candidate(self):
         self.assertEqual(set(verify_candidate(self.root)), set(NAMES))

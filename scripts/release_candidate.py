@@ -28,6 +28,32 @@ def verify_candidate(root):
             raise ValueError(f"Candidate checksum mismatch: {name}")
     return sums
 
+def assemble_candidate(source, root):
+    import shutil
+    groups = {"windows": {"Clickless-windows-x64.zip"},
+              "linux": {"Clickless-linux-x64.tar.gz"},
+              "macos": {"Clickless-macos.zip", "Clickless-macos.zip.sha256"}}
+    if {p.name for p in source.iterdir()} != set(groups):
+        raise ValueError("Unexpected platform artifact directories")
+    for group, expected in groups.items():
+        folder = source / group
+        if (not folder.is_dir() or folder.is_symlink()
+                or {p.name for p in folder.iterdir()} != expected
+                or not all(regular(folder / n) for n in expected)):
+            raise ValueError("Wrong artifact producer or unexpected contents: " + group)
+    mac = source / "macos" / "Clickless-macos.zip"
+    if (mac.with_name(mac.name + ".sha256").read_text(encoding="ascii").split()
+            != [digest(mac), mac.name]):
+        raise ValueError("Mac archive checksum mismatch")
+    root.mkdir(exist_ok=False)
+    for group, expected in groups.items():
+        for name in expected.intersection(NAMES):
+            with (root / name).open("xb") as out, (source / group / name).open("rb") as inp:
+                shutil.copyfileobj(inp, out)
+    (root / "SHA256SUMS.txt").write_text("".join(
+        f"{digest(root / name)}  {name}\n" for name in NAMES), encoding="ascii")
+    return verify_candidate(root)
+
 def verify_deb(root, version):
     name = f"clickless_{version}-1_amd64.deb"
     sums = name + ".sha256"
@@ -75,12 +101,17 @@ def verify_draft(repo, tag, root, deb):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("candidate", type=Path)
+    parser.add_argument("--assemble", type=Path)
     parser.add_argument("--deb", type=Path)
     parser.add_argument("--repo")
     parser.add_argument("--tag")
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
-    if args.deb or args.repo or args.tag or args.report:
+    if args.assemble:
+        if any((args.deb, args.repo, args.tag, args.report)):
+            parser.error("Assembly and draft verification are separate modes")
+        assemble_candidate(args.assemble, args.candidate)
+    elif args.deb or args.repo or args.tag or args.report:
         if not all((args.deb, args.repo, args.tag, args.report)):
             parser.error("Draft verification requires all four options")
         report = verify_draft(args.repo, args.tag, args.candidate, args.deb)

@@ -2,6 +2,15 @@ name: Release assets
 
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: Stable workspace version without v (blank for rehearsal)
+        type: string
+        required: false
+      create_draft:
+        description: Authorize a draft after all native acceptance checks
+        type: boolean
+        default: false
   pull_request:
     paths:
       - '.github/workflows/release.yml'
@@ -22,8 +31,7 @@ permissions:
   actions: read
 
 concurrency:
-  # Serialize tag publication only; manual candidates have independent run IDs.
-  group: clickless-release-${{ github.ref_type == 'tag' && github.ref || github.run_id }}
+  group: clickless-release-${{ inputs.create_draft && 'draft-publication' || github.run_id }}
   cancel-in-progress: false
 
 jobs:
@@ -38,6 +46,18 @@ jobs:
         run: |
           python3 scripts/test_release_candidate.py
           python3 scripts/test_release_recovery.py
+      - name: Check explicit draft authority and version
+        if: inputs.create_draft
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_ACTOR" = "$GITHUB_REPOSITORY_OWNER"
+          [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          test "$VERSION" = "$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')"
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
       - name: Validate version and tagged commit
         shell: bash
         run: |
@@ -64,34 +84,27 @@ jobs:
     needs: tested-builds
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: clickless-release-Windows
-          path: dist
+          path: incoming/windows
       - uses: actions/download-artifact@v4
         with:
           name: clickless-release-Linux
-          path: dist
+          path: incoming/linux
       - uses: actions/download-artifact@v4
         with:
           name: clickless-macos-universal
-          path: macos
-      - name: Verify exact package set and generate checksums
-        shell: bash
-        run: |
-          set -euo pipefail
-          (cd macos && sha256sum -c Clickless-macos.zip.sha256)
-          cp macos/Clickless-macos.zip dist/
-          cd dist
-          test "$(find . -maxdepth 1 -type f | wc -l)" -eq 3
-          for f in Clickless-windows-x64.zip Clickless-linux-x64.tar.gz Clickless-macos.zip; do
-            test -s "$f"
-          done
-          sha256sum Clickless-windows-x64.zip Clickless-linux-x64.tar.gz Clickless-macos.zip > SHA256SUMS.txt
-          sha256sum -c SHA256SUMS.txt
+          path: incoming/macos
+      - name: Verify exact per-platform artifact ownership and generate checksums
+        run: python3 scripts/release_candidate.py dist --assemble incoming
       - uses: actions/upload-artifact@v4
         with:
           name: clickless-release-candidate
+          overwrite: ${{ github.run_attempt > 1 }}
           path: dist/*
           if-no-files-found: error
 
@@ -106,7 +119,7 @@ jobs:
     uses: ./.github/workflows/ubuntu-deb.yml
 
   draft-release:
-    if: github.ref_type == 'tag' && github.event_name == 'push'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.create_draft
     needs: [assemble, installed-packages, ubuntu-deb]
     runs-on: ubuntu-latest
     permissions:
@@ -127,11 +140,28 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          TAG: v${{ inputs.version }}
         run: |
           set -euo pipefail
           python3 scripts/release_candidate.py dist
           (cd deb && sha256sum -c *.sha256)
+          test "$GITHUB_ACTOR" = "$GITHUB_REPOSITORY_OWNER"
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name' > "$RUNNER_TEMP/existing-tags"
+          if grep -Fxq "$TAG" "$RUNNER_TEMP/existing-tags"; then
+            echo "Existing release; inspect rather than overwrite" >&2; exit 1
+          fi
+          git fetch --tags origin
+          if git show-ref --verify --quiet "refs/tags/$TAG"; then
+            test "$(git cat-file -t "refs/tags/$TAG")" = tag
+            test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$GITHUB_SHA"
+          else
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git tag -a "$TAG" "$GITHUB_SHA" -m "Clickless $TAG"
+            gh auth setup-git
+            git push origin "refs/tags/$TAG"
+          fi
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
             --title "Clickless $TAG" \
             --notes "Release candidate. Windows portable x64, Linux x64 (experimental X11 backend), and ad-hoc-signed macOS universal app (not notarized). Native input/permission tests required before publishing. Verify archives using SHA256SUMS.txt." \
@@ -139,10 +169,11 @@ jobs:
       - name: Read back exact unpublished draft assets
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          TAG: v${{ inputs.version }}
         run: python3 scripts/release_candidate.py dist --deb deb --repo "$GITHUB_REPOSITORY" --tag "$TAG" --report draft-evidence.json
       - uses: actions/upload-artifact@v4
         with:
           name: clickless-draft-readback
+          overwrite: ${{ github.run_attempt > 1 }}
           path: draft-evidence.json
           if-no-files-found: error

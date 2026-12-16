@@ -76,13 +76,14 @@ struct UiWindow {
 
 impl UiWindow {
     fn build(title: &str, width: i32, height: i32, markup: &str) -> Result<Self, String> {
-        let window = Window::new().map_err(|e| e.to_string())?;
-        let root: Grid = xaml(markup)?;
-        let hwnd = window_handle(&window)?;
+        let window = Window::new().map_err(|e| format!("Create XAML Window: {e}"))?;
+        let root: Grid = xaml(markup).map_err(|e| format!("Load XAML window markup: {e}"))?;
+        let hwnd = window_handle(&window).map_err(|e| format!("Get XAML window handle: {e}"))?;
         window
             .SetTitle(&HSTRING::from(title))
             .map_err(|e| e.to_string())?;
-        set_window_content(&window, &root, title)?;
+        set_window_content(&window, &root, title)
+            .map_err(|e| format!("Attach XAML window content: {e}"))?;
         crate::winui_host::enabled::resize(hwnd, width, height)?;
         let previous = Arc::new(AtomicUsize::new(0));
         let restore = previous.clone();
@@ -866,6 +867,26 @@ mod tests {
                 .button_labels()
                 .contains(&"Resume pointer control")
         );
+    }
+
+    #[test]
+    fn dispatcher_survives_last_window_close_and_reopen() {
+        let _lock = test_lock();
+        let owner = on_ui(|| Ok(std::thread::current().id())).expect("XAML STA");
+        for cycle in 0..8 {
+            let window =
+                HomeWindow::new(true, LogicalKey::CapsLock, true).expect("recreate home window");
+            assert!(window.is_created(), "cycle {cycle}");
+            drop(window);
+            // Allow deferred last-window teardown to run before the next
+            // request; a stale cached dispatcher must not pass this gate.
+            std::thread::sleep(Duration::from_millis(50));
+            assert_eq!(
+                on_ui(|| Ok(std::thread::current().id())).expect("dispatcher after last close"),
+                owner,
+                "XAML STA changed after cycle {cycle}"
+            );
+        }
     }
 
     #[test]

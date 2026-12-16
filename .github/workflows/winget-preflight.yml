@@ -12,6 +12,11 @@ on:
     - cron: '17 5 * * *'
   release:
     types: [published]
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: true
   workflow_dispatch:
     inputs:
       version:

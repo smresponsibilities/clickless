@@ -56,10 +56,10 @@ pub mod enabled {
     };
     use winui3::Microsoft::UI::Xaml::XamlTypeInfo::XamlControlsXamlMetaDataProvider;
     use winui3::Microsoft::UI::Xaml::{
-        Application, ApplicationInitializationCallback, IApplicationFactory,
-        IApplicationFactory_Vtbl, IApplicationOverrides, IApplicationOverrides_Impl,
-        LaunchActivatedEventArgs, ResourceDictionary, RoutedEventHandler, TextWrapping, Thickness,
-        Window,
+        Application, ApplicationInitializationCallback, IApplication3, IApplication3_Vtbl,
+        IApplicationFactory, IApplicationFactory_Vtbl, IApplicationOverrides,
+        IApplicationOverrides_Impl, LaunchActivatedEventArgs, ResourceDictionary,
+        RoutedEventHandler, TextWrapping, Thickness, Window,
     };
     use winui3::Windows::UI::Xaml::Interop::TypeName;
 
@@ -110,6 +110,7 @@ pub mod enabled {
     /// the runtime could not start.
     static XAML_DISPATCHER: OnceLock<Result<DispatcherQueue, String>> = OnceLock::new();
     static XAML_SPAWN: Once = Once::new();
+    static XAML_EXIT_REASON: OnceLock<String> = OnceLock::new();
     // Cold Windows App SDK initialization can exceed five seconds on a busy
     // host. Keep the first-start budget bounded; ordinary UI requests retain
     // their existing five-second deadline; first-window construction has a
@@ -134,6 +135,11 @@ pub mod enabled {
         let deadline = std::time::Instant::now() + XAML_STARTUP_TIMEOUT;
         loop {
             if let Some(result) = XAML_DISPATCHER.get() {
+                if result.is_ok()
+                    && let Some(reason) = XAML_EXIT_REASON.get()
+                {
+                    return Err(reason.clone());
+                }
                 return result.clone();
             }
             if std::time::Instant::now() >= deadline {
@@ -161,13 +167,18 @@ pub mod enabled {
         // of capturing it in the `Send` callback.
         std::mem::forget(dependency);
         let callback = ApplicationInitializationCallback::new(move |_| {
-            let result = start_xaml_app().map_err(|error| error.to_string());
+            let result = start_xaml_app();
             let _ = XAML_DISPATCHER.set(result);
             Ok(())
         });
-        if let Err(error) = Application::Start(&callback) {
-            let _ = XAML_DISPATCHER.set(Err(format!("XAML application exited: {error}")));
-        }
+        let reason = match Application::Start(&callback) {
+            Ok(()) => "XAML application dispatcher exited".to_string(),
+            Err(error) => format!("XAML application exited: {error}"),
+        };
+        // OnceLock retains the original queue; never hand it out after the
+        // event loop has ended, even when Application::Start returned Ok.
+        let _ = XAML_EXIT_REASON.set(reason.clone());
+        let _ = XAML_DISPATCHER.set(Err(reason));
     }
 
     fn bootstrap() -> Result<PackageDependency, String> {
@@ -179,13 +190,66 @@ pub mod enabled {
 
     /// Runs inside the `Application::Start` callback, on the XAML thread with
     /// the framework fully initialized.
-    fn start_xaml_app() -> windows_core::Result<DispatcherQueue> {
-        let app = XamlApp::compose()?;
+    fn start_xaml_app() -> Result<DispatcherQueue, String> {
+        let app = XamlApp::compose().map_err(|error| error.to_string())?;
+        // Application::Start defaults to OnLastWindowClose. Clickless is a
+        // tray application: zero open windows is a valid running state.
+        // Set and verify the lifetime policy on the STA before publishing
+        // its dispatcher to the runtime or tests.
+        set_explicit_dispatcher_shutdown(&app)?;
+        let dispatcher =
+            DispatcherQueue::GetForCurrentThread().map_err(|error| error.to_string())?;
 
         // The application object must outlive the pump; the callback scope does
         // not, so hand ownership to the process.
         std::mem::forget(app);
-        DispatcherQueue::GetForCurrentThread()
+        Ok(dispatcher)
+    }
+
+    // naui-winui3 0.8.0 projects IApplication3 but leaves these two vtable
+    // entries as private usize fields. The Windows App SDK WinUIContract v6
+    // defines, in order, get_DispatcherShutdownMode and put_DispatcherShutdownMode.
+    // The enum has an i32 WinRT ABI; OnExplicitShutdown = 1.
+    // See Microsoft's Application.DispatcherShutdownMode documentation and
+    // dxaml/xcp/dxaml/idl/winrt/core/microsoft.ui.xaml.coretypes2.idl.
+    #[repr(C)]
+    struct Application3ShutdownVtbl {
+        base: IInspectable_Vtbl,
+        get: unsafe extern "system" fn(*mut std::ffi::c_void, *mut i32) -> windows_core::HRESULT,
+        set: unsafe extern "system" fn(*mut std::ffi::c_void, i32) -> windows_core::HRESULT,
+    }
+
+    const _: () = assert!(
+        std::mem::size_of::<Application3ShutdownVtbl>()
+            == std::mem::size_of::<IApplication3_Vtbl>()
+    );
+
+    const ON_EXPLICIT_SHUTDOWN: i32 = 1;
+
+    fn set_explicit_dispatcher_shutdown(app: &Application) -> Result<(), String> {
+        let policy = app
+            .cast::<IApplication3>()
+            .map_err(|error| format!("WinUI dispatcher lifetime interface: {error}"))?;
+        // SAFETY: QI verified IApplication3. The pinned projection and SDK IDL
+        // agree on the IInspectable base and both property accessor slots.
+        // This runs exclusively on the XAML STA in Application::Start.
+        let vtable =
+            unsafe { &*std::ptr::from_ref(policy.vtable()).cast::<Application3ShutdownVtbl>() };
+        let mut actual = -1;
+        unsafe {
+            (vtable.set)(policy.as_raw(), ON_EXPLICIT_SHUTDOWN)
+                .ok()
+                .map_err(|error| format!("Set WinUI dispatcher shutdown mode: {error}"))?;
+            (vtable.get)(policy.as_raw(), &mut actual)
+                .ok()
+                .map_err(|error| format!("Read WinUI dispatcher shutdown mode: {error}"))?;
+        }
+        if actual != ON_EXPLICIT_SHUTDOWN {
+            return Err(format!(
+                "Unexpected WinUI dispatcher shutdown mode: {actual}"
+            ));
+        }
+        Ok(())
     }
 
     /// Composed `Application` subclass: a XAML metadata provider lets the
