@@ -546,7 +546,16 @@ impl Runtime {
         if self.overlay.is_none() {
             self.overlay = Some(WindowsOverlay::new_semantic()?);
         }
+        #[cfg(feature = "test-fixture-target")]
+        let overlay_started = Instant::now();
         let result = self.overlay.as_mut().unwrap().show_semantic(frame);
+        #[cfg(feature = "test-fixture-target")]
+        if self.fixture_input.is_some() {
+            crate::gui_error::log_event(&format!(
+                "semantic presentation stage: overlay_show_us={}",
+                overlay_started.elapsed().as_micros()
+            ));
+        }
         if result.is_err() {
             self.overlay = None;
         }
