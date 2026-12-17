@@ -4,7 +4,7 @@ mod theme;
 
 use clickless_core::config::editor::{SettingsEditor, fields_from_config};
 use clickless_core::config::editor_controls::{
-    CHOICE_OPTIONS, DraftValue, apply_preset, draft_value, fields_with_draft,
+    DraftValue, apply_preset, choice_options, draft_value, fields_with_draft,
 };
 use clickless_core::config::settings_model::SETTINGS;
 use clickless_core::config::{Config, SettingDescriptor, SettingKind, SettingsPage, parse_hex_rgb};
@@ -211,7 +211,12 @@ fn values(config: &Config) -> BTreeMap<&'static str, DraftValue> {
             let raw = draft_value(&fields, d.key);
             let value = match d.kind {
                 SettingKind::Toggle => DraftValue::Flag(raw == "On"),
-                SettingKind::Choice => DraftValue::Choice(usize::from(raw == "simple")),
+                SettingKind::Choice => DraftValue::Choice(
+                    choice_options(d.key)
+                        .iter()
+                        .position(|(_, token)| *token == raw)
+                        .unwrap_or(0),
+                ),
                 _ => DraftValue::Text(raw),
             };
             (d.key, value)
@@ -462,7 +467,9 @@ impl Settings {
         }
         self.capture = None;
         let config = if reset {
-            self.defaults.config.clone()
+            let mut config = self.defaults.config.clone();
+            config.semantic_hotkey = self.editor.applied().semantic_hotkey;
+            config
         } else {
             self.editor.applied().clone()
         };
@@ -504,9 +511,17 @@ impl Settings {
             return;
         }
         let config = self.editor.draft().clone();
+        #[cfg(windows)]
+        let expected = self.editor.applied().clone();
         let path = self.path.clone();
         let callback = self.apply.clone();
         let standalone = callback.is_none();
+        let restart = config.semantic_hotkey != self.editor.applied().semantic_hotkey;
+        if restart && !self.semantic_access().0 {
+            self.error = Some(self.semantic_access().1.into());
+            cx.notify();
+            return;
+        }
         self.pending = true;
         self.message = if save { "Saving…" } else { "Applying…" }.into();
         cx.notify();
@@ -519,7 +534,17 @@ impl Settings {
                 None => Ok(()),
             };
             let save_result = if apply_result.is_ok() && save {
-                config.save_to_file(path).map_err(|e| e.to_string())
+                #[cfg(windows)]
+                let result = if standalone {
+                    clickless_platform::windows::lifecycle::save_standalone_config(
+                        &config, &expected, &path,
+                    )
+                } else {
+                    config.save_to_file(path).map_err(|e| e.to_string())
+                };
+                #[cfg(not(windows))]
+                let result = config.save_to_file(path).map_err(|e| e.to_string());
+                result
             } else {
                 Ok(())
             };
@@ -552,6 +577,8 @@ impl Settings {
                     this.error = saved.err();
                     this.message = if this.error.is_some() {
                         "Applied, but Save failed. Correct the file access and retry."
+                    } else if save && restart {
+                        "Saved for next launch. Restart Clickless."
                     } else if save {
                         "Saved"
                     } else {
@@ -598,6 +625,15 @@ impl Settings {
         cx.notify();
     }
 
+    fn semantic_access(&self) -> (bool, &'static str) {
+        clickless_core::config::settings_model::semantic_activation_access(
+            cfg!(windows),
+            cfg!(feature = "semantic-hints"),
+            self.apply.is_some(),
+            std::env::var_os("CLICKLESS_SEMANTIC_HOTKEY").is_some(),
+        )
+    }
+
     fn control(&self, d: &SettingDescriptor, cx: &mut Context<Self>) -> AnyElement {
         let key = d.key;
         match self.values.get(key) {
@@ -613,14 +649,31 @@ impl Settings {
                 .flex()
                 .gap_2()
                 .children(
-                    CHOICE_OPTIONS
+                    choice_options(key)
                         .iter()
                         .enumerate()
                         .map(|(index, &(label, _))| {
+                            let accessible = if key == "semantic_hotkey" {
+                                match (index, *selected == index) {
+                                    (0, true) => "Semantic navigation: Off (selected)",
+                                    (1, true) => "Semantic navigation: F8 (selected)",
+                                    (2, true) => "Semantic navigation: F9 (selected)",
+                                    (0, false) => "Semantic navigation: Off",
+                                    (1, false) => "Semantic navigation: F8",
+                                    (2, false) => "Semantic navigation: F9",
+                                    _ => label,
+                                }
+                            } else {
+                                label
+                            };
                             Button::new((key, index))
                                 .label(label)
+                                .accessibility_label(accessible)
                                 .selected(*selected == index)
-                                .disabled(self.pending)
+                                .disabled(
+                                    self.pending
+                                        || (key == "semantic_hotkey" && !self.semantic_access().0),
+                                )
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.change(key, DraftValue::Choice(index), cx)
                                 }))
@@ -704,7 +757,11 @@ impl Settings {
                 div()
                     .text_size(px(13.))
                     .text_color(palette.secondary)
-                    .child(d.description),
+                    .child(if d.key == "semantic_hotkey" {
+                        self.semantic_access().1
+                    } else {
+                        d.description
+                    }),
             );
         let mut row = div()
             .flex()
@@ -1189,6 +1246,7 @@ impl Render for Settings {
                 Button::new("save")
                     .primary()
                     .label("Save")
+                    .accessibility_label("Save")
                     .disabled(self.pending || self.invalid || !(self.dirty() || self.unsaved))
                     .on_click(cx.listener(|this, _, _, cx| this.submit(true, cx))),
             );

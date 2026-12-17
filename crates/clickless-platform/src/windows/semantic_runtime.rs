@@ -1,0 +1,1339 @@
+//! Opt-in move-only semantic runtime. The hook records bounded key intent;
+//! worker IPC and layered-window presentation happen outside the callback.
+use super::hint_probe::daemon_scope::{DaemonScope, DaemonWatch};
+use super::hint_probe::transport::Worker;
+use super::overlay::WindowsOverlay;
+use clickless_core::backend::OutputBackend;
+use clickless_core::config::SemanticHotkey;
+use clickless_core::hints::Outcome;
+use clickless_core::hints::key_ownership::{KeyOwnership, Owner, PhysicalKeyId};
+use clickless_core::hints::lifecycle::{Controller, Request, Scope};
+use clickless_core::hints::presentation::{
+    SemanticFrame, SemanticStatus, semantic_frame, status_frame,
+};
+use clickless_core::hints::snapshot::{DiscoverySnapshot, PointOrigin, SelectionToken};
+use std::collections::VecDeque;
+use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+use windows_sys::Win32::UI::WindowsAndMessaging::KBDLLHOOKSTRUCT;
+
+#[cfg(test)]
+const ACTIVATION: u32 = 0x77; // F8 fixture default.
+
+fn activation_vk(hotkey: SemanticHotkey) -> u32 {
+    match hotkey {
+        SemanticHotkey::F8 => 0x77,
+        SemanticHotkey::F9 => 0x78,
+    }
+}
+const ESC: u32 = 0x1b;
+const BACKSPACE: u32 = 0x08;
+const QUEUE_CAP: usize = 16;
+const IPC_BUDGET: Duration = Duration::from_millis(500);
+const SESSION_BUDGET: Duration = Duration::from_secs(20);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Intent {
+    Activate,
+    Letter(char),
+    Backspace,
+}
+
+fn label(vk: u32) -> Option<char> {
+    if !(0x41..=0x5a).contains(&vk) {
+        return None;
+    }
+    let key = char::from_u32(vk)?.to_ascii_lowercase();
+    "asdfghjkl".contains(key).then_some(key)
+}
+
+struct HookKey {
+    id: PhysicalKeyId,
+    vk: u32,
+    down: bool,
+    injected: bool,
+}
+
+struct Capture {
+    activation: u32,
+    owners: KeyOwnership,
+    queue: VecDeque<Intent>,
+    active: bool,
+    ready: bool,
+    cancelled: bool,
+}
+
+impl Capture {
+    fn new(activation: u32) -> Self {
+        Self {
+            activation,
+            owners: KeyOwnership::default(),
+            queue: VecDeque::with_capacity(QUEUE_CAP),
+            active: false,
+            ready: false,
+            cancelled: false,
+        }
+    }
+
+    fn cancel(&mut self) {
+        if self.active {
+            self.cancelled = true;
+        }
+        self.active = false;
+        self.ready = false;
+        self.queue.clear();
+    }
+
+    // An empty/unavailable result is informational, not an input mode.
+    // Keep ownership of earlier captured key-ups but never capture a new
+    // key because a status banner is visible.
+    fn key_during_status(
+        &mut self,
+        key: HookKey,
+        allowed: bool,
+        modifiers_held: bool,
+    ) -> Option<bool> {
+        if key.down && !key.injected {
+            self.cancelled = true;
+        }
+        self.key(key, allowed, false, modifiers_held)
+    }
+
+    fn key(
+        &mut self,
+        key: HookKey,
+        allowed: bool,
+        can_start: bool,
+        modifiers_held: bool,
+    ) -> Option<bool> {
+        if key.injected {
+            if self.active {
+                self.cancel();
+                return Some(false);
+            }
+            return None;
+        }
+        // A modifier chord must not resolve a label, including when the
+        // modifier was held before the hook observed its down event.
+        // Cancelling does not discard ownership of previously held keys.
+        if !allowed || (key.down && modifiers_held) {
+            self.cancel();
+        }
+        if !key.down {
+            return (self.owners.up(key.id) == Owner::Captured).then_some(true);
+        }
+        let activation = allowed
+            && can_start
+            && !self.active
+            && !self.cancelled
+            && key.vk == self.activation
+            && self.owners.is_empty()
+            && !modifiers_held;
+        let semantic_key = self.active
+            && (key.vk == self.activation
+                || matches!(key.vk, ESC | BACKSPACE)
+                || label(key.vk).is_some());
+        let owner = if activation || semantic_key {
+            Owner::Captured
+        } else {
+            Owner::Passthrough
+        };
+        let decision = self.owners.down(key.id, owner);
+        if decision.owner == Owner::Passthrough {
+            if decision.fresh && self.active {
+                self.cancel();
+            }
+            return None;
+        }
+        if !decision.fresh {
+            return Some(true);
+        }
+        if activation {
+            self.active = true;
+            self.queue.push_back(Intent::Activate);
+        } else if key.vk == ESC
+            || key.vk == self.activation
+            || !self.ready
+            || self.queue.len() >= QUEUE_CAP
+        {
+            self.cancel();
+        } else {
+            let intent = if key.vk == BACKSPACE {
+                Intent::Backspace
+            } else if let Some(letter) = label(key.vk) {
+                Intent::Letter(letter)
+            } else {
+                self.cancel();
+                return Some(true);
+            };
+            self.queue.push_back(intent);
+        }
+        Some(true)
+    }
+}
+
+struct Discover {
+    generation: u64,
+    until: Instant,
+}
+
+struct WarmWorker {
+    discover: SyncSender<Discover>,
+    commands: SyncSender<Verify>,
+    replies: Receiver<Reply>,
+    thread: JoinHandle<()>,
+}
+
+struct Verify {
+    token: SelectionToken,
+    until: Instant,
+}
+
+enum Reply {
+    Discovered(Result<DiscoverySnapshot, String>),
+    Verified(Result<SelectionToken, String>),
+}
+
+// Check the exact boundary between UI presentation and worker replies.
+// A reply never creates permission to dispatch just by arriving on a channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplyPhase {
+    Discovery,
+    Verification,
+}
+
+#[derive(Clone, Copy)]
+struct ReplyBoundary {
+    active: bool,
+    cancelled: bool,
+    ready: bool,
+    queued: bool,
+    scoped: bool,
+    presented: bool,
+    verification_until: Option<Instant>,
+    discovery_until: Instant,
+    session_until: Instant,
+}
+
+impl ReplyBoundary {
+    fn permits(self, phase: ReplyPhase, now: Instant) -> bool {
+        if !self.active || self.cancelled || self.ready || self.queued || now >= self.session_until
+        {
+            return false;
+        }
+        match phase {
+            ReplyPhase::Discovery => {
+                !self.scoped
+                    && !self.presented
+                    && self.verification_until.is_none()
+                    && now < self.discovery_until
+            }
+            ReplyPhase::Verification => {
+                self.scoped
+                    && !self.presented
+                    && self.verification_until.is_some_and(|until| now < until)
+            }
+        }
+    }
+}
+
+// Fault controls exist only in the separately compiled, scoped fixture.
+// They delay daemon reply acceptance, never bypass the real provider.
+#[cfg(feature = "test-fixture-target")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FixtureFault {
+    HoldDiscovery,
+    HoldVerification,
+    HideFailure,
+}
+
+#[cfg(feature = "test-fixture-target")]
+fn take_fixture_fault() -> Result<Option<FixtureFault>, String> {
+    let Some(path) = std::env::var_os("CLICKLESS_SEMANTIC_TEST_FAULT_FILE") else {
+        return Ok(None);
+    };
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("Cannot read fixture fault: {error}")),
+    };
+    std::fs::remove_file(&path)
+        .map_err(|error| format!("Cannot consume fixture fault: {error}"))?;
+    match raw.trim() {
+        "hold-discovery" => Ok(Some(FixtureFault::HoldDiscovery)),
+        "hold-verification" => Ok(Some(FixtureFault::HoldVerification)),
+        "hide-failure" => Ok(Some(FixtureFault::HideFailure)),
+        _ => Err("Unknown fixture fault".into()),
+    }
+}
+
+struct Session {
+    #[cfg(feature = "test-fixture-target")]
+    fixture_fault: Option<FixtureFault>,
+    local: DaemonScope,
+    request: Request,
+    scope: Option<Scope>,
+    presentation: Option<SemanticFrame>,
+    commands: SyncSender<Verify>,
+    replies: Receiver<Reply>,
+    thread: JoinHandle<()>,
+    expires: Instant,
+    discovery_until: Instant,
+    last_check: Instant,
+    verify_until: Option<Instant>,
+}
+
+pub(super) struct Runtime {
+    capture: Capture,
+    controller: Controller,
+    watch: DaemonWatch,
+    overlay: Option<WindowsOverlay>,
+    session: Option<Session>,
+    retired: Option<JoinHandle<()>>,
+    warm: Option<WarmWorker>,
+    warm_retry_at: Instant,
+    epoch: u64,
+    status_until: Option<Instant>,
+    activation_stamp: Option<(usize, u64)>,
+    #[cfg(feature = "test-fixture-target")]
+    fixture_input: Option<(usize, usize)>,
+    #[cfg(feature = "test-fixture-target")]
+    hook_samples: Vec<u64>,
+    #[cfg(feature = "test-fixture-target")]
+    hook_consumed: usize,
+    #[cfg(feature = "test-fixture-target")]
+    hook_reported: bool,
+}
+
+impl Runtime {
+    pub(super) fn from_config(configured: Option<SemanticHotkey>) -> Result<Option<Self>, String> {
+        // Explicit environment override retained for existing fixture and
+        // developer use. Invalid input fails closed, never picks a default.
+        let hotkey = match std::env::var_os("CLICKLESS_SEMANTIC_HOTKEY") {
+            Some(value) => {
+                SemanticHotkey::parse(value.to_str().ok_or("Invalid semantic activation key")?)
+                    .map_err(|error| error.to_string())?
+            }
+            None => configured,
+        };
+        let Some(hotkey) = hotkey else {
+            return Ok(None);
+        };
+        let activation = activation_vk(hotkey);
+        if super::scancode::vk_to_logical(activation).is_some() {
+            return Err("Semantic activation conflicts with a legacy key".into());
+        }
+        super::hint_probe::verify_startup_dpi()?;
+        #[cfg(feature = "test-fixture-target")]
+        let fixture_input = fixture_input()?;
+        Ok(Some(Self {
+            capture: Capture::new(activation),
+            controller: Controller::default(),
+            watch: DaemonWatch::start()?,
+            overlay: None,
+            session: None,
+            retired: None,
+            warm: None,
+            warm_retry_at: Instant::now(),
+            epoch: 0,
+            status_until: None,
+            activation_stamp: None,
+            #[cfg(feature = "test-fixture-target")]
+            fixture_input,
+            #[cfg(feature = "test-fixture-target")]
+            hook_samples: Vec::with_capacity(1024),
+            #[cfg(feature = "test-fixture-target")]
+            hook_consumed: 0,
+            #[cfg(feature = "test-fixture-target")]
+            hook_reported: false,
+        }))
+    }
+
+    pub(super) fn key(&mut self, key: KBDLLHOOKSTRUCT, down: bool, allowed: bool) -> Option<bool> {
+        let Ok(scan) = u16::try_from(key.scanCode) else {
+            self.capture.cancel();
+            return Some(false);
+        };
+        let modifiers = down
+            && (self.capture.active || key.vkCode == self.capture.activation)
+            && [0x10, 0x11, 0x12, 0x5b, 0x5c]
+                .iter()
+                .any(|vk| unsafe { GetAsyncKeyState(*vk) } < 0);
+        let injected = key.flags & 0x10 != 0;
+        // The separately compiled fixture binary can receive marked OS
+        // synthetic key events ONLY while the exact fixture HWND is foreground.
+        // No worker targeting or native point verification is bypassed.
+        #[cfg(feature = "test-fixture-target")]
+        let injected = injected
+            && !self.fixture_input.is_some_and(|(hwnd, nonce)| {
+                key.flags & 2 == 0
+                    && key.dwExtraInfo == nonce
+                    && unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }
+                        as usize
+                        == hwnd
+            });
+        let was_active = self.capture.active;
+        let hook_key = HookKey {
+            id: PhysicalKeyId::from_windows(scan, key.flags & 1 != 0, key.vkCode),
+            vk: key.vkCode,
+            down,
+            injected,
+        };
+        let outcome = if self.status_until.is_some() {
+            self.capture.key_during_status(hook_key, allowed, modifiers)
+        } else {
+            self.capture.key(
+                hook_key,
+                allowed,
+                self.session.is_none() && self.retired.is_none(),
+                modifiers,
+            )
+        };
+        if !was_active && self.capture.active {
+            // Record native foreground identity at key time, not after
+            // a later message-loop drain may have changed focus.
+            self.activation_stamp = self.watch.activation_stamp().ok();
+            if self.activation_stamp.is_none() {
+                self.capture.cancel();
+            }
+        }
+        outcome
+    }
+
+    #[cfg(feature = "test-fixture-target")]
+    pub(super) fn fixture_hook_start(&self, key: &KBDLLHOOKSTRUCT) -> Option<Instant> {
+        if self.hook_samples.len() == 1024 {
+            return None;
+        }
+        self.fixture_input
+            .filter(|(hwnd, nonce)| {
+                key.flags & 0x12 == 0x10
+                    && key.dwExtraInfo == *nonce
+                    && unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }
+                        as usize
+                        == *hwnd
+            })
+            .map(|_| Instant::now())
+    }
+
+    #[cfg(feature = "test-fixture-target")]
+    pub(super) fn fixture_hook_sample(&mut self, started: Instant, consumed: bool) {
+        if self.hook_samples.len() < 1024 {
+            self.hook_samples
+                .push(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
+            self.hook_consumed += usize::from(consumed);
+        }
+    }
+
+    #[cfg(feature = "test-fixture-target")]
+    fn report_hook_samples(&mut self) {
+        if self.hook_reported || self.hook_samples.len() != 1024 {
+            return;
+        }
+        self.hook_reported = true;
+        self.hook_samples.sort_unstable();
+        let samples = &self.hook_samples;
+        crate::gui_error::log_event(&format!(
+            "semantic hook metrics: n=1024 consumed={} passthrough={} p50_ns={} p95_ns={} p99_ns={} max_ns={}",
+            self.hook_consumed,
+            1024 - self.hook_consumed,
+            samples[511],
+            samples[972],
+            samples[1013],
+            samples[1023]
+        ));
+    }
+
+    pub(super) fn request_cancel(&mut self) {
+        self.capture.cancel();
+    }
+
+    fn show(&mut self, frame: &SemanticFrame) -> Result<(), String> {
+        if self.overlay.is_none() {
+            self.overlay = Some(WindowsOverlay::new_semantic()?);
+        }
+        let result = self.overlay.as_mut().unwrap().show_semantic(frame);
+        if result.is_err() {
+            self.overlay = None;
+        }
+        result
+    }
+
+    fn hide(&mut self) -> Result<(), String> {
+        if let Some(overlay) = self.overlay.as_mut() {
+            let result = overlay.hide_semantic();
+            if result.is_err() {
+                self.overlay = None;
+            }
+            result?;
+        }
+        Ok(())
+    }
+
+    fn retire(&mut self) {
+        if let Some(session) = self.session.take() {
+            // Dropping channels cancels the generation; the thread owns the
+            // authenticated job and has bounded IPC/idle deadlines.
+            self.retired = Some(session.thread);
+        }
+    }
+
+    fn reap(&mut self) {
+        if self.warm.as_ref().is_some_and(|w| w.thread.is_finished())
+            && let Some(warm) = self.warm.take()
+        {
+            let _ = warm.thread.join();
+            self.warm_retry_at = Instant::now() + IPC_BUDGET;
+        }
+        if self.retired.as_ref().is_some_and(JoinHandle::is_finished)
+            && let Some(thread) = self.retired.take()
+        {
+            let _ = thread.join();
+        }
+    }
+
+    pub(super) fn stop(&mut self) {
+        self.capture.cancel();
+        self.capture.cancelled = false;
+        self.controller.cancel();
+        self.activation_stamp = None;
+        self.status_until = None;
+        self.retire();
+        if let Some(warm) = self.warm.take() {
+            self.retired = Some(warm.thread);
+        }
+        let _ = self.hide();
+    }
+
+    fn status(&mut self, status: SemanticStatus) -> Result<(), String> {
+        let frame = status_frame(&crate::display::monitor_rects(), status)?;
+        self.show(&frame)?;
+        self.capture.cancel();
+        self.capture.cancelled = false;
+        self.status_until = Some(Instant::now() + Duration::from_secs(2));
+        Ok(())
+    }
+
+    // Keep at most one authenticated, idle worker. Warming does not scan
+    // the desktop, and may never dispatch an action. Startup has its own
+    // bounded preparation budget; discovery and verification still have
+    // the original 500 ms action deadlines.
+    fn warm_worker(&mut self) -> Result<(), String> {
+        if self.warm.is_some() || self.session.is_some() || self.retired.is_some() {
+            return Ok(());
+        }
+        if Instant::now() < self.warm_retry_at {
+            return Ok(());
+        }
+        self.epoch = self.epoch.checked_add(1).ok_or("Worker epoch exhausted")?;
+        let epoch = self.epoch;
+        let executable = std::env::current_exe().map_err(|_| "Worker executable unavailable")?;
+        let (discover, discover_rx) = sync_channel::<Discover>(1);
+        let (commands, command_rx) = sync_channel::<Verify>(1);
+        let (reply_tx, replies) = sync_channel(1);
+        let thread = thread::Builder::new()
+            .name("clickless-semantic-session".into())
+            .spawn(move || {
+                let preparation = (|| {
+                    let until = Instant::now() + Duration::from_secs(2);
+                    let mut worker = Worker::spawn(&executable, epoch, until)?;
+                    worker.prepare(until)?;
+                    Ok::<_, String>(worker)
+                })();
+                let mut worker = match preparation {
+                    Ok(worker) => worker,
+                    Err(error) => {
+                        let _ = reply_tx.send(Reply::Discovered(Err(error)));
+                        return;
+                    }
+                };
+                let Ok(discovery) = discover_rx.recv_timeout(Duration::from_secs(60)) else {
+                    return;
+                };
+                let result = (|| {
+                    if Instant::now() >= discovery.until {
+                        return Err("Semantic discovery expired".into());
+                    }
+                    let snapshot = worker.discover(discovery.generation, discovery.until)?;
+                    Ok((worker, snapshot))
+                })();
+                let (mut worker, snapshot) = match result {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        let _ = reply_tx.send(Reply::Discovered(Err(error)));
+                        return;
+                    }
+                };
+                if reply_tx.send(Reply::Discovered(Ok(snapshot))).is_err() {
+                    return;
+                }
+                if let Ok(verify) = command_rx.recv_timeout(SESSION_BUDGET) {
+                    let result = worker.verify(verify.token, verify.until);
+                    let _ = reply_tx.send(Reply::Verified(result));
+                }
+            })
+            .map_err(|_| "Cannot start semantic supervisor")?;
+        self.warm = Some(WarmWorker {
+            discover,
+            commands,
+            replies,
+            thread,
+        });
+        Ok(())
+    }
+
+    fn start(&mut self, clock: Instant) -> Result<(), String> {
+        let started = Instant::now();
+        let local = self.watch.capture()?;
+        if self.activation_stamp.take() != Some(local.activation_stamp()) {
+            return Err("Foreground changed since semantic activation".into());
+        }
+        #[cfg(feature = "test-fixture-target")]
+        if self
+            .fixture_input
+            .is_some_and(|(hwnd, _)| local.controller_scope(1).window.token != hwnd as u64)
+        {
+            return Err("Fixture foreground scope changed".into());
+        }
+        #[cfg(feature = "test-fixture-target")]
+        let fixture_fault = if self.fixture_input.is_some() {
+            take_fixture_fault()?
+        } else {
+            None
+        };
+        self.warm_worker()?;
+        if self.warm.is_none() {
+            return Err("Semantic worker unavailable".into());
+        }
+        let request = self
+            .controller
+            .begin(
+                local.controller_scope(self.epoch),
+                millis(clock),
+                500,
+                10_000,
+            )
+            .map_err(|_| "Cannot begin semantic generation")?;
+        #[cfg(feature = "test-fixture-target")]
+        if self.fixture_input.is_some() {
+            crate::gui_error::log_event("semantic fixture: activation accepted");
+        }
+        let pending = status_frame(&local.monitor_rects(), SemanticStatus::Scanning)?;
+        self.show(&pending)?;
+        let until = started + IPC_BUDGET;
+        let WarmWorker {
+            discover,
+            commands,
+            replies,
+            thread,
+        } = self.warm.take().ok_or("Semantic worker unavailable")?;
+        let sent = discover.try_send(Discover {
+            generation: request.generation(),
+            until,
+        });
+        self.session = Some(Session {
+            #[cfg(feature = "test-fixture-target")]
+            fixture_fault,
+            local,
+            request,
+            scope: None,
+            presentation: None,
+            commands,
+            replies,
+            thread,
+            expires: started + SESSION_BUDGET,
+            discovery_until: until,
+            last_check: started,
+            verify_until: None,
+        });
+        sent.map_err(|_| "Semantic discovery unavailable".to_string())?;
+        #[cfg(feature = "test-fixture-target")]
+        if fixture_fault == Some(FixtureFault::HoldDiscovery) {
+            crate::gui_error::log_event("semantic fault: discovery dispatched; reply held");
+        }
+        Ok(())
+    }
+
+    fn redraw(&mut self) -> Result<(), String> {
+        let snapshot = self
+            .controller
+            .snapshot()
+            .ok_or("No active semantic snapshot")?;
+        let monitors: Vec<_> = snapshot.monitors().iter().map(|m| m.bounds).collect();
+        let frame = semantic_frame(self.controller.visible(), &monitors, snapshot.truncated())?;
+        self.show(&frame)?;
+        self.session
+            .as_mut()
+            .ok_or("No semantic session")?
+            .presentation = Some(frame);
+        self.capture.ready = true;
+        #[cfg(feature = "test-fixture-target")]
+        if self.fixture_input.is_some() {
+            crate::gui_error::log_event("semantic fixture: labels presented");
+        }
+        Ok(())
+    }
+
+    fn handle_key(&mut self, intent: Intent, clock: Instant) -> Result<(), String> {
+        let session = self.session.as_mut().ok_or("No semantic session")?;
+        let scope = session.scope.ok_or("Semantic labels are not ready")?;
+        self.watch.still_current(&session.local)?;
+        let now = millis(clock);
+        let outcome = match intent {
+            Intent::Letter(key) => self.controller.press(key, scope, now),
+            Intent::Backspace => self.controller.backspace(scope, now),
+            Intent::Activate => return Err("Unexpected semantic activation".into()),
+        };
+        match outcome {
+            Outcome::Pending | Outcome::NoMatch => self.redraw(),
+            Outcome::Selected { target, .. } => {
+                if !session
+                    .presentation
+                    .as_ref()
+                    .is_some_and(|p| p.directly_visible(target.id))
+                    || !self.capture.queue.is_empty()
+                {
+                    return Err(
+                        "Semantic label not independently visible; narrow or use grid".into(),
+                    );
+                }
+                let token = self
+                    .controller
+                    .selection()
+                    .ok_or("Selection token missing")?;
+                self.capture.ready = false;
+                // Synchronous native presentation acknowledgment precedes
+                // the verification request. A failed hide never dispatches.
+                #[cfg(feature = "test-fixture-target")]
+                if session.fixture_fault == Some(FixtureFault::HideFailure) {
+                    return Err("semantic fault: simulated selection hide failure".into());
+                }
+                self.hide()?;
+                let session = self.session.as_mut().ok_or("No semantic session")?;
+                session.presentation = None;
+                let until = Instant::now() + IPC_BUDGET;
+                session.verify_until = Some(until);
+                session
+                    .commands
+                    .try_send(Verify { token, until })
+                    .map_err(|_| "Semantic verification unavailable".to_string())?;
+                #[cfg(feature = "test-fixture-target")]
+                if session.fixture_fault == Some(FixtureFault::HoldVerification) {
+                    crate::gui_error::log_event(
+                        "semantic fault: verification dispatched; reply held",
+                    );
+                }
+                Ok(())
+            }
+            Outcome::Closed => Err("Semantic selection expired".into()),
+        }
+    }
+
+    fn handle_reply(
+        &mut self,
+        reply: Reply,
+        clock: Instant,
+        out: &mut impl OutputBackend,
+    ) -> Result<(), String> {
+        let session = self.session.as_mut().ok_or("No semantic session")?;
+        let phase = match &reply {
+            Reply::Discovered(_) => ReplyPhase::Discovery,
+            Reply::Verified(_) => ReplyPhase::Verification,
+        };
+        let boundary = ReplyBoundary {
+            active: self.capture.active,
+            cancelled: self.capture.cancelled,
+            ready: self.capture.ready,
+            queued: !self.capture.queue.is_empty(),
+            scoped: session.scope.is_some(),
+            presented: session.presentation.is_some(),
+            verification_until: session.verify_until,
+            discovery_until: session.discovery_until,
+            session_until: session.expires,
+        };
+        if !boundary.permits(phase, Instant::now()) {
+            return Err("Semantic reply arrived outside its presentation phase".into());
+        }
+        match reply {
+            Reply::Discovered(result) => {
+                let snapshot = result?;
+                let scope = self.watch.correlate(
+                    &session.local,
+                    &snapshot,
+                    self.epoch,
+                    session.request.generation(),
+                )?;
+                let candidates: Vec<_> = snapshot
+                    .candidates()
+                    .iter()
+                    .copied()
+                    .filter(|c| c.point_origin == PointOrigin::ProviderPoint)
+                    .collect();
+                #[cfg(feature = "test-fixture-target")]
+                if self.fixture_input.is_some() {
+                    crate::gui_error::log_event(&format!(
+                        "semantic fixture: {} provider points of {} candidates",
+                        candidates.len(),
+                        snapshot.candidates().len()
+                    ));
+                }
+                if !boundary.permits(phase, Instant::now()) {
+                    return Err("Semantic discovery expired before presentation".into());
+                }
+                if candidates.is_empty() {
+                    self.stop();
+                    return self.status(SemanticStatus::Empty);
+                }
+                let partial =
+                    snapshot.truncated() || candidates.len() != snapshot.candidates().len();
+                let snapshot = DiscoverySnapshot::new(
+                    snapshot.worker_epoch(),
+                    snapshot.generation(),
+                    snapshot.window(),
+                    snapshot.coordinate_space(),
+                    snapshot.monitors().to_vec(),
+                    candidates,
+                )
+                .map_err(|_| "Invalid provider-point snapshot")?
+                .with_truncated(partial);
+                self.controller
+                    .accept_correlated(
+                        session.request,
+                        session.local.controller_scope(self.epoch),
+                        scope,
+                        millis(clock),
+                        snapshot,
+                    )
+                    .map_err(|_| "Semantic discovery expired or stale")?;
+                session.scope = Some(scope);
+                self.redraw()
+            }
+            Reply::Verified(result) => {
+                let observed = result?;
+                let scope = session.scope.ok_or("Semantic scope missing")?;
+                let until = session
+                    .verify_until
+                    .ok_or("Unexpected semantic verification")?;
+                // The phase gate above requires successful hide and a live
+                // verification deadline. Recheck time after the native oracle.
+                let requested = self
+                    .controller
+                    .selection()
+                    .ok_or("Selection token missing")?;
+                let token = self
+                    .controller
+                    .take_verified(requested, scope, millis(clock), Some(observed))
+                    .ok_or("Semantic verification did not match")?;
+                let point = self.watch.checked_point(&session.local, token)?;
+                if Instant::now() >= until
+                    || !boundary.permits(phase, Instant::now())
+                    || [0x10, 0x11, 0x12, 0x5b, 0x5c]
+                        .iter()
+                        .any(|vk| unsafe { GetAsyncKeyState(*vk) } < 0)
+                {
+                    return Err("Semantic point expired or interrupted before output".into());
+                }
+                // Exactly one existing absolute pointer move. No click,
+                // invocation, inferred center, retry or automatic next mode.
+                out.move_abs_physical(point.0, point.1)?;
+                self.stop();
+                Ok(())
+            }
+        }
+    }
+
+    fn pump_inner(
+        &mut self,
+        clock: Instant,
+        allowed: bool,
+        out: &mut impl OutputBackend,
+    ) -> Result<(), String> {
+        self.reap();
+        if !allowed {
+            self.capture.cancel();
+            if self.warm.is_some() || self.capture.cancelled {
+                self.stop();
+            }
+            return Ok(());
+        }
+        // Cancellation wins over both worker warming and queued replies.
+        if self.capture.cancelled {
+            #[cfg(feature = "test-fixture-target")]
+            if let Some(session) = self.session.as_ref() {
+                let now = Instant::now();
+                match session.fixture_fault {
+                    Some(FixtureFault::HoldDiscovery)
+                        if session.scope.is_none() && now < session.discovery_until =>
+                    {
+                        crate::gui_error::log_event(
+                            "semantic fault: pending discovery cancelled before deadline",
+                        );
+                    }
+                    Some(FixtureFault::HoldVerification)
+                        if session.verify_until.is_some_and(|until| now < until) =>
+                    {
+                        crate::gui_error::log_event(
+                            "semantic fault: pending verification cancelled before deadline",
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            self.stop();
+            return Ok(());
+        }
+        if self.session.is_none() && self.status_until.is_none() && !self.capture.active {
+            self.warm_worker()?;
+        }
+        if let Some(until) = self.status_until {
+            if Instant::now() >= until {
+                self.stop();
+            }
+            return Ok(());
+        }
+        if !self.capture.active {
+            return Ok(());
+        }
+        if let Some(session) = self.session.as_mut() {
+            if Instant::now() >= session.expires
+                || (session.scope.is_none() && Instant::now() >= session.discovery_until)
+                || session
+                    .verify_until
+                    .is_some_and(|until| Instant::now() >= until)
+            {
+                return Err("Semantic session expired".into());
+            }
+            if session.last_check.elapsed() >= Duration::from_millis(100) {
+                self.watch.still_current(&session.local)?;
+                session.last_check = Instant::now();
+            }
+            if let Some(scope) = session.scope {
+                self.controller.invalidate_if_changed(scope, millis(clock));
+                if self.controller.snapshot().is_none() && self.controller.selection().is_none() {
+                    return Err("Semantic session expired".into());
+                }
+            }
+        }
+        // Multiple key intents received before a presentation boundary
+        // cannot select a label from a not-yet-presented narrowed frame.
+        if self.capture.queue.len() > 1 {
+            return Err("Semantic input arrived before presentation".into());
+        }
+        if let Some(intent) = self.capture.queue.pop_front() {
+            if intent == Intent::Activate {
+                self.start(clock)?;
+            } else {
+                self.handle_key(intent, clock)?;
+            }
+        }
+        #[cfg(feature = "test-fixture-target")]
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|session| match session.fixture_fault {
+                Some(FixtureFault::HoldDiscovery) => session.scope.is_none(),
+                Some(FixtureFault::HoldVerification) => session.verify_until.is_some(),
+                _ => false,
+            })
+        {
+            // Keep the real reply in its bounded channel. The normal deadline
+            // and cancellation checks above still run on every pump.
+            return Ok(());
+        }
+        let reply = self
+            .session
+            .as_ref()
+            .map(|session| session.replies.try_recv());
+        match reply {
+            Some(Ok(reply)) => self.handle_reply(reply, clock, out),
+            Some(Err(TryRecvError::Disconnected)) => Err("Semantic worker disconnected".into()),
+            _ => Ok(()),
+        }
+    }
+
+    pub(super) fn pump(&mut self, clock: Instant, allowed: bool, out: &mut impl OutputBackend) {
+        #[cfg(feature = "test-fixture-target")]
+        self.report_hook_samples();
+        if let Err(error) = self.pump_inner(clock, allowed, out) {
+            self.stop();
+            crate::gui_error::log_event(&format!("semantic session cancelled: {error}"));
+            if allowed {
+                let _ = self.status(SemanticStatus::Unavailable);
+            }
+        }
+    }
+}
+
+// This parser and the injected-event exception are absent from production
+// semantic-hints builds. The test must still use the real foreground provider.
+#[cfg(feature = "test-fixture-target")]
+fn fixture_input() -> Result<Option<(usize, usize)>, String> {
+    let Some(value) = std::env::var_os("CLICKLESS_SEMANTIC_TEST_INPUT") else {
+        return Ok(None);
+    };
+    let (hwnd, nonce) = value
+        .to_str()
+        .and_then(|value| value.split_once(':'))
+        .ok_or("Invalid fixture input scope")?;
+    let hwnd = hwnd
+        .parse::<usize>()
+        .ok()
+        .filter(|value| *value != 0)
+        .ok_or("Invalid fixture window")?;
+    let nonce = nonce
+        .parse::<usize>()
+        .ok()
+        .filter(|value| *value != 0)
+        .ok_or("Invalid fixture input nonce")?;
+    Ok(Some((hwnd, nonce)))
+}
+
+fn millis(clock: Instant) -> u64 {
+    clock.elapsed().as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(vk: u32, down: bool, injected: bool) -> HookKey {
+        HookKey {
+            id: PhysicalKeyId::from_windows(0, false, vk),
+            vk,
+            down,
+            injected,
+        }
+    }
+
+    fn boundary(now: Instant) -> ReplyBoundary {
+        ReplyBoundary {
+            active: true,
+            cancelled: false,
+            ready: false,
+            queued: false,
+            scoped: false,
+            presented: false,
+            verification_until: None,
+            discovery_until: now + IPC_BUDGET,
+            session_until: now + SESSION_BUDGET,
+        }
+    }
+
+    #[test]
+    fn discovery_reply_requires_current_pending_phase() {
+        let now = Instant::now();
+        let pending = boundary(now);
+        assert!(pending.permits(ReplyPhase::Discovery, now));
+        assert!(!pending.permits(ReplyPhase::Verification, now));
+        assert!(!pending.permits(ReplyPhase::Discovery, pending.discovery_until));
+        for changed in [
+            ReplyBoundary {
+                cancelled: true,
+                ..pending
+            },
+            ReplyBoundary {
+                active: false,
+                ..pending
+            },
+            ReplyBoundary {
+                ready: true,
+                ..pending
+            },
+            ReplyBoundary {
+                queued: true,
+                ..pending
+            },
+            ReplyBoundary {
+                scoped: true,
+                ..pending
+            },
+            ReplyBoundary {
+                presented: true,
+                ..pending
+            },
+        ] {
+            assert!(!changed.permits(ReplyPhase::Discovery, now));
+        }
+    }
+
+    #[test]
+    fn verification_reply_requires_hidden_presentation_and_live_deadline() {
+        let now = Instant::now();
+        let pending = ReplyBoundary {
+            scoped: true,
+            verification_until: Some(now + IPC_BUDGET),
+            ..boundary(now)
+        };
+        assert!(pending.permits(ReplyPhase::Verification, now));
+        assert!(!pending.permits(ReplyPhase::Discovery, now));
+        assert!(!pending.permits(ReplyPhase::Verification, now + IPC_BUDGET));
+        for changed in [
+            ReplyBoundary {
+                cancelled: true,
+                ..pending
+            },
+            ReplyBoundary {
+                active: false,
+                ..pending
+            },
+            ReplyBoundary {
+                ready: true,
+                ..pending
+            },
+            ReplyBoundary {
+                queued: true,
+                ..pending
+            },
+            ReplyBoundary {
+                scoped: false,
+                ..pending
+            },
+            ReplyBoundary {
+                presented: true,
+                ..pending
+            },
+            ReplyBoundary {
+                verification_until: None,
+                ..pending
+            },
+            ReplyBoundary {
+                session_until: now,
+                ..pending
+            },
+        ] {
+            assert!(!changed.permits(ReplyPhase::Verification, now));
+        }
+    }
+
+    #[test]
+    fn activation_repeat_cancel_and_release_are_balanced() {
+        let mut capture = Capture::new(ACTIVATION);
+        assert_eq!(
+            capture.key(key(ACTIVATION, true, false), true, true, false),
+            Some(true)
+        );
+        assert_eq!(
+            capture.key(key(ACTIVATION, true, false), true, true, false),
+            Some(true)
+        );
+        assert_eq!(capture.queue.len(), 1);
+        assert_eq!(
+            capture.key(key(ESC, true, false), true, false, false),
+            Some(true)
+        );
+        assert!(capture.cancelled);
+        assert_eq!(
+            capture.key(key(ACTIVATION, false, false), false, false, false),
+            Some(true)
+        );
+        assert_eq!(
+            capture.key(key(ESC, false, false), false, false, false),
+            Some(true)
+        );
+        assert!(capture.owners.is_empty());
+    }
+
+    #[test]
+    fn passive_status_restores_typing_and_balances_prior_keys() {
+        let mut capture = Capture::new(ACTIVATION);
+        assert_eq!(
+            capture.key(key(ACTIVATION, true, false), true, true, false),
+            Some(true)
+        );
+        // Stop the failed activation, retaining ownership until release.
+        capture.cancel();
+        capture.cancelled = false;
+        assert!(!capture.active);
+        assert_eq!(
+            capture.key_during_status(key(ACTIVATION, false, false), true, false),
+            Some(true)
+        );
+        assert!(!capture.cancelled);
+        // A home-row letter must reach the foreground on its first press.
+        assert_eq!(
+            capture.key_during_status(key(0x41, true, false), true, false),
+            None
+        );
+        assert!(capture.cancelled);
+        assert!(capture.queue.is_empty());
+        assert_eq!(
+            capture.key_during_status(key(0x41, false, false), true, false),
+            None
+        );
+        assert!(capture.owners.is_empty());
+        capture.cancelled = false;
+        assert_eq!(
+            capture.key(key(ACTIVATION, true, false), true, true, false),
+            Some(true)
+        );
+        assert!(capture.active);
+    }
+
+    #[test]
+    fn configured_f9_does_not_capture_f8() {
+        let f9 = activation_vk(SemanticHotkey::F9);
+        let mut capture = Capture::new(f9);
+        assert_eq!(
+            capture.key(key(ACTIVATION, true, false), true, true, false),
+            None
+        );
+        capture.key(key(ACTIVATION, false, false), true, true, false);
+        assert_eq!(
+            capture.key(key(f9, true, false), true, true, false),
+            Some(true)
+        );
+        assert!(capture.active);
+        assert_eq!(
+            capture.key(key(f9, false, false), true, false, false),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn labels_accept_only_letter_virtual_keys() {
+        assert_eq!(label(0x41), Some('a'));
+        assert_eq!(label(0x4c), Some('l'));
+        for vk in 0x60..=0x6f {
+            assert_eq!(label(vk), None);
+        }
+    }
+
+    #[test]
+    fn injected_or_modified_activation_does_not_start() {
+        let mut capture = Capture::new(ACTIVATION);
+        assert_eq!(
+            capture.key(key(ACTIVATION, true, true), true, true, false),
+            None
+        );
+        assert_eq!(
+            capture.key(key(ACTIVATION, true, false), true, true, true),
+            None
+        );
+        assert!(!capture.active);
+    }
+
+    #[test]
+    fn modifier_held_without_observed_down_cancels_before_label() {
+        let mut capture = Capture::new(ACTIVATION);
+        capture.key(key(ACTIVATION, true, false), true, true, false);
+        capture.key(key(ACTIVATION, false, false), true, true, false);
+        capture.queue.clear();
+        capture.ready = true;
+        assert_eq!(capture.key(key(0x41, true, false), true, false, true), None);
+        assert!(capture.cancelled);
+        assert!(capture.queue.is_empty());
+        assert_eq!(
+            capture.key(key(0x41, false, false), false, false, false),
+            None
+        );
+        assert!(capture.owners.is_empty());
+    }
+
+    #[test]
+    fn unknown_key_cancels_and_keeps_held_captured_key_owned() {
+        let mut capture = Capture::new(ACTIVATION);
+        capture.key(key(ACTIVATION, true, false), true, true, false);
+        capture.queue.clear();
+        capture.ready = true;
+        assert_eq!(
+            capture.key(key(0x41, true, false), true, false, false),
+            Some(true)
+        );
+        assert_eq!(capture.queue.len(), 1);
+        assert_eq!(
+            capture.key(key(0x7b, true, false), true, false, false),
+            None
+        );
+        assert!(capture.cancelled);
+        assert!(capture.queue.is_empty());
+        assert_eq!(
+            capture.key(key(0x41, true, false), false, false, false),
+            Some(true)
+        );
+        assert_eq!(
+            capture.key(key(0x7b, false, false), false, false, false),
+            None
+        );
+        assert_eq!(
+            capture.key(key(0x41, false, false), false, false, false),
+            Some(true)
+        );
+        assert_eq!(
+            capture.key(key(ACTIVATION, false, false), false, false, false),
+            Some(true)
+        );
+        assert!(capture.owners.is_empty());
+        // Model the pump completing cancellation; a new activation is allowed.
+        capture.cancelled = false;
+        assert_eq!(
+            capture.key(key(ACTIVATION, true, false), true, true, false),
+            Some(true)
+        );
+        assert_eq!(capture.queue.pop_front(), Some(Intent::Activate));
+    }
+
+    #[test]
+    fn injected_release_does_not_clear_physical_ownership() {
+        let mut capture = Capture::new(ACTIVATION);
+        capture.key(key(ACTIVATION, true, false), true, true, false);
+        assert_eq!(
+            capture.key(key(ACTIVATION, false, true), true, false, false),
+            Some(false)
+        );
+        assert!(capture.cancelled);
+        assert!(!capture.owners.is_empty());
+        assert_eq!(
+            capture.key(key(ACTIVATION, false, false), false, false, false),
+            Some(true)
+        );
+        assert!(capture.owners.is_empty());
+    }
+
+    #[test]
+    fn ordinary_held_key_and_blocked_scope_prevent_activation() {
+        let mut capture = Capture::new(ACTIVATION);
+        capture.key(key(0x7b, true, false), true, true, false);
+        assert_eq!(
+            capture.key(key(ACTIVATION, true, false), true, true, false),
+            None
+        );
+        capture.key(key(0x7b, false, false), true, true, false);
+        // A repeated F8 cannot switch ownership after F12 is released.
+        assert_eq!(
+            capture.key(key(ACTIVATION, true, false), true, true, false),
+            None
+        );
+        capture.key(key(ACTIVATION, false, false), true, true, false);
+        assert!(capture.owners.is_empty());
+        assert_eq!(
+            capture.key(key(ACTIVATION, true, false), false, true, false),
+            None
+        );
+        capture.key(key(ACTIVATION, false, false), true, true, false);
+        assert!(!capture.active);
+        assert!(capture.queue.is_empty());
+        assert_eq!(
+            capture.key(key(ACTIVATION, true, false), true, true, false),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn typing_before_presentation_cancels_instead_of_selecting() {
+        let mut capture = Capture::new(ACTIVATION);
+        capture.key(key(ACTIVATION, true, false), true, true, false);
+        capture.key(key(ACTIVATION, false, false), true, true, false);
+        assert_eq!(
+            capture.key(key(0x41, true, false), true, false, false),
+            Some(true)
+        );
+        assert!(capture.cancelled);
+        assert!(capture.queue.is_empty());
+        assert_eq!(
+            capture.key(key(0x41, false, false), false, false, false),
+            Some(true)
+        );
+    }
+}

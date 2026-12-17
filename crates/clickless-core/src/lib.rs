@@ -3,6 +3,7 @@ pub const LEADER_HOLD_MS: u64 = 200;
 pub mod backend;
 pub mod config;
 pub mod grid;
+pub mod hints;
 pub mod practice;
 
 /// Home screen view model: a pure model for the native first-run window.
