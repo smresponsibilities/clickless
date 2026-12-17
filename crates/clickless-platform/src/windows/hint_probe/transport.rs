@@ -13,6 +13,29 @@ use std::time::{Duration, Instant};
 
 const DIAGNOSTIC_BUDGET: Duration = Duration::from_secs(5);
 
+// Rust 1.85-compatible fixed-size decoding; never suppress the Clippy lint.
+// Validate framing before allocation, then reject zero/duplicate identifiers.
+fn decode_search_ids(bytes: &[u8]) -> Result<Vec<u64>, String> {
+    if bytes.len() % 8 != 0 || bytes.len() / 8 > clickless_core::hints::MAX_TARGETS {
+        return Err("Invalid semantic search reply".into());
+    }
+    let mut remaining = bytes;
+    let mut ids = Vec::with_capacity(bytes.len() / 8);
+    let mut seen = std::collections::HashSet::with_capacity(bytes.len() / 8);
+    while let Some((chunk, rest)) = remaining.split_first_chunk::<8>() {
+        let id = u64::from_le_bytes(*chunk);
+        if id == 0 || !seen.insert(id) {
+            return Err("Invalid semantic search reply".into());
+        }
+        ids.push(id);
+        remaining = rest;
+    }
+    if !remaining.is_empty() {
+        return Err("Invalid semantic search reply".into());
+    }
+    Ok(ids)
+}
+
 fn deadline() -> Instant {
     Instant::now() + DIAGNOSTIC_BUDGET
 }
@@ -371,20 +394,7 @@ impl Worker {
         }
         let mut payload = generation.to_le_bytes().to_vec();
         payload.extend_from_slice(query.as_bytes());
-        self.transact(Kind::Search, &payload, until, |bytes| {
-            if bytes.len() % 8 != 0 || bytes.len() / 8 > clickless_core::hints::MAX_TARGETS {
-                return Err("Invalid semantic search reply".into());
-            }
-            let ids: Vec<_> = bytes
-                .chunks_exact(8)
-                .map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap()))
-                .collect();
-            let unique: std::collections::HashSet<_> = ids.iter().copied().collect();
-            if unique.len() != ids.len() || ids.contains(&0) {
-                return Err("Invalid semantic search reply".into());
-            }
-            Ok(ids)
-        })
+        self.transact(Kind::Search, &payload, until, decode_search_ids)
     }
 
     pub fn prepare_click(
@@ -539,6 +549,39 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn encoded_search_ids(ids: &[u64]) -> Vec<u8> {
+        ids.iter().flat_map(|id| id.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn search_reply_boundaries_and_bad_frames() {
+        assert_eq!(decode_search_ids(&[]).unwrap(), Vec::<u64>::new());
+        assert_eq!(decode_search_ids(&encoded_search_ids(&[1])).unwrap(), vec![1]);
+        let full: Vec<u64> = (1..=clickless_core::hints::MAX_TARGETS as u64).collect();
+        assert_eq!(decode_search_ids(&encoded_search_ids(&full)).unwrap(), full);
+        let over: Vec<u64> = (1..=(clickless_core::hints::MAX_TARGETS + 1) as u64).collect();
+        assert!(decode_search_ids(&encoded_search_ids(&over)).is_err());
+        for tail in 1..8 {
+            let mut malformed = encoded_search_ids(&[7]);
+            malformed.extend(std::iter::repeat_n(0_u8, tail));
+            assert!(decode_search_ids(&malformed).is_err());
+        }
+        assert!(decode_search_ids(&encoded_search_ids(&[0])).is_err());
+        assert!(decode_search_ids(&encoded_search_ids(&[7, 7])).is_err());
+        assert_eq!(
+            decode_search_ids(&encoded_search_ids(&[u64::MAX])).unwrap(),
+            vec![u64::MAX]
+        );
+    }
+
+    #[test]
+    fn search_reply_rejects_stale_epoch_or_request() {
+        let request = Header::new(Kind::Search, 22, 51, 1).unwrap();
+        assert!(request.validate_reply(Header::new(Kind::Reply, 23, 51, 8).unwrap()).is_err());
+        assert!(request.validate_reply(Header::new(Kind::Reply, 22, 50, 8).unwrap()).is_err());
+        assert!(request.validate_reply(Header::new(Kind::Reply, 22, 51, 8).unwrap()).is_ok());
+    }
 
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
