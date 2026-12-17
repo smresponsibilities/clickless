@@ -581,20 +581,47 @@ impl ProbeSession {
         // resolution within the existing cooperative budget; guard rejects
         // every stale or over-budget attempt, so no deadline or identity
         // assertion is weakened.
+        #[cfg(feature = "test-fixture-target")]
+        let mut root_lookup_us = 0_u128;
+        #[cfg(feature = "test-fixture-target")]
+        let mut cache_update_us = 0_u128;
+        #[cfg(feature = "test-fixture-target")]
+        let mut root_attempts = 0_u64;
         let root = loop {
+            #[cfg(feature = "test-fixture-target")]
+            {
+                root_attempts += 1;
+            }
             self.guard(window, started, revision)?;
+            #[cfg(feature = "test-fixture-target")]
+            let root_started = Instant::now();
             let element = match unsafe { automation.ElementFromHandleBuildCache(window, &cache) } {
                 Ok(element) => element,
                 Err(_) => match unsafe { automation.ElementFromHandle(window) } {
                     Ok(element) => element,
                     Err(_) => {
+                        #[cfg(feature = "test-fixture-target")]
+                        {
+                            root_lookup_us += root_started.elapsed().as_micros();
+                        }
                         std::thread::sleep(Duration::from_millis(25));
                         continue;
                     }
                 },
             };
+            #[cfg(feature = "test-fixture-target")]
+            {
+                root_lookup_us += root_started.elapsed().as_micros();
+            }
             self.guard(window, started, revision)?;
-            match unsafe { element.BuildUpdatedCache(&cache) } {
+            #[cfg(feature = "test-fixture-target")]
+            let cache_started = Instant::now();
+            let cache_result = unsafe { element.BuildUpdatedCache(&cache) };
+            #[cfg(feature = "test-fixture-target")]
+            {
+                cache_update_us += cache_started.elapsed().as_micros();
+            }
+            match cache_result {
                 Ok(cached) => break cached,
                 Err(_) => {
                     std::thread::sleep(Duration::from_millis(25));
@@ -609,6 +636,10 @@ impl ProbeSession {
         }
         // The default cache filter is the control view. Never enumerate
         // the root's siblings, and never ask for an entire subtree.
+        #[cfg(feature = "test-fixture-target")]
+        let traversal_started = Instant::now();
+        #[cfg(feature = "test-fixture-target")]
+        let mut live_point_rpc_us = 0_u128;
         let mut stack = vec![(root, 0, Vec::<u64>::new())];
         let mut visited = 0;
         let mut points = HashMap::new();
@@ -658,7 +689,14 @@ impl ProbeSession {
                     } else {
                         live_point_budget -= 1;
                         self.guard(window, started, revision)?;
-                        if let Some((x, y)) = live_clickable_point(&element)
+                        #[cfg(feature = "test-fixture-target")]
+                        let point_started = Instant::now();
+                        let live_point = live_clickable_point(&element);
+                        #[cfg(feature = "test-fixture-target")]
+                        {
+                            live_point_rpc_us += point_started.elapsed().as_micros();
+                        }
+                        if let Some((x, y)) = live_point
                             && candidate.target.bounds.contains(x, y)
                             && !occluders.iter().any(|rect| rect.contains(x, y))
                         {
@@ -769,8 +807,9 @@ impl ProbeSession {
         #[cfg(feature = "test-fixture-target")]
         if std::env::var_os("CLICKLESS_SEMANTIC_TEST_INPUT").is_some() {
             crate::gui_error::log_event(&format!(
-                "semantic provider metrics: visited={visited} child_fetches={child_fetches} live_point_calls={} elapsed_us={}",
+                "semantic provider metrics: visited={visited} child_fetches={child_fetches} live_point_calls={} root_lookup_us={root_lookup_us} cache_update_us={cache_update_us} root_attempts={root_attempts} traversal_us={} live_point_rpc_us={live_point_rpc_us} elapsed_us={}",
                 64 - live_point_budget,
+                traversal_started.elapsed().as_micros(),
                 started.elapsed().as_micros()
             ));
         }

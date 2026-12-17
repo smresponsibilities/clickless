@@ -203,10 +203,17 @@ impl Worker {
         if epoch == 0 {
             return Err("Invalid worker epoch".into());
         }
+        #[cfg(feature = "test-fixture-target")]
+        let auth_started = Instant::now();
         let (name, mut connection) = pipe::Pipe::server()?;
         let child = job::Child::spawn(executable, &name, fixture)?;
         connection.connect(until)?;
         connection.authenticate_client(child.pid())?;
+        #[cfg(feature = "test-fixture-target")]
+        crate::gui_error::log_event(&format!(
+            "semantic worker stage: auth_us={}",
+            auth_started.elapsed().as_micros()
+        ));
         Ok(Self {
             child: Some(child),
             connection: Some(connection),
@@ -222,6 +229,8 @@ impl Worker {
         until: Instant,
         validate: impl FnOnce(&[u8]) -> Result<T, String>,
     ) -> Result<T, String> {
+        #[cfg(feature = "test-fixture-target")]
+        let ipc_started = Instant::now();
         let result = (|| {
             self.request = self
                 .request
@@ -242,6 +251,13 @@ impl Worker {
             // be accepted before this connection can be used again.
             validate(&bytes)
         })();
+        #[cfg(feature = "test-fixture-target")]
+        crate::gui_error::log_event(&format!(
+            "semantic worker stage: ipc_kind={} ipc_us={} success={}",
+            kind as u16,
+            ipc_started.elapsed().as_micros(),
+            result.is_ok()
+        ));
         if result.is_err() {
             self.child = None;
             self.connection = None;

@@ -127,7 +127,10 @@ def verify_artifact(root: Path) -> None:
         if len(z.namelist()) != 6:
             raise ValueError("semantic candidate ZIP member count is not six")
     for p in required[2:]:
-        json.loads((root / p).read_text(encoding="utf-8-sig"))
+        raw = (root / p).read_bytes()
+        # Windows PowerShell 5.1 Set-Content defaults to UTF-16; pwsh uses UTF-8.
+        decoded = raw.decode("utf-16") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else raw.decode("utf-8-sig")
+        json.loads(decoded)
     print(f"Semantic candidate ZIP and {len(required)-2} JSON evidence files verified SHA256 {actual}")
 
 def main() -> None:
