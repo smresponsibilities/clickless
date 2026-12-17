@@ -56,7 +56,12 @@ try {
             $err = Join-Path $Evidence "$hostName-$trial-stderr.txt"
             $client = Start-Process powershell.exe -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',('"' + $clientScript + '"'),'-SettingsPid',$settings.Id,'-HostName',$hostName,'-Previous',$previous,'-Next',$next,'-Result',('"' + $result + '"')) -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
             if (-not $client.WaitForExit(25000)) { throw "$hostName UI Automation client timed out" }
-            if ($client.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $result)) { throw "$hostName UI Automation interaction failed; see $err" }
+            $client.Refresh()
+            $exitCode = $client.ExitCode
+            if ($exitCode -ne 0 -or -not (Test-Path -LiteralPath $result)) {
+                $stderr = Get-Content -LiteralPath $err -Raw
+                throw "$hostName UI Automation interaction failed (exit=$exitCode); stderr: $stderr"
+            }
             $client.Dispose()
             $client = $null
             $childReport = Get-Content -LiteralPath $result -Raw | ConvertFrom-Json
