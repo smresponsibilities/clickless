@@ -97,6 +97,8 @@ def gate_errors(source: str, tier: str) -> list[str]:
         errors.append("missing semantic candidate artifact name")
     if "clickless-desktop-evidence" not in matrix:
         errors.append("missing main desktop capture evidence")
+    if "--allow-unavailable-macos" in source:
+        errors.append("macOS native desktop acceptance cannot tolerate unavailable GUI")
     if "needs:" not in jobs.get("certify-semantic-gates", ""):
         errors.append("missing certification dependency")
     if tier == "parity":
