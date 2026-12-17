@@ -557,7 +557,10 @@ mod tests {
     #[test]
     fn search_reply_boundaries_and_bad_frames() {
         assert_eq!(decode_search_ids(&[]).unwrap(), Vec::<u64>::new());
-        assert_eq!(decode_search_ids(&encoded_search_ids(&[1])).unwrap(), vec![1]);
+        assert_eq!(
+            decode_search_ids(&encoded_search_ids(&[1])).unwrap(),
+            vec![1]
+        );
         let full: Vec<u64> = (1..=clickless_core::hints::MAX_TARGETS as u64).collect();
         assert_eq!(decode_search_ids(&encoded_search_ids(&full)).unwrap(), full);
         let over: Vec<u64> = (1..=(clickless_core::hints::MAX_TARGETS + 1) as u64).collect();
@@ -578,9 +581,21 @@ mod tests {
     #[test]
     fn search_reply_rejects_stale_epoch_or_request() {
         let request = Header::new(Kind::Search, 22, 51, 1).unwrap();
-        assert!(request.validate_reply(Header::new(Kind::Reply, 23, 51, 8).unwrap()).is_err());
-        assert!(request.validate_reply(Header::new(Kind::Reply, 22, 50, 8).unwrap()).is_err());
-        assert!(request.validate_reply(Header::new(Kind::Reply, 22, 51, 8).unwrap()).is_ok());
+        assert!(
+            request
+                .validate_reply(Header::new(Kind::Reply, 23, 51, 8).unwrap())
+                .is_err()
+        );
+        assert!(
+            request
+                .validate_reply(Header::new(Kind::Reply, 22, 50, 8).unwrap())
+                .is_err()
+        );
+        assert!(
+            request
+                .validate_reply(Header::new(Kind::Reply, 22, 51, 8).unwrap())
+                .is_ok()
+        );
     }
 
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
