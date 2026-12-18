@@ -65,7 +65,16 @@ function Invoke-BoundedStage([string]$Name, [string]$File, [string[]]$Arguments,
         }
         [IO.File]::WriteAllText($stdout, $outTask.GetAwaiter().GetResult())
         [IO.File]::WriteAllText($stderr, $errTask.GetAwaiter().GetResult())
-        if ($proc.ExitCode -ne 0) { throw "$Name failed (exit=$($proc.ExitCode)); see $stderr" }
+        if ($proc.ExitCode -ne 0) {
+            # A failed WinGet command is diagnostic evidence too, not just a timeout.
+            $diag = Join-Path $env:LOCALAPPDATA 'Packages/Microsoft.DesktopAppInstaller_8wekyb3d8bbwe/LocalState/DiagOutputDir'
+            if (Test-Path -LiteralPath $diag) {
+                $target = Join-Path $Evidence "winget-$safe-diag"
+                New-Item -ItemType Directory -Path $target -Force | Out-Null
+                Get-ChildItem -LiteralPath $diag -Filter '*.log' -File | Copy-Item -Destination $target -ErrorAction SilentlyContinue
+            }
+            throw "$Name failed (exit=$($proc.ExitCode), hex=0x$($proc.ExitCode.ToString('X8'))); stdout=$stdout stderr=$stderr"
+        }
     } finally {
         $watch.Stop()
         $script:stageTimes += [pscustomobject]@{ stage=$Name; start_utc=$start.ToString('o'); elapsed_seconds=[math]::Round($watch.Elapsed.TotalSeconds,3); cap_seconds=$Seconds }
