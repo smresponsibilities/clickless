@@ -11,9 +11,11 @@ on:
 # Forks, tags, protected branches and manual runs remain isolated.
 # Preserve active semantic certification runs; newer revisions queue instead.
 # Main and release pushes use run-id groups so each gate runs independently.
+# Preserve active parity certification as well: a superseded fmt runner
+# can remain in cancellation and indefinitely block later parity CI.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}-${{ (github.ref_type == 'tag' || github.ref_protected || (github.head_ref || github.ref_name) == 'main' || (github.head_ref || github.ref_name) == 'master' || startsWith(github.head_ref || github.ref_name, 'release')) && github.run_id || 'branch' }}
-  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' && github.ref_type != 'tag' && !github.ref_protected && (github.head_ref || github.ref_name) != 'main' && (github.head_ref || github.ref_name) != 'master' && !startsWith(github.head_ref || github.ref_name, 'release') && (github.head_ref || github.ref_name) != 'feat/semantic-element-hints' && (github.head_ref || github.ref_name) != 'feat/semantic-windows-mvp' }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}-${{ (github.ref_type == 'tag' || github.ref_protected || (github.head_ref || github.ref_name) == 'main' || (github.head_ref || github.ref_name) == 'master' || startsWith(github.head_ref || github.ref_name, 'release') || (github.head_ref || github.ref_name) == 'feat/semantic-homerow-parity') && github.run_id || 'branch' }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' && github.ref_type != 'tag' && !github.ref_protected && (github.head_ref || github.ref_name) != 'main' && (github.head_ref || github.ref_name) != 'master' && !startsWith(github.head_ref || github.ref_name, 'release') && (github.head_ref || github.ref_name) != 'feat/semantic-element-hints' && (github.head_ref || github.ref_name) != 'feat/semantic-windows-mvp' && (github.head_ref || github.ref_name) != 'feat/semantic-homerow-parity' }}
 
 env:
   CARGO_BUILD_JOBS: 2
