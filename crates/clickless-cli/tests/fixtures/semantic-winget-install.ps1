@@ -41,7 +41,8 @@ function Invoke-BoundedStage([string]$Name, [string]$File, [string[]]$Arguments,
         $psi.CreateNoWindow = $true
         $psi.RedirectStandardOutput = $true
         $psi.RedirectStandardError = $true
-        foreach ($arg in $Arguments) { [void]$psi.ArgumentList.Add($arg) }
+        # Windows PowerShell 5.1 targets .NET Framework (no ArgumentList API).
+        $psi.Arguments = (($Arguments | ForEach-Object { '"' + ($_ -replace '"', '\\"') + '"' }) -join ' ')
         $proc = [Diagnostics.Process]::new()
         $proc.StartInfo = $psi
         if (-not $proc.Start()) { throw "Unable to start $Name" }
@@ -67,8 +68,8 @@ function Invoke-BoundedStage([string]$Name, [string]$File, [string[]]$Arguments,
         if ($proc.ExitCode -ne 0) { throw "$Name failed (exit=$($proc.ExitCode)); see $stderr" }
     } finally {
         $watch.Stop()
-        $stageTimes += [pscustomobject]@{ stage=$Name; start_utc=$start.ToString('o'); elapsed_seconds=[math]::Round($watch.Elapsed.TotalSeconds,3); cap_seconds=$Seconds }
-        $stageTimes | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $Evidence 'semantic-winget-stage-timings.json')
+        $script:stageTimes += [pscustomobject]@{ stage=$Name; start_utc=$start.ToString('o'); elapsed_seconds=[math]::Round($watch.Elapsed.TotalSeconds,3); cap_seconds=$Seconds }
+        $script:stageTimes | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $Evidence 'semantic-winget-stage-timings.json')
         if ($proc) { $proc.Dispose() }
     }
 }
