@@ -58,7 +58,9 @@ try {
             if (-not $client.WaitForExit(25000)) { throw "$hostName UI Automation client timed out" }
             $client.Refresh()
             $exitCode = $client.ExitCode
-            if ($exitCode -ne 0 -or -not (Test-Path -LiteralPath $result)) {
+            # Start-Process may expose a null ExitCode after WaitForExit on CI;
+            # the child writes its result only after every UIA assertion succeeds.
+            if (($null -ne $exitCode -and $exitCode -ne 0) -or -not (Test-Path -LiteralPath $result)) {
                 $stderr = Get-Content -LiteralPath $err -Raw
                 throw "$hostName UI Automation interaction failed (exit=$exitCode); stderr: $stderr"
             }
