@@ -65,8 +65,16 @@ if ($HostName -eq 'WinUI') {
     if (-not $selected.Current.IsEnabled) { throw 'Standalone GPUI choice disabled' }
     if ($Next -ne $Previous) {
         $option = Wait-For "GPUI $Next" { Find-Named $root "Semantic navigation: $Next" ([Windows.Automation.ControlType]::Button) }
-        $invoke = $option.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern)
-        $invoke.Invoke()
+        # GPUI exposes a Button but not necessarily InvokePattern. Require a
+        # supported accessibility action rather than synthesizing mouse input.
+        $pattern = $null
+        if ($option.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
+            $pattern.Invoke()
+        } elseif ($option.TryGetCurrentPattern([Windows.Automation.LegacyIAccessiblePattern]::Pattern, [ref]$pattern)) {
+            $pattern.DoDefaultAction()
+        } else {
+            throw "GPUI $Next has no supported accessible activation pattern"
+        }
     }
 }
 if ($Next -ne $Previous) {
