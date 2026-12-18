@@ -180,6 +180,12 @@ pub mod enabled {
     fn start_xaml_app() -> windows_core::Result<DispatcherQueue> {
         let app = XamlApp::compose()?;
 
+        // Clickless is a background application: closing its last window must
+        // not terminate the shared XAML dispatcher used for later windows.
+        app.SetDispatcherShutdownMode(
+            winui3::Microsoft::UI::Xaml::DispatcherShutdownMode::OnExplicitShutdown,
+        )?;
+
         // The application object must outlive the pump; the callback scope does
         // not, so hand ownership to the process.
         std::mem::forget(app);
