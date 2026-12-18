@@ -16,7 +16,9 @@ const DIAGNOSTIC_BUDGET: Duration = Duration::from_secs(5);
 // Rust 1.85-compatible fixed-size decoding; never suppress the Clippy lint.
 // Validate framing before allocation, then reject zero/duplicate identifiers.
 fn decode_search_ids(bytes: &[u8]) -> Result<Vec<u64>, String> {
-    if !bytes.chunks_exact(8).remainder().is_empty() || bytes.len() / 8 > clickless_core::hints::MAX_TARGETS {
+    if !bytes.chunks_exact(8).remainder().is_empty()
+        || bytes.len() / 8 > clickless_core::hints::MAX_TARGETS
+    {
         return Err("Invalid semantic search reply".into());
     }
     let mut remaining = bytes;
