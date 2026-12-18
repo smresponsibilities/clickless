@@ -55,12 +55,13 @@ try {
             $out = Join-Path $Evidence "$hostName-$trial-stdout.txt"
             $err = Join-Path $Evidence "$hostName-$trial-stderr.txt"
             $client = Start-Process powershell.exe -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',('"' + $clientScript + '"'),'-SettingsPid',$settings.Id,'-HostName',$hostName,'-Previous',$previous,'-Next',$next,'-Result',('"' + $result + '"')) -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+            # Force a retained OS process handle before waiting; Start-Process may
+            # otherwise return a null ExitCode after the handle is released.
+            $null = $client.Handle
             if (-not $client.WaitForExit(25000)) { throw "$hostName UI Automation client timed out" }
             $client.Refresh()
             $exitCode = $client.ExitCode
-            # Start-Process may expose a null ExitCode after WaitForExit on CI;
-            # the child writes its result only after every UIA assertion succeeds.
-            if (($null -ne $exitCode -and $exitCode -ne 0) -or -not (Test-Path -LiteralPath $result)) {
+            if ($null -eq $exitCode -or $exitCode -ne 0 -or -not (Test-Path -LiteralPath $result)) {
                 $stderr = Get-Content -LiteralPath $err -Raw
                 throw "$hostName UI Automation interaction failed (exit=$exitCode); stderr: $stderr"
             }
