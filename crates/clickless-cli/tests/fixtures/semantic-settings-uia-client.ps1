@@ -58,6 +58,12 @@ if ($HostName -eq 'WinUI') {
         $option = Wait-For "WinUI $Next" { Find-Named $combo $Next ([Windows.Automation.ControlType]::ListItem) }
         $choose = $option.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern)
         $choose.Select()
+        $expand.Collapse()
+        $selectedAfter = Wait-For "WinUI selection committed to $Next" {
+            $current = @($selection.Current.GetSelection())
+            if ($current.Count -eq 1 -and $current[0].Current.Name -ceq $Next) { return $current[0] }
+            return $null
+        }
     }
 } else {
     $selectedName = "Semantic navigation: $Previous (selected)"
