@@ -26,6 +26,52 @@ $launchPassed = $false
 $removed = $false
 $enabled = $false
 $bin = $null
+$stageTimes = @()
+function Invoke-BoundedStage([string]$Name, [string]$File, [string[]]$Arguments, [int]$Seconds) {
+    $safe = $Name -replace '[^a-zA-Z0-9_-]', '-'
+    $stdout = Join-Path $Evidence "winget-$safe-stdout.txt"
+    $stderr = Join-Path $Evidence "winget-$safe-stderr.txt"
+    $start = [DateTimeOffset]::UtcNow
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $proc = $null
+    try {
+        $psi = [Diagnostics.ProcessStartInfo]::new()
+        $psi.FileName = $File
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        foreach ($arg in $Arguments) { [void]$psi.ArgumentList.Add($arg) }
+        $proc = [Diagnostics.Process]::new()
+        $proc.StartInfo = $psi
+        if (-not $proc.Start()) { throw "Unable to start $Name" }
+        $outTask = $proc.StandardOutput.ReadToEndAsync()
+        $errTask = $proc.StandardError.ReadToEndAsync()
+        if (-not $proc.WaitForExit($Seconds * 1000)) {
+            $processes = @(Get-CimInstance Win32_Process | Where-Object {
+                $_.ProcessId -eq $proc.Id -or $_.ParentProcessId -eq $proc.Id -or
+                $_.Name -match 'winget|clickless|powershell|AppInstaller'
+            } | Select-Object ProcessId,ParentProcessId,Name,CommandLine)
+            $processes | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $Evidence "winget-$safe-processes.json")
+            $diag = Join-Path $env:LOCALAPPDATA 'Packages/Microsoft.DesktopAppInstaller_8wekyb3d8bbwe/LocalState/DiagOutputDir'
+            if (Test-Path $diag) {
+                $target = Join-Path $Evidence "winget-$safe-diag"
+                New-Item -ItemType Directory -Path $target -Force | Out-Null
+                Get-ChildItem $diag -Filter '*.log' -File | Copy-Item -Destination $target -ErrorAction SilentlyContinue
+            }
+            & taskkill.exe /PID $proc.Id /T /F 2>&1 | Out-File (Join-Path $Evidence "winget-$safe-kill.txt")
+            throw "$Name timed out after $([math]::Round($watch.Elapsed.TotalSeconds,2)) seconds (cap=$Seconds)"
+        }
+        [IO.File]::WriteAllText($stdout, $outTask.GetAwaiter().GetResult())
+        [IO.File]::WriteAllText($stderr, $errTask.GetAwaiter().GetResult())
+        if ($proc.ExitCode -ne 0) { throw "$Name failed (exit=$($proc.ExitCode)); see $stderr" }
+    } finally {
+        $watch.Stop()
+        $stageTimes += [pscustomobject]@{ stage=$Name; start_utc=$start.ToString('o'); elapsed_seconds=[math]::Round($watch.Elapsed.TotalSeconds,3); cap_seconds=$Seconds }
+        $stageTimes | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $Evidence 'semantic-winget-stage-timings.json')
+        if ($proc) { $proc.Dispose() }
+    }
+}
 function Assert-Command([string]$description) {
     if ($LASTEXITCODE -ne 0) { throw "$description failed: $LASTEXITCODE" }
 }
@@ -76,11 +122,9 @@ Installers:
 ManifestType: singleton
 ManifestVersion: 1.6.0
 "@ | Set-Content -Encoding UTF8 -LiteralPath $manifest
-    & $winget validate --manifest $manifest
-    Assert-Command 'Local manifest validation'
+    Invoke-BoundedStage 'validate' $winget @('validate','--manifest',$manifest) 30
     $attempted = $true
-    & $winget install --manifest $manifest --scope user --location $install --disable-interactivity --accept-package-agreements --accept-source-agreements
-    Assert-Command 'Local WinGet install'
+    Invoke-BoundedStage 'install' $winget @('install','--manifest',$manifest,'--scope','user','--location',$install,'--silent','--disable-interactivity','--accept-package-agreements','--accept-source-agreements','--verbose-logs') 120
     $installed = $true
     $candidates = @()
     if (Test-Path -LiteralPath (Join-Path $install 'clickless.exe')) { $candidates += $install }
@@ -100,17 +144,14 @@ ManifestVersion: 1.6.0
     foreach ($alias in $aliases) {
         if (-not (Test-Path -LiteralPath (Join-Path $linkDir "$alias.exe"))) { throw "Missing WinGet link $alias" }
     }
-    & (Join-Path $linkDir 'clicklessctl-semantic-ci.exe') --smoke-a11y-worker
-    Assert-Command 'Installed WinGet link worker authentication'
-    & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'semantic-production-launch.ps1') -BinaryDirectory $bin -Evidence (Join-Path $Evidence 'winget-launch') -ConfigOnly -UseInstalled
-    Assert-Command 'WinGet installed native launch oracle'
+    Invoke-BoundedStage 'worker-smoke' (Join-Path $linkDir 'clicklessctl-semantic-ci.exe') @('--smoke-a11y-worker') 30
+    Invoke-BoundedStage 'production-launch' 'powershell.exe' @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',(Join-Path $PSScriptRoot 'semantic-production-launch.ps1'),'-BinaryDirectory',$bin,'-Evidence',(Join-Path $Evidence 'winget-launch'),'-ConfigOnly','-UseInstalled') 45
     $launchPassed = $true
 } finally {
     try {
         if ($attempted) {
-            & $winget uninstall --id $packageId --exact --scope user --purge --disable-interactivity --accept-source-agreements
+            Invoke-BoundedStage 'uninstall' $winget @('uninstall','--id',$packageId,'--exact','--scope','user','--purge','--silent','--disable-interactivity','--verbose-logs','--accept-source-agreements') 120
             if ($installed) {
-                Assert-Command 'WinGet uninstall'
                 if ($bin -and (Test-Path -LiteralPath (Join-Path $bin 'clickless.exe'))) { throw 'WinGet executable remains' }
                 foreach ($alias in $aliases) {
                     if (Test-Path -LiteralPath (Join-Path $linkDir "$alias.exe")) { throw "WinGet link remains: $alias" }
