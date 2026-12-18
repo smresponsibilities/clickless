@@ -38,8 +38,14 @@ $root = Wait-For 'owned settings root' {
 }
 $expectedTitle = if ($HostName -eq 'WinUI') { 'Clickless Settings' } else { 'Clickless' }
 if ($root.Current.Name -ne $expectedTitle) { throw "Unexpected settings host root title: $($root.Current.Name)" }
-$apply = Wait-For 'standalone Apply' { Find-Named $root 'Apply' ([Windows.Automation.ControlType]::Button) }
-if ($apply.Current.IsEnabled) { throw 'Standalone host exposed enabled Apply' }
+if ($HostName -eq 'WinUI') {
+    $apply = Wait-For 'standalone Apply' { Find-Named $root 'Apply' ([Windows.Automation.ControlType]::Button) }
+    if ($apply.Current.IsEnabled) { throw 'Standalone host exposed enabled Apply' }
+} else {
+    # GPUI does not render an Apply control. If one is exposed, it must be disabled.
+    $apply = Find-Named $root 'Apply' ([Windows.Automation.ControlType]::Button)
+    if ($apply -and $apply.Current.IsEnabled) { throw 'Standalone host exposed enabled Apply' }
+}
 if ($HostName -eq 'WinUI') {
     $combo = Wait-For 'semantic navigation combo' { Find-Named $root 'Semantic navigation' ([Windows.Automation.ControlType]::ComboBox) }
     if (-not $combo.Current.IsEnabled) { throw 'Standalone combo disabled' }
