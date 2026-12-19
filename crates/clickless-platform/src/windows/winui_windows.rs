@@ -24,7 +24,19 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 pub(crate) static PRACTICE_OPEN_REQUEST: AtomicBool = AtomicBool::new(false);
 static COMPLETED_LEADER: Mutex<Option<LogicalKey>> = Mutex::new(None);
 
+const UI_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+// First native XAML window construction can load framework resources lazily,
+// after the dispatcher is already ready. Keep that separate from normal requests.
+const UI_CREATE_TIMEOUT: Duration = Duration::from_secs(20);
+
 pub(crate) fn on_ui<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    on_ui_with_timeout(UI_REQUEST_TIMEOUT, f)
+}
+
+fn on_ui_with_timeout<T: Send + 'static>(
+    timeout: Duration,
     f: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     let dispatcher = ensure_xaml_thread()?;
@@ -46,8 +58,12 @@ pub(crate) fn on_ui<T: Send + 'static>(
     if !dispatcher.TryEnqueue(&handler).map_err(|e| e.to_string())? {
         return Err("WinUI dispatcher is shutting down".into());
     }
-    rx.recv_timeout(Duration::from_secs(5))
-        .map_err(|e| format!("WinUI request failed: {e}"))?
+    rx.recv_timeout(timeout).map_err(|e| {
+        format!(
+            "WinUI request failed after {} seconds: {e}",
+            timeout.as_secs()
+        )
+    })?
 }
 
 struct UiWindow {
@@ -371,7 +387,7 @@ pub struct HomeWindow {
 
 impl HomeWindow {
     pub fn new(enabled: bool, leader: LogicalKey, completed: bool) -> Result<Self, String> {
-        on_ui(move || {
+        on_ui_with_timeout(UI_CREATE_TIMEOUT, move || {
             let ui = UiWindow::build("Clickless", 760, 620, HOME_XAML)?;
             let view = Arc::new(Mutex::new(HomeView::build(enabled, leader, completed)));
             let pending = Arc::new(Mutex::new(None));
@@ -592,7 +608,7 @@ pub struct PracticeWindow {
 }
 impl PracticeWindow {
     pub fn new() -> Result<Self, String> {
-        on_ui(|| {
+        on_ui_with_timeout(UI_CREATE_TIMEOUT, || {
             let ui = UiWindow::build("Clickless Practice", 800, 650, PRACTICE_XAML)?;
             let state = Arc::new(Mutex::new(PracticeState {
                 lesson: None,
@@ -792,9 +808,15 @@ mod tests {
     use super::*;
     static TEST_LOCK: Mutex<()> = Mutex::new(());
 
+    // A failed UI test still fails; do not turn the other four into unrelated
+    // PoisonError panics. This lock serializes tests, not application state.
+    fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+        TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
     #[test]
     fn t01_home_window_creates_with_four_buttons() {
-        let _lock = TEST_LOCK.lock().unwrap();
+        let _lock = test_lock();
         let window = HomeWindow::new(true, LogicalKey::CapsLock, true).expect("create home window");
         assert!(window.is_created());
         let root = window.ui.root.clone();
@@ -809,7 +831,7 @@ mod tests {
 
     #[test]
     fn t02_status_control_exists_and_view_names_the_saved_key() {
-        let _lock = TEST_LOCK.lock().unwrap();
+        let _lock = test_lock();
         let window = HomeWindow::new(true, LogicalKey::Space, true).expect("create home window");
         assert!(
             window
@@ -823,7 +845,7 @@ mod tests {
 
     #[test]
     fn t03_an_action_is_delivered_exactly_once() {
-        let _lock = TEST_LOCK.lock().unwrap();
+        let _lock = test_lock();
         let window = HomeWindow::new(true, LogicalKey::CapsLock, true).expect("create home window");
         assert_eq!(window.take_action(), None);
         *window.pending.lock().expect("Home actions") = Some(HomeAction::OpenSettings);
@@ -833,7 +855,7 @@ mod tests {
 
     #[test]
     fn t04_pause_toggle_updates_the_view_for_the_next_refresh() {
-        let _lock = TEST_LOCK.lock().unwrap();
+        let _lock = test_lock();
         let window = HomeWindow::new(true, LogicalKey::CapsLock, true).expect("create home window");
         window.refresh(false);
         assert!(
@@ -848,7 +870,7 @@ mod tests {
 
     #[test]
     fn practice_window_creates_with_start_skip_finish() {
-        let _lock = TEST_LOCK.lock().unwrap();
+        let _lock = test_lock();
         let window = PracticeWindow::new().expect("create practice window");
         assert!(window.is_created());
         let root = window.ui.root.clone();

@@ -17,6 +17,10 @@ pub enum Kind {
     Shutdown = 5,
     Reply = 6,
     Error = 7,
+    Search = 8,
+    DiscoverScroll = 9,
+    Scroll = 10,
+    PrepareClick = 11,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +97,10 @@ impl Header {
             5 => Kind::Shutdown,
             6 => Kind::Reply,
             7 => Kind::Error,
+            8 => Kind::Search,
+            9 => Kind::DiscoverScroll,
+            10 => Kind::Scroll,
+            11 => Kind::PrepareClick,
             _ => return Err(FrameError::BadKind),
         };
         if bytes[8..12] != [0; 4] {
@@ -142,6 +150,10 @@ mod tests {
             Kind::Shutdown,
             Kind::Reply,
             Kind::Error,
+            Kind::Search,
+            Kind::DiscoverScroll,
+            Kind::Scroll,
+            Kind::PrepareClick,
         ] {
             for size in [0, 1, MAX_PAYLOAD] {
                 let header = Header::new(kind, 2, 3, size).unwrap();

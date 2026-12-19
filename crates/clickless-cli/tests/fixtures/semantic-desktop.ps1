@@ -1,5 +1,5 @@
 param(
-    [Parameter(Mandatory=$true)][ValidateSet('native','edge','edge-virtual','edge-interaction')][string]$Mode,
+    [Parameter(Mandatory=$true)][ValidateSet('native','native-scroll','edge','edge-virtual','edge-interaction')][string]$Mode,
     [Parameter(Mandatory=$true)][string]$Directory
 )
 $ErrorActionPreference = 'Stop'
@@ -44,6 +44,82 @@ function Publish-Window([IntPtr]$Window) {
         return $true
     }
     return $false
+}
+if ($Mode -eq 'native-scroll') {
+    Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
+    $window = New-Object Windows.Window
+    $window.Title = $token
+    $window.Width = 660
+    $window.Height = 420
+    $window.WindowStartupLocation = 'CenterScreen'
+    $window.ResizeMode = 'NoResize'
+    $layout = New-Object Windows.Controls.Canvas
+    $window.Content = $layout
+    function New-ScrollRegion([string]$name, [double]$width, [double]$height) {
+        $region = New-Object Windows.Controls.ScrollViewer
+        $region.Width = $width
+        $region.Height = $height
+        $region.VerticalScrollBarVisibility = 'Visible'
+        $region.HorizontalScrollBarVisibility = 'Disabled'
+        [Windows.Automation.AutomationProperties]::SetName($region, $name)
+        return $region
+    }
+    $outer = New-ScrollRegion 'Outer fixture' 300 290
+    $outerBody = New-Object Windows.Controls.StackPanel
+    $inner = New-ScrollRegion 'Inner fixture' 240 150
+    $inner.HorizontalAlignment = 'Left'
+    $inner.Margin = New-Object Windows.Thickness(12,20,0,0)
+    $innerContent = New-Object Windows.Controls.StackPanel
+    foreach ($i in 1..24) {
+        $text = New-Object Windows.Controls.TextBlock
+        $text.Text = "Synthetic inner row $i"
+        $text.Height = 28
+        [void]$innerContent.Children.Add($text)
+    }
+    $inner.Content = $innerContent
+    [void]$outerBody.Children.Add($inner)
+    $spacer = New-Object Windows.Controls.Border
+    $spacer.Height = 700
+    [void]$outerBody.Children.Add($spacer)
+    $outer.Content = $outerBody
+    $sibling = New-ScrollRegion 'Sibling fixture' 260 290
+    $siblingContent = New-Object Windows.Controls.Border
+    $siblingContent.Height = 900
+    $sibling.Content = $siblingContent
+    [Windows.Controls.Canvas]::SetLeft($outer, 20)
+    [Windows.Controls.Canvas]::SetTop($outer, 30)
+    [Windows.Controls.Canvas]::SetLeft($sibling, 350)
+    [Windows.Controls.Canvas]::SetTop($sibling, 30)
+    [void]$layout.Children.Add($outer)
+    [void]$layout.Children.Add($sibling)
+    $timer = New-Object Windows.Threading.DispatcherTimer
+    $timer.Interval = [TimeSpan]::FromMilliseconds(100)
+    $end = [DateTime]::UtcNow.AddSeconds(45)
+    $oraclePath = Join-Path $Directory 'scroll-oracle'
+    $timer.Add_Tick({
+        if ((Test-Path -LiteralPath $stop) -or [DateTime]::UtcNow -ge $end) {
+            $timer.Stop()
+            $window.Close()
+            return
+        }
+        if (-not $inner.IsLoaded -or $inner.ScrollableHeight -le 0 -or
+            $outer.ScrollableHeight -le 0 -or $sibling.ScrollableHeight -le 0) { return }
+        $hwnd = (New-Object Windows.Interop.WindowInteropHelper($window)).Handle
+        if (-not (Test-Path -LiteralPath $ready)) {
+            [void]$window.Activate()
+            [void](Publish-Window $hwnd)
+        }
+        $a = $inner.PointToScreen([Windows.Point]::new(0,0))
+        $z = $inner.PointToScreen([Windows.Point]::new($inner.ActualWidth,$inner.ActualHeight))
+        $values = @([int]$a.X,[int]$a.Y,[int]$z.X,[int]$z.Y,
+            [int]$inner.VerticalOffset,[int]$outer.VerticalOffset,[int]$sibling.VerticalOffset)
+        [IO.File]::WriteAllText($oraclePath + '.tmp', ($values -join ' '))
+        Move-Item -LiteralPath ($oraclePath + '.tmp') -Destination $oraclePath -Force
+    })
+    $timer.Start()
+    try { [void]$window.ShowDialog() } finally { $timer.Stop() }
+    if (-not (Test-Path -LiteralPath $ready)) { throw 'WPF scroll fixture not ready' }
+    exit 0
 }
 if ($Mode -eq 'native') {
     Add-Type -AssemblyName System.Windows.Forms

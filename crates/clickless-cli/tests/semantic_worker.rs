@@ -320,3 +320,95 @@ fn edge_virtual_controls_verify_and_unrelated_tie_is_rejected() {
         .shutdown(Instant::now() + Duration::from_secs(5))
         .unwrap();
 }
+
+// Use the production foreground path, not the read-only fixture override.
+// The WPF host independently observes its own offsets and physical bounds.
+#[cfg(feature = "test-fixture-target")]
+#[test]
+#[ignore = "requires isolated interactive Windows CI desktop"]
+fn native_nested_scroll_changes_only_selected_region() {
+    use clickless_core::hints::scroll::ScrollDirection;
+    use clickless_core::hints::snapshot::{SelectionToken, SemanticRole};
+    use clickless_platform::windows::hint_probe::transport::Worker;
+    use std::time::{Duration, Instant};
+
+    assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+    let _desktop = DESKTOP.lock().unwrap_or_else(|poison| poison.into_inner());
+    let mut fixture = Fixture::start("native-scroll");
+    let hwnd = fixture.window();
+    let read_oracle = || {
+        std::fs::read_to_string(fixture.directory.join("scroll-oracle"))
+            .ok()
+            .and_then(|text| {
+                let values: Vec<i64> = text
+                    .split_whitespace()
+                    .map(str::parse)
+                    .collect::<Result<_, _>>()
+                    .ok()?;
+                <[i64; 7]>::try_from(values).ok()
+            })
+    };
+    let until = Instant::now() + Duration::from_secs(5);
+    let before = loop {
+        if let Some(values) = read_oracle() {
+            break values;
+        }
+        assert!(Instant::now() < until, "WPF scroll oracle absent");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(&before[4..], &[0, 0, 0]);
+    let executable = std::path::Path::new(env!("CARGO_BIN_EXE_clickless"));
+    let until = Instant::now() + Duration::from_secs(5);
+    let mut worker = Worker::spawn(executable, 1, until).expect("authenticated worker");
+    worker.prepare(until).expect("prepared UIA worker");
+    let snapshot = worker
+        .discover_scroll(1, Instant::now() + Duration::from_secs(5))
+        .expect("discover actual scroll regions");
+    assert_eq!(snapshot.window().token, hwnd, "wrong foreground window");
+    let regions: Vec<_> = snapshot
+        .candidates()
+        .iter()
+        .filter(|candidate| {
+            let bounds = candidate.target.bounds;
+            candidate.role == SemanticRole::Other
+                && (bounds.x - before[0]).abs() <= 2
+                && (bounds.y - before[1]).abs() <= 2
+                && (bounds.x + bounds.width - before[2]).abs() <= 2
+                && (bounds.y + bounds.height - before[3]).abs() <= 2
+        })
+        .collect();
+    assert_eq!(regions.len(), 1, "inner region identity ambiguous");
+    let token = SelectionToken {
+        worker_epoch: snapshot.worker_epoch(),
+        generation: snapshot.generation(),
+        window: snapshot.window(),
+        candidate: *regions[0],
+    };
+    let receipt = worker
+        .scroll(
+            token,
+            ScrollDirection::Down,
+            Instant::now() + Duration::from_millis(500),
+        )
+        .expect("one explicit native scroll");
+    assert_eq!(receipt, token);
+    let until = Instant::now() + Duration::from_secs(2);
+    let after = loop {
+        if let Some(values) = read_oracle() {
+            assert_eq!(&values[5..], &before[5..], "unselected region scrolled");
+            if values[4] > before[4] {
+                break values;
+            }
+        }
+        assert!(Instant::now() < until, "inner region did not scroll");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    eprintln!(
+        "native nested scroll offsets before={:?} after={:?}",
+        &before[4..],
+        &after[4..]
+    );
+    worker
+        .shutdown(Instant::now() + Duration::from_secs(2))
+        .expect("bounded shutdown");
+}

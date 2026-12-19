@@ -87,6 +87,8 @@ try {
     $previousIndex = 0
     $launchIndex = 0
     foreach ($mode in @('off','F8','F9','off')) {
+        # Persist the last entered mode outside stdout so a killed child leaves a diagnostic breadcrumb.
+        "mode=$mode; index=$launchIndex; utc=$([DateTimeOffset]::UtcNow.ToString('o'))" | Add-Content -LiteralPath (Join-Path $Evidence 'installed-launch-progress.log')
         $index = [array]::IndexOf($modes, $mode)
         $readbackBefore = $modes[$previousIndex]
         $settingsScreenshot = $null
@@ -136,8 +138,10 @@ try {
         }
         $previousIndex = $index
         $launchIndex++
+        "stage=check-config; mode=$mode" | Add-Content -LiteralPath (Join-Path $Evidence 'installed-launch-progress.log')
         & $ctl --check-config --config $cfg
         if ($LASTEXITCODE -ne 0) { throw "Staged config rejected $mode" }
+        "stage=start-daemon; mode=$mode" | Add-Content -LiteralPath (Join-Path $Evidence 'installed-launch-progress.log')
         $daemon = Start-Process -FilePath $gui -WorkingDirectory $launchDir -ArgumentList @('--no-tray','--config',('"' + $cfg + '"')) -PassThru
         # Use the process handle's Win32 image path and file identity rather
         # than MainModule's path spelling (long/short names or aliases).
@@ -152,6 +156,7 @@ try {
             return $true
         }
         $daemonImage = [SemanticOracle]::ProcessImage($daemon.Handle)
+        "stage=wait-grid; mode=$mode" | Add-Content -LiteralPath (Join-Path $Evidence 'installed-launch-progress.log')
         Wait-Condition 'production grid overlay creation' 10000 {
             [SemanticOracle]::OwnsWindow('Clickless grid overlay', [uint32]$daemon.Id)
         }
@@ -193,6 +198,7 @@ try {
             }
             $concurrentSaveRejected = $true
         }
+        "stage=foreground; mode=$mode" | Add-Content -LiteralPath (Join-Path $Evidence 'installed-launch-progress.log')
         $form.Activate()
         [void][SemanticOracle]::SetForegroundWindow($form.Handle)
         Wait-Condition 'production fixture foreground' 3000 {
@@ -235,6 +241,7 @@ try {
         if (-not (Test-Path -LiteralPath $faultPath)) { throw 'Production consumed fixture-only fault' }
         if ($mode -eq 'off' -and @(Get-Workers).Count -ne 0) { throw 'Disabled mode warmed after injection' }
         $workerObserved = $null -ne $workerWitness
+        "stage=stop-daemon; mode=$mode" | Add-Content -LiteralPath (Join-Path $Evidence 'installed-launch-progress.log')
         Stop-Process -Id $daemon.Id -Force
         if (-not $daemon.WaitForExit(3000)) { throw 'Production daemon did not exit' }
         if ($workerWitness) {
@@ -263,6 +270,7 @@ try {
             $settingsProcess.Dispose()
             $settingsProcess = $null
         }
+        "completed=$mode; index=$launchIndex; utc=$([DateTimeOffset]::UtcNow.ToString('o'))" | Add-Content -LiteralPath (Join-Path $Evidence 'installed-launch-progress.log')
         $results += [pscustomobject]@{ mode=$mode; daemon_image=$daemonImage; image_identity_verified=$true; settings_screenshot=$settingsScreenshot; settings_readback_verified=(-not $ConfigOnly); settings_readback_before=$(if (-not $ConfigOnly) { $readbackBefore } else { $null }); settings_save_exercised=(-not $ConfigOnly -and $launchIndex -gt 1); concurrent_save_rejected=$concurrentSaveRejected; worker_observed=$workerObserved; injected_activation_rejected=$true; rejection_samples=$rejectionSamples; daemon_exited=$true; observed_worker_exited=$workerObserved; click_count=$form.ClickCount }
         if ($daemon) { $daemon.Dispose(); $daemon = $null }
     }
