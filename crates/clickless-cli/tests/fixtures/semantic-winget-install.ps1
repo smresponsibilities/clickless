@@ -108,7 +108,7 @@ ManifestVersion: 1.6.0
 } finally {
     try {
         if ($attempted) {
-            & $winget uninstall --id $packageId --exact --scope user --purge --disable-interactivity --accept-source-agreements
+            & $winget uninstall --manifest $manifest --scope user --purge --disable-interactivity --accept-source-agreements
             if ($installed) {
                 Assert-Command 'WinGet uninstall'
                 if ($bin -and (Test-Path -LiteralPath (Join-Path $bin 'clickless.exe'))) { throw 'WinGet executable remains' }
