@@ -160,7 +160,7 @@ ManifestVersion: 1.6.0
 } finally {
     try {
         if ($attempted) {
-            Invoke-BoundedStage 'uninstall' $winget @('uninstall','--id',$packageId,'--exact','--scope','user','--purge','--silent','--disable-interactivity','--verbose-logs','--accept-source-agreements') 120
+            Invoke-BoundedStage 'uninstall' $winget @('uninstall','--manifest',$manifest,'--scope','user','--purge','--silent','--disable-interactivity','--verbose-logs','--accept-source-agreements') 120
             if ($installed) {
                 if ($bin -and (Test-Path -LiteralPath (Join-Path $bin 'clickless.exe'))) { throw 'WinGet executable remains' }
                 foreach ($alias in $aliases) {
