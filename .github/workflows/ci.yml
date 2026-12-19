@@ -284,7 +284,8 @@ jobs:
 
       - name: Verify crate archives
         run: cargo package --workspace --locked
-      - name: Slow canonical state and fuzz tests in release mode
+      - name: Slow canonical state and fuzz tests in release mode (non-Windows)
+        if: runner.os != 'Windows'
         run: cargo test --locked --release --workspace -- bfs_covers_canonical_states seeded_fuzz_reports_every_failure
 
       - name: Build feature-enabled Windows release archive and test extracted binaries
@@ -332,6 +333,12 @@ jobs:
         shell: pwsh
         run: |
           & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-winget-install.ps1" -Evidence "$env:RUNNER_TEMP\semantic-release-evidence"
+
+      # Run the previously late WinGet/Scoop acceptance before the expensive
+      # canonical fuzz suite, without dropping that suite from Windows CI.
+      - name: Slow canonical state and fuzz tests in release mode (Windows)
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        run: cargo test --locked --release --workspace -- bfs_covers_canonical_states seeded_fuzz_reports_every_failure
 
       - name: Retain semantic release candidate and acceptance evidence
         if: always() && runner.os == 'Windows'
