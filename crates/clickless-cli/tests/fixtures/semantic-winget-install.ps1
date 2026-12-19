@@ -61,6 +61,10 @@ function Invoke-BoundedStage([string]$Name, [string]$File, [string[]]$Arguments,
                 Get-ChildItem $diag -Filter '*.log' -File | Copy-Item -Destination $target -ErrorAction SilentlyContinue
             }
             & taskkill.exe /PID $proc.Id /T /F 2>&1 | Out-File (Join-Path $Evidence "winget-$safe-kill.txt")
+            # A timeout must retain partial stdout/stderr too. Avoid waiting
+            # indefinitely if a process outside the captured tree owns a pipe.
+            if ($outTask.Wait(2000)) { [IO.File]::WriteAllText($stdout, $outTask.GetAwaiter().GetResult()) }
+            if ($errTask.Wait(2000)) { [IO.File]::WriteAllText($stderr, $errTask.GetAwaiter().GetResult()) }
             $progress = Join-Path $Evidence 'winget-launch/installed-launch-progress.log'
             $lastStage = if (Test-Path -LiteralPath $progress) {
                 (Get-Content -LiteralPath $progress -Tail 8) -join '; '
@@ -163,6 +167,9 @@ ManifestVersion: 1.6.0
     Invoke-BoundedStage 'worker-smoke' (Join-Path $linkDir 'clicklessctl-semantic-ci.exe') @('--smoke-a11y-worker') 30
     Invoke-BoundedStage 'production-launch' 'powershell.exe' @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',(Join-Path $PSScriptRoot 'semantic-production-launch.ps1'),'-BinaryDirectory',$bin,'-Evidence',(Join-Path $Evidence 'winget-launch'),'-ConfigOnly','-UseInstalled') 240
     $launchPassed = $true
+} catch {
+    $primaryFailure = $_
+    Write-Warning ("WinGet primary gate failure: " + $_.Exception.Message)
 } finally {
     try {
         if ($attempted) {
@@ -176,11 +183,18 @@ ManifestVersion: 1.6.0
                 $removed = $true
             }
         }
+    } catch {
+        $cleanupFailure = $_
+        Write-Warning ("WinGet cleanup gate failure: " + $_.Exception.Message)
     } finally {
         if ($server -and -not $server.HasExited) { Stop-Process -Id $server.Id -Force }
         if ($enabled) { & $winget settings --disable LocalManifestFiles }
-        @{archive_sha256=$hash; installed=$installed; installed_path_launch_passed=$launchPassed; uninstalled_and_links_removed=$removed; scope='local CI-only WinGet manifest; no published package or submission'} |
+        @{archive_sha256=$hash; installed=$installed; installed_path_launch_passed=$launchPassed; uninstalled_and_links_removed=$removed;
+            primary_error=$(if ($primaryFailure) { $primaryFailure.Exception.Message });
+            cleanup_error=$(if ($cleanupFailure) { $cleanupFailure.Exception.Message }); scope='local CI-only WinGet manifest; no published package or submission'} |
             ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'semantic-winget-result.json')
         Remove-Item -LiteralPath $root -Recurse -Force
     }
 }
+
+if ($primaryFailure -or $cleanupFailure) { throw 'One or more WinGet acceptance gates failed; see semantic-winget-result.json and stage logs.' }

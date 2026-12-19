@@ -578,6 +578,7 @@ jobs:
           if-no-files-found: error
 
   universal-macos:
+    if: ${{ !cancelled() }}
     needs: [fmt, build-test]
     runs-on: macos-15-intel
     steps:
@@ -592,6 +593,10 @@ jobs:
           set -euo pipefail
           for arch in ARM64 X64; do
             folder="native/clickless-macos-native-$arch"
+            if [[ ! -f "$folder/Clickless-macos.zip" || ! -f "$folder/Clickless-macos.zip.sha256" ]]; then
+              printf '::error::Universal macOS prerequisite missing: verified native %s bundle/checksum artifact not available.\n' "$arch"
+              exit 1
+            fi
             (cd "$folder" && shasum -a 256 -c Clickless-macos.zip.sha256)
             ditto -x -k "$folder/Clickless-macos.zip" "$folder/extracted"
           done
@@ -650,9 +655,13 @@ jobs:
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
         run: python scripts/check_semantic_ci_gates.py --check-results
-      - uses: actions/download-artifact@v4
+      - name: Obtain exact-run Windows acceptance evidence
+        id: acceptance_evidence
+        if: ${{ !cancelled() }}
+        uses: actions/download-artifact@v4
         with:
           name: windows-semantic-release-candidate
           path: ${{ runner.temp }}/semantic-release
       - name: Verify semantic release ZIP and evidence
+        if: ${{ !cancelled() && steps.acceptance_evidence.outcome == 'success' }}
         run: python scripts/check_semantic_ci_gates.py --verify-artifact "${{ runner.temp }}/semantic-release"

@@ -55,11 +55,16 @@ try {
             $out = Join-Path $Evidence "$hostName-$trial-stdout.txt"
             $err = Join-Path $Evidence "$hostName-$trial-stderr.txt"
             $client = Start-Process powershell.exe -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',('"' + $clientScript + '"'),'-SettingsPid',$settings.Id,'-HostName',$hostName,'-Previous',$previous,'-Next',$next,'-Result',('"' + $result + '"')) -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+            # Retain the native handle before the short-lived UIA child exits.
+            # PowerShell's Start-Process can otherwise return an empty ExitCode.
+            [void]$client.Handle
             if (-not $client.WaitForExit(25000)) { throw "$hostName UI Automation client timed out" }
-            if ($client.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $result)) {
+            $client.WaitForExit()
+            $clientExit = $client.ExitCode
+            if ($null -eq $clientExit -or $clientExit -ne 0 -or -not (Test-Path -LiteralPath $result)) {
                 $stderrText = if (Test-Path -LiteralPath $err) { (Get-Content -LiteralPath $err -Tail 30) -join ' | ' } else { '(no stderr)' }
                 $stdoutText = if (Test-Path -LiteralPath $out) { (Get-Content -LiteralPath $out -Tail 15) -join ' | ' } else { '(no stdout)' }
-                throw "$hostName UI Automation interaction failed (exit=$($client.ExitCode)); stderr=$stderrText; stdout=$stdoutText"
+                throw "$hostName UI Automation interaction failed (exit=$clientExit); stderr=$stderrText; stdout=$stdoutText"
             }
             $client.Dispose()
             $client = $null
@@ -93,7 +98,7 @@ try {
             $previous = $next
         }
         } catch {
-            $failures += [pscustomobject]@{ host=$hostName; error=$_.Exception.Message }
+            $failures += [pscustomobject]@{ host=$hostName; trial=$trial; previous=$previous; next=$next; error=$_.Exception.Message }
             Write-Warning "$hostName acceptance failed: $($_.Exception.Message)"
         } finally {
             # Isolate hosts: a failing or hung provider must not prevent the
