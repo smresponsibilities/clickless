@@ -1228,7 +1228,7 @@ pub mod enabled {
                 let text = Interface::cast::<TextBlock>(&item.Content().ok()?).ok()?;
                 Some(DraftValue::Text(text.Text().ok()?.to_string()))
             }
-            "layout" => {
+            "layout" | "semantic_hotkey" => {
                 let combo = Interface::cast::<ComboBox>(control).ok()?;
                 let index = usize::try_from(combo.SelectedIndex().ok()?).ok()?;
                 Some(DraftValue::Choice(index))
