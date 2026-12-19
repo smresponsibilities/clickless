@@ -184,6 +184,13 @@ pub mod enabled {
         // invoke unavailable XAML dispatcher-shutdown APIs; the pinned
         // naui-winui3 bindings do not expose those members.
 
+        // WinUI's default lifetime policy shuts down the XAML dispatcher
+        // when its final Window closes. Home/Practice/Settings are transient
+        // windows, so retain a never-shown XAML Window for the application
+        // lifetime. This is created on the owning STA (inside Application::Start),
+        // not marshalled across apartments. Do not Activate or Close it.
+        let lifetime_window = winui3::Microsoft::UI::Xaml::Window::new()?;
+        std::mem::forget(lifetime_window);
         // The application object must outlive the pump; the callback scope does
         // not, so hand ownership to the process.
         std::mem::forget(app);
