@@ -138,8 +138,10 @@ try {
         }
         $previousIndex = $index
         $launchIndex++
+        "stage=check-config; mode=$mode" | Add-Content -LiteralPath (Join-Path $Evidence 'installed-launch-progress.log')
         & $ctl --check-config --config $cfg
         if ($LASTEXITCODE -ne 0) { throw "Staged config rejected $mode" }
+        "stage=start-daemon; mode=$mode" | Add-Content -LiteralPath (Join-Path $Evidence 'installed-launch-progress.log')
         $daemon = Start-Process -FilePath $gui -WorkingDirectory $launchDir -ArgumentList @('--no-tray','--config',('"' + $cfg + '"')) -PassThru
         # Use the process handle's Win32 image path and file identity rather
         # than MainModule's path spelling (long/short names or aliases).
@@ -154,6 +156,7 @@ try {
             return $true
         }
         $daemonImage = [SemanticOracle]::ProcessImage($daemon.Handle)
+        "stage=wait-grid; mode=$mode" | Add-Content -LiteralPath (Join-Path $Evidence 'installed-launch-progress.log')
         Wait-Condition 'production grid overlay creation' 10000 {
             [SemanticOracle]::OwnsWindow('Clickless grid overlay', [uint32]$daemon.Id)
         }
@@ -195,6 +198,7 @@ try {
             }
             $concurrentSaveRejected = $true
         }
+        "stage=foreground; mode=$mode" | Add-Content -LiteralPath (Join-Path $Evidence 'installed-launch-progress.log')
         $form.Activate()
         [void][SemanticOracle]::SetForegroundWindow($form.Handle)
         Wait-Condition 'production fixture foreground' 3000 {
@@ -237,6 +241,7 @@ try {
         if (-not (Test-Path -LiteralPath $faultPath)) { throw 'Production consumed fixture-only fault' }
         if ($mode -eq 'off' -and @(Get-Workers).Count -ne 0) { throw 'Disabled mode warmed after injection' }
         $workerObserved = $null -ne $workerWitness
+        "stage=stop-daemon; mode=$mode" | Add-Content -LiteralPath (Join-Path $Evidence 'installed-launch-progress.log')
         Stop-Process -Id $daemon.Id -Force
         if (-not $daemon.WaitForExit(3000)) { throw 'Production daemon did not exit' }
         if ($workerWitness) {
