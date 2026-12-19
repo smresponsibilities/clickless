@@ -27,6 +27,11 @@ $removed = $false
 $enabled = $false
 $bin = $null
 $stageTimes = @()
+$failures = [Collections.Generic.List[object]]::new()
+function Record-OracledFailure([string]$Stage, [System.Management.Automation.ErrorRecord]$Failure) {
+    $failures.Add([pscustomobject]@{stage=$Stage; error_id=$Failure.FullyQualifiedErrorId; kind=$Failure.Exception.GetType().Name; message=$Failure.Exception.Message})
+    Write-Warning ("WinGet {0}: {1}" -f $Stage,$Failure.Exception.Message)
+}
 function Invoke-BoundedStage([string]$Name, [string]$File, [string[]]$Arguments, [int]$Seconds) {
     $safe = $Name -replace '[^a-zA-Z0-9_-]', '-'
     $stdout = Join-Path $Evidence "winget-$safe-stdout.txt"
@@ -175,6 +180,8 @@ ManifestVersion: 1.6.0
     }
     Invoke-BoundedStage 'production-launch' 'powershell.exe' @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',(Join-Path $PSScriptRoot 'semantic-production-launch.ps1'),'-BinaryDirectory',$bin,'-Evidence',(Join-Path $Evidence 'winget-launch'),'-ConfigOnly','-UseInstalled') 240
     $launchPassed = $true
+} catch {
+    Record-OracledFailure 'install-or-launch' $_
 } finally {
     try {
         if ($attempted) {
@@ -188,11 +195,26 @@ ManifestVersion: 1.6.0
                 $removed = $true
             }
         }
+    } catch {
+        Record-OracledFailure 'uninstall-or-verify-cleanup' $_
     } finally {
-        if ($server -and -not $server.HasExited) { Stop-Process -Id $server.Id -Force }
-        if ($enabled) { & $winget settings --disable LocalManifestFiles }
-        @{archive_sha256=$hash; installed=$installed; installed_path_launch_passed=$launchPassed; uninstalled_and_links_removed=$removed; scope='local CI-only WinGet manifest; no published package or submission'} |
-            ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'semantic-winget-result.json')
-        Remove-Item -LiteralPath $root -Recurse -Force
+        try {
+            if ($server -and -not $server.HasExited) { Stop-Process -Id $server.Id -Force }
+        } catch { Record-OracledFailure 'stop-fixture-server' $_ }
+        try {
+            if ($enabled) {
+                & $winget settings --disable LocalManifestFiles
+                Assert-Command 'Restore local manifest setting on isolated runner'
+            }
+        } catch { Record-OracledFailure 'restore-local-manifest-setting' $_ }
+        try {
+            Remove-Item -LiteralPath $root -Recurse -Force
+        } catch { Record-OracledFailure 'remove-fixture-directory' $_ }
+        @{archive_sha256=$hash; installed=$installed; installed_path_launch_passed=$launchPassed; uninstalled_and_links_removed=$removed; failures=$failures.ToArray(); scope='local CI-only WinGet manifest; no published package or submission'} |
+            ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $Evidence 'semantic-winget-result.json')
     }
+}
+if ($failures.Count -or -not ($installed -and $launchPassed -and $removed)) {
+    $stages = ($failures | ForEach-Object { $_.stage }) -join ', '
+    throw "WinGet acceptance failed; stages: $stages; see semantic-winget-result.json and per-stage receipts"
 }

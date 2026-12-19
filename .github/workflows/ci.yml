@@ -186,8 +186,10 @@ jobs:
       - name: Check Homebrew release updates
         run: python scripts/test-homebrew-updaters.py
       - name: Build
+        id: workspace_build
         run: cargo build --locked
       - name: Clippy
+        if: ${{ !cancelled() && steps.workspace_build.outcome == 'success' }}
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - name: Check desktop installer
         if: runner.os == 'Linux'
@@ -244,11 +246,13 @@ jobs:
           ruby -c "$GITHUB_WORKSPACE/packaging/homebrew-tap/Casks/clickless.rb"
           ruby -c "$GITHUB_WORKSPACE/packaging/homebrew-tap/Formula/clickless.rb"
       - name: Test
+        if: ${{ !cancelled() && steps.workspace_build.outcome == 'success' }}
         env:
           RUST_BACKTRACE: '1'
         run: cargo test --locked --workspace --all-targets --all-features
       - name: Ten fresh WinUI cold-start acceptance runs
-        if: runner.os == 'Windows'
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.workspace_build.outcome == 'success' }}
+        timeout-minutes: 15
         shell: pwsh
         env:
           RUST_BACKTRACE: '1'
@@ -256,15 +260,24 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $evidence = Join-Path $env:RUNNER_TEMP 'winui-cold-start'
           New-Item -ItemType Directory -Force -Path $evidence | Out-Null
+          # A nonzero cargo exit is recorded below rather than interrupting the sweep.
+          $PSNativeCommandUseErrorActionPreference = $false
+          $failed = @()
           for ($i = 1; $i -le 10; $i++) {
             Write-Host "Cold-start attempt $i/10 (fresh test process)"
             $log = Join-Path $evidence "attempt-$i.txt"
             cargo test --locked -p clickless-platform --lib --all-features 'windows::winui_windows::tests::' -- --test-threads=1 2>&1 | Tee-Object -FilePath $log
-            if ($LASTEXITCODE -ne 0) { throw "WinUI cold-start attempt $i failed" }
+            $exitCode = $LASTEXITCODE
             $result = Get-Content -Raw $log
-            if ($result -notmatch 'test result: ok\. (\d+) passed; 0 failed' -or [int]$Matches[1] -lt 5) {
-              throw "WinUI cold-start attempt $i did not execute all five native tests"
+            if ($exitCode -ne 0) {
+              $failed += "attempt $($i): cargo exit $exitCode"
+            } elseif ($result -notmatch 'test result: ok\. (\d+) passed; 0 failed' -or [int]$Matches[1] -lt 5) {
+              $failed += "attempt $($i): fewer than five native tests"
             }
+            @($failed) | Set-Content -LiteralPath (Join-Path $evidence 'failures.txt')
+          }
+          if ($failed.Count -ne 0) {
+            throw "WinUI cold-start failures: $($failed -join '; ')"
           }
 
       - name: Retain cold-start regression evidence
@@ -283,6 +296,7 @@ jobs:
         run: cargo run --locked --release -p clickless-core --example grid_bench -- --check-budget
 
       - name: Verify crate archives
+        if: ${{ !cancelled() && steps.workspace_build.outcome == 'success' }}
         run: cargo package --workspace --locked
       - name: Slow canonical state and fuzz tests in release mode (non-Windows)
         if: runner.os != 'Windows'
@@ -290,7 +304,7 @@ jobs:
 
       - name: Build feature-enabled Windows release archive and test extracted binaries
         id: semantic_archive
-        if: runner.os == 'Windows'
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.workspace_build.outcome == 'success' }}
         timeout-minutes: 35
         shell: powershell
         run: |
@@ -349,7 +363,8 @@ jobs:
           if-no-files-found: warn
 
       - name: Build and package Windows portable archive
-        if: runner.os == 'Windows'
+        id: windows_portable
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.workspace_build.outcome == 'success' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -444,11 +459,13 @@ jobs:
           if-no-files-found: warn
 
       - uses: actions/setup-python@v5
-        if: runner.os == 'Windows'
+        id: windows_package_python
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.windows_portable.outcome == 'success' }}
         with:
           python-version: '3.12'
       - name: Audit Windows portable ZIP imports
-        if: runner.os == 'Windows'
+        id: windows_portable_audit
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.windows_package_python.outcome == 'success' }}
         shell: pwsh
         run: |
           python -m pip install pefile==2024.8.26
@@ -462,14 +479,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Remove-Item "$archive.sha256"
       - uses: actions/upload-artifact@v4
-        if: runner.os == 'Windows'
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.windows_portable_audit.outcome == 'success' }}
         with:
           name: clickless-windows-dependency-report
           path: windows-dependencies.json
           if-no-files-found: error
       - name: Install portable Windows archive and capture desktop UI
         id: windows_desktop
-        if: runner.os == 'Windows'
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.windows_portable_audit.outcome == 'success' }}
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
@@ -508,7 +525,7 @@ jobs:
           if-no-files-found: error
 
       - name: Retain Windows or Linux package
-        if: runner.os != 'macOS'
+        if: ${{ !cancelled() && ((runner.os == 'Linux' && success()) || (runner.os == 'Windows' && steps.windows_portable_audit.outcome == 'success' && steps.windows_desktop.outcome == 'success')) }}
         uses: actions/upload-artifact@v4
         with:
           name: clickless-release-${{ runner.os }}
