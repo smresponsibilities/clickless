@@ -27,14 +27,53 @@ function Wait-For([string]$description,[scriptblock]$lookup) {
     } while ($timer.ElapsedMilliseconds -lt 8000)
     throw "Missing UIA element: $description"
 }
+# UIAutomationClient on .NET Framework does not expose LegacyIAccessiblePattern.
+# GPUI's custom accessibility buttons may expose neither Invoke nor SelectionItem.
+# In that case use a real pointer click at the independently verified UIA target.
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class SemanticUiaPointer {
+    [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT point);
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extraInfo);
+    [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
+}
+'@
 function Invoke-AccessibleAction($element,[string]$description) {
+    if (-not $element -or -not $element.Current.IsEnabled -or $element.Current.IsOffscreen) {
+        throw "$description is not an enabled visible UIA target"
+    }
+    if ($element.Current.ProcessId -ne $SettingsPid) { throw "$description process mismatch" }
     $pattern = $null
     if ($element.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
         $pattern.Invoke()
-    } elseif ($element.TryGetCurrentPattern([Windows.Automation.LegacyIAccessiblePattern]::Pattern, [ref]$pattern)) {
-        $pattern.DoDefaultAction()
-    } else {
-        throw "$description has no supported accessible activation pattern"
+        return
+    }
+    $pattern = $null
+    if ($element.TryGetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pattern)) {
+        $pattern.Select()
+        return
+    }
+    # Custom GPUI controls need genuine interaction, not a synthetic config edit.
+    $rect = $element.Current.BoundingRectangle
+    if ($rect.IsEmpty -or $rect.Width -le 0 -or $rect.Height -le 0) {
+        throw "$description has no usable UIA bounds"
+    }
+    $x = [int][Math]::Floor($rect.Left + $rect.Width / 2)
+    $y = [int][Math]::Floor($rect.Top + $rect.Height / 2)
+    $hit = [Windows.Automation.AutomationElement]::FromPoint([System.Windows.Point]::new($x,$y))
+    if (-not $hit -or $hit.Current.ProcessId -ne $SettingsPid) {
+        throw "$description point does not hit the settings process"
+    }
+    $prior = [SemanticUiaPointer+POINT]::new()
+    if (-not [SemanticUiaPointer]::GetCursorPos([ref]$prior)) { throw 'Cannot capture pointer before UIA interaction' }
+    try {
+        if (-not [SemanticUiaPointer]::SetCursorPos($x,$y)) { throw "Cannot position pointer over $description" }
+        [SemanticUiaPointer]::mouse_event(0x0002,0,0,0,[UIntPtr]::Zero)
+        [SemanticUiaPointer]::mouse_event(0x0004,0,0,0,[UIntPtr]::Zero)
+    } finally {
+        [void][SemanticUiaPointer]::SetCursorPos($prior.X,$prior.Y)
     }
 }
 $process = [Diagnostics.Process]::GetProcessById($SettingsPid)
