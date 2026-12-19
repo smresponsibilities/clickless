@@ -32,7 +32,7 @@ function Wait-Condition([string]$description, [int]$timeout, [scriptblock]$predi
     $timer = [Diagnostics.Stopwatch]::StartNew()
     do {
         if (& $predicate) { return }
-        if ($daemon -and $daemon.HasExited) { throw "Daemon exited during $description" }
+        if ($daemon -and $daemon.HasExited) { throw "Daemon exited during $description (exit=$($daemon.ExitCode))" }
         if ($settingsProcess -and $settingsProcess.HasExited) { throw "Settings exited during $description" }
         Start-Sleep -Milliseconds 40
     } while ($timer.ElapsedMilliseconds -lt $timeout)
@@ -142,11 +142,26 @@ try {
         & $ctl --check-config --config $cfg
         if ($LASTEXITCODE -ne 0) { throw "Staged config rejected $mode" }
         "stage=start-daemon; mode=$mode" | Add-Content -LiteralPath (Join-Path $Evidence 'installed-launch-progress.log')
-        $daemon = Start-Process -FilePath $gui -WorkingDirectory $launchDir -ArgumentList @('--no-tray','--config',('"' + $cfg + '"')) -PassThru
+        # Bypass ShellExecuteEx: WinGet's installed portable binary may be marked as downloaded.
+        # Never inherit the bounded WinGet wrapper's redirected pipes.
+        $startInfo = [Diagnostics.ProcessStartInfo]::new()
+        $startInfo.FileName = $gui
+        $startInfo.WorkingDirectory = $launchDir
+        $startInfo.Arguments = '--no-tray --config "' + $cfg + '"'
+        $startInfo.UseShellExecute = $false
+        $startInfo.CreateNoWindow = $false
+        $startInfo.RedirectStandardInput = $false
+        $startInfo.RedirectStandardOutput = $false
+        $startInfo.RedirectStandardError = $false
+        $daemon = [Diagnostics.Process]::new()
+        $daemon.StartInfo = $startInfo
+        if (-not $daemon.Start()) { throw 'Direct production daemon launch failed' }
+        $null = $daemon.Handle
+        "stage=daemon-started; pid=$($daemon.Id); has_exited=$($daemon.HasExited)" | Add-Content -LiteralPath (Join-Path $Evidence 'installed-launch-progress.log')
         # Use the process handle's Win32 image path and file identity rather
         # than MainModule's path spelling (long/short names or aliases).
         Wait-Condition 'production daemon image identity' 3000 {
-            if ($daemon.HasExited) { throw 'Daemon exited before image verification' }
+            if ($daemon.HasExited) { throw "Daemon exited before image verification (exit=$($daemon.ExitCode))" }
             try {
                 $image = [SemanticOracle]::ProcessImage($daemon.Handle)
             } catch [System.ComponentModel.Win32Exception] { return $false }
@@ -315,6 +330,11 @@ try {
     if ($daemon -and -not $daemon.HasExited) {
         Stop-Process -Id $daemon.Id -Force
         [void]$daemon.WaitForExit(3000)
+    }
+    if ($daemon) {
+        @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($daemon.Id)" -ErrorAction SilentlyContinue | Where-Object { $_.Name -ieq 'clickless.exe' }) | ForEach-Object {
+            Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+        }
     }
     if ($workerWitness) { $workerWitness.Dispose() }
     if ($daemon) { $daemon.Dispose() }

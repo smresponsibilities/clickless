@@ -39,15 +39,19 @@ function Invoke-BoundedStage([string]$Name, [string]$File, [string[]]$Arguments,
         $psi.FileName = $File
         $psi.UseShellExecute = $false
         $psi.CreateNoWindow = $true
-        $psi.RedirectStandardOutput = $true
-        $psi.RedirectStandardError = $true
+        # Production launches a long-lived GUI; never hold its inherited pipe writers open.
+        $capturePipes = $Name -ne 'production-launch'
+        $psi.RedirectStandardOutput = $capturePipes
+        $psi.RedirectStandardError = $capturePipes
         # Windows PowerShell 5.1 targets .NET Framework (no ArgumentList API).
         $psi.Arguments = (($Arguments | ForEach-Object { '"' + ($_ -replace '"', '\\"') + '"' }) -join ' ')
         $proc = [Diagnostics.Process]::new()
         $proc.StartInfo = $psi
         if (-not $proc.Start()) { throw "Unable to start $Name" }
-        $outTask = $proc.StandardOutput.ReadToEndAsync()
-        $errTask = $proc.StandardError.ReadToEndAsync()
+        if ($capturePipes) {
+            $outTask = $proc.StandardOutput.ReadToEndAsync()
+            $errTask = $proc.StandardError.ReadToEndAsync()
+        }
         if (-not $proc.WaitForExit($Seconds * 1000)) {
             $processes = @(Get-CimInstance Win32_Process | Where-Object {
                 $_.ProcessId -eq $proc.Id -or $_.ParentProcessId -eq $proc.Id -or
@@ -69,8 +73,10 @@ function Invoke-BoundedStage([string]$Name, [string]$File, [string[]]$Arguments,
             # even when the timeout kills the child before its JSON report is written.
             throw "$Name timed out after $([math]::Round($watch.Elapsed.TotalSeconds,2)) seconds (cap=$Seconds); progress: $lastStage"
         }
-        [IO.File]::WriteAllText($stdout, $outTask.GetAwaiter().GetResult())
-        [IO.File]::WriteAllText($stderr, $errTask.GetAwaiter().GetResult())
+        if ($capturePipes) {
+            [IO.File]::WriteAllText($stdout, $outTask.GetAwaiter().GetResult())
+            [IO.File]::WriteAllText($stderr, $errTask.GetAwaiter().GetResult())
+        }
         if ($proc.ExitCode -ne 0) {
             # A failed WinGet command is diagnostic evidence too, not just a timeout.
             $diag = Join-Path $env:LOCALAPPDATA 'Packages/Microsoft.DesktopAppInstaller_8wekyb3d8bbwe/LocalState/DiagOutputDir'
@@ -161,6 +167,12 @@ ManifestVersion: 1.6.0
         if (-not (Test-Path -LiteralPath (Join-Path $linkDir "$alias.exe"))) { throw "Missing WinGet link $alias" }
     }
     Invoke-BoundedStage 'worker-smoke' (Join-Path $linkDir 'clicklessctl-semantic-ci.exe') @('--smoke-a11y-worker') 30
+    # A previous test must not contaminate the installed-path acceptance run.
+    $leftovers = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -in @('clickless.exe','clickless-settings.exe','clicklessctl.exe') } | Select-Object ProcessId,ParentProcessId,Name,CommandLine)
+    if ($leftovers.Count -ne 0) {
+        $leftovers | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $Evidence 'winget-prelaunch-leftovers.json')
+        throw 'Existing Clickless process before WinGet production launch'
+    }
     Invoke-BoundedStage 'production-launch' 'powershell.exe' @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',(Join-Path $PSScriptRoot 'semantic-production-launch.ps1'),'-BinaryDirectory',$bin,'-Evidence',(Join-Path $Evidence 'winget-launch'),'-ConfigOnly','-UseInstalled') 240
     $launchPassed = $true
 } finally {
