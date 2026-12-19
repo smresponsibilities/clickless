@@ -87,6 +87,8 @@ try {
     $previousIndex = 0
     $launchIndex = 0
     foreach ($mode in @('off','F8','F9','off')) {
+        # Persist the last entered mode outside stdout so a killed child leaves a diagnostic breadcrumb.
+        "mode=$mode; index=$launchIndex; utc=$([DateTimeOffset]::UtcNow.ToString('o'))" | Add-Content -LiteralPath (Join-Path $Evidence 'installed-launch-progress.log')
         $index = [array]::IndexOf($modes, $mode)
         $readbackBefore = $modes[$previousIndex]
         $settingsScreenshot = $null
@@ -263,6 +265,7 @@ try {
             $settingsProcess.Dispose()
             $settingsProcess = $null
         }
+        "completed=$mode; index=$launchIndex; utc=$([DateTimeOffset]::UtcNow.ToString('o'))" | Add-Content -LiteralPath (Join-Path $Evidence 'installed-launch-progress.log')
         $results += [pscustomobject]@{ mode=$mode; daemon_image=$daemonImage; image_identity_verified=$true; settings_screenshot=$settingsScreenshot; settings_readback_verified=(-not $ConfigOnly); settings_readback_before=$(if (-not $ConfigOnly) { $readbackBefore } else { $null }); settings_save_exercised=(-not $ConfigOnly -and $launchIndex -gt 1); concurrent_save_rejected=$concurrentSaveRejected; worker_observed=$workerObserved; injected_activation_rejected=$true; rejection_samples=$rejectionSamples; daemon_exited=$true; observed_worker_exited=$workerObserved; click_count=$form.ClickCount }
         if ($daemon) { $daemon.Dispose(); $daemon = $null }
     }
