@@ -38,6 +38,27 @@ function Wait-Condition([string]$description, [int]$timeout, [scriptblock]$predi
     } while ($timer.ElapsedMilliseconds -lt $timeout)
     throw "Timed out: $description"
 }
+function Start-DirectProcess([string]$File, [string]$Arguments, [string]$Directory) {
+    $psi = [Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $File
+    $psi.Arguments = $Arguments
+    $psi.WorkingDirectory = $Directory
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $false
+    $psi.RedirectStandardInput = $false
+    $psi.RedirectStandardOutput = $false
+    $psi.RedirectStandardError = $false
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo = $psi
+    try {
+        if (-not $process.Start()) { throw "Direct process launch failed: $File" }
+        $null = $process.Handle
+        return $process
+    } catch {
+        $process.Dispose()
+        throw
+    }
+}
 function Get-Workers {
     @(Get-CimInstance -ClassName Win32_Process -Filter "ParentProcessId = $($daemon.Id)" |
         Where-Object { $_.Name -ieq 'clickless.exe' })
@@ -95,7 +116,7 @@ try {
         if ($ConfigOnly) {
             [IO.File]::WriteAllText($cfg, ('semantic_hotkey = "' + $mode + '"'))
         } else {
-        $settingsProcess = Start-Process -FilePath $settingsExe -ArgumentList @('--config',('"' + $cfg + '"')) -PassThru
+        $settingsProcess = Start-DirectProcess $settingsExe ('--config "' + $cfg + '"') $launchDir
         Wait-Condition 'standalone Win32 settings ready' 10000 {
             $window = [SemanticOracle]::OwnedWindow('Clickless Settings', [uint32]$settingsProcess.Id)
             if ($window -eq [IntPtr]::Zero) { return $false }
@@ -180,7 +201,7 @@ try {
         $concurrentSaveRejected = $false
         if (-not $ConfigOnly -and $launchIndex -eq 1) {
             $originalHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $cfg).Hash
-            $settingsProcess = Start-Process -FilePath $settingsExe -ArgumentList @('--config',('"' + $cfg + '"')) -PassThru
+            $settingsProcess = Start-DirectProcess $settingsExe ('--config "' + $cfg + '"') $launchDir
             Wait-Condition 'concurrent standalone settings ready' 10000 {
                 $window = [SemanticOracle]::OwnedWindow('Clickless Settings', [uint32]$settingsProcess.Id)
                 if ($window -eq [IntPtr]::Zero) { return $false }
@@ -270,7 +291,9 @@ try {
         if ($ConfigOnly -and $UseInstalled -and $mode -eq 'F8') {
             $daemon.Dispose()
             $daemon = $null
-            $settingsProcess = Start-Process -FilePath $settingsExe -WorkingDirectory $launchDir -ArgumentList @('--config',('"' + $cfg + '"')) -PassThru
+            "stage=settings-screenshot-start; mode=F8" | Add-Content -LiteralPath (Join-Path $Evidence 'installed-launch-progress.log')
+            $settingsProcess = Start-DirectProcess $settingsExe ('--config "' + $cfg + '"') $launchDir
+            "stage=settings-started; pid=$($settingsProcess.Id); has_exited=$($settingsProcess.HasExited)" | Add-Content -LiteralPath (Join-Path $Evidence 'installed-launch-progress.log')
             Wait-Condition 'installed default-feature settings visible' 10000 {
                 [SemanticOracle]::OwnedWindow('Clickless Settings',[uint32]$settingsProcess.Id) -ne [IntPtr]::Zero
             }
@@ -280,6 +303,7 @@ try {
                 throw "Unexpected installed Settings image identity: expected '$settingsExe'; actual '$settingsImage'"
             }
             $settingsScreenshot = Save-SemanticWindowEvidence $window ([uint32]$settingsProcess.Id) (Join-Path $Evidence 'installed-settings-F8.png')
+            "stage=settings-screenshot-done; mode=F8" | Add-Content -LiteralPath (Join-Path $Evidence 'installed-launch-progress.log')
             [SemanticOracle]::CloseSettings($window,[uint32]$settingsProcess.Id)
             if (-not $settingsProcess.WaitForExit(5000) -or $settingsProcess.ExitCode -ne 0) { throw 'Installed Settings failed clean close' }
             $settingsProcess.Dispose()
@@ -294,7 +318,7 @@ try {
     # rewriting the file or launching another daemon.
     if (-not $ConfigOnly) {
         $finalHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $cfg).Hash
-        $settingsProcess = Start-Process -FilePath $settingsExe -WorkingDirectory $launchDir -ArgumentList @('--config',('"' + $cfg + '"')) -PassThru
+        $settingsProcess = Start-DirectProcess $settingsExe ('--config "' + $cfg + '"') $launchDir
         Wait-Condition 'final disabled Win32 settings ready' 10000 {
             $window = [SemanticOracle]::OwnedWindow('Clickless Settings',[uint32]$settingsProcess.Id)
             if ($window -eq [IntPtr]::Zero) { return $false }
