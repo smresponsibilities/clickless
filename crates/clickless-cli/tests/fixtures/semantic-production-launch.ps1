@@ -343,6 +343,23 @@ try {
     Remove-Item -LiteralPath $stage -Recurse -Force
     $removed = -not (Test-Path -LiteralPath $stage)
     if (-not $removed) { throw 'Staged binaries could not be removed' }
+} catch {
+    # The parent WinGet oracle intentionally does not redirect GUI-child pipes.
+    # Persist the terminating exception before finally performs cleanup.
+    $failure = $_
+    $failurePath = Join-Path $Evidence 'production-launch-error.txt'
+    @(
+        "utc=$([DateTimeOffset]::UtcNow.ToString('o'))"
+        "message=$($failure.Exception.Message)"
+        "exception=$($failure.Exception.GetType().FullName)"
+        "position=$($failure.InvocationInfo.PositionMessage)"
+        "stack=$($failure.ScriptStackTrace)"
+        "settings_pid=$(if ($settingsProcess) { $settingsProcess.Id } else { 'none' })"
+        "settings_exited=$(if ($settingsProcess) { $settingsProcess.HasExited } else { 'none' })"
+        "settings_screenshot_exists=$(Test-Path -LiteralPath (Join-Path $Evidence 'installed-settings-F8.png'))"
+    ) | Set-Content -LiteralPath $failurePath
+    "stage=production-launch-exception; message=$($failure.Exception.Message)" | Add-Content -LiteralPath (Join-Path $Evidence 'installed-launch-progress.log')
+    throw
 } finally {
     if ($settingsProcess) {
         if (-not $settingsProcess.HasExited) {
