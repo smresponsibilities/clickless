@@ -8,7 +8,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true') { throw 'Settings UIA oracle requires isolated CI' }
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase
 $scope = [Windows.Automation.TreeScope]::Descendants
 function Find-Named($root,[string]$name,$type) {
     $nameCondition = New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::NameProperty,$name)
@@ -36,6 +36,7 @@ using System.Runtime.InteropServices;
 public static class SemanticUiaPointer {
     [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT point);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extraInfo);
     [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
 }
@@ -62,6 +63,13 @@ function Invoke-AccessibleAction($element,[string]$description) {
     }
     $x = [int][Math]::Floor($rect.Left + $rect.Width / 2)
     $y = [int][Math]::Floor($rect.Top + $rect.Height / 2)
+    # UIA bounds alone do not prove the target is unobscured. Foreground the
+    # already-verified settings process, then require a same-process hit.
+    $settingsWindow = [Diagnostics.Process]::GetProcessById($SettingsPid).MainWindowHandle
+    if ($settingsWindow -eq [IntPtr]::Zero -or -not [SemanticUiaPointer]::SetForegroundWindow($settingsWindow)) {
+        throw "$description settings window could not be foregrounded"
+    }
+    Start-Sleep -Milliseconds 100
     $hit = [Windows.Automation.AutomationElement]::FromPoint([System.Windows.Point]::new($x,$y))
     if (-not $hit -or $hit.Current.ProcessId -ne $SettingsPid) {
         throw "$description point does not hit the settings process"
