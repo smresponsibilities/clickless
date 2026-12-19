@@ -27,6 +27,16 @@ function Wait-For([string]$description,[scriptblock]$lookup) {
     } while ($timer.ElapsedMilliseconds -lt 8000)
     throw "Missing UIA element: $description"
 }
+function Invoke-AccessibleAction($element,[string]$description) {
+    $pattern = $null
+    if ($element.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
+        $pattern.Invoke()
+    } elseif ($element.TryGetCurrentPattern([Windows.Automation.LegacyIAccessiblePattern]::Pattern, [ref]$pattern)) {
+        $pattern.DoDefaultAction()
+    } else {
+        throw "$description has no supported accessible activation pattern"
+    }
+}
 $process = [Diagnostics.Process]::GetProcessById($SettingsPid)
 $root = Wait-For 'owned settings root' {
     $process.Refresh()
@@ -71,16 +81,7 @@ if ($HostName -eq 'WinUI') {
     if (-not $selected.Current.IsEnabled) { throw 'Standalone GPUI choice disabled' }
     if ($Next -ne $Previous) {
         $option = Wait-For "GPUI $Next" { Find-Named $root "Semantic navigation: $Next" ([Windows.Automation.ControlType]::Button) }
-        # GPUI exposes a Button but not necessarily InvokePattern. Require a
-        # supported accessibility action rather than synthesizing mouse input.
-        $pattern = $null
-        if ($option.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
-            $pattern.Invoke()
-        } elseif ($option.TryGetCurrentPattern([Windows.Automation.LegacyIAccessiblePattern]::Pattern, [ref]$pattern)) {
-            $pattern.DoDefaultAction()
-        } else {
-            throw "GPUI $Next has no supported accessible activation pattern"
-        }
+        Invoke-AccessibleAction $option "GPUI $Next"
     }
 }
 if ($Next -ne $Previous) {
@@ -89,7 +90,7 @@ if ($Next -ne $Previous) {
         if ($button -and $button.Current.IsEnabled) { return $button }
         return $null
     }
-    $save.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    Invoke-AccessibleAction $save 'Save'
 }
 @{ host=$HostName; previous=$Previous; next=$Next; settings_pid=$SettingsPid; readback=$true; save_invoked=($Next -ne $Previous) } |
     ConvertTo-Json | Set-Content -LiteralPath $Result
