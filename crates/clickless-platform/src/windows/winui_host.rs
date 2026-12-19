@@ -177,6 +177,11 @@ pub mod enabled {
     fn start_xaml_app() -> windows_core::Result<DispatcherQueue> {
         let app = XamlApp::compose()?;
 
+        // WinUI shuts down its dispatcher after the last Window closes.
+        // Retain a never-shown lifetime Window on the owning XAML STA so
+        // repeated Home/Practice/Settings windows cannot kill the pump.
+        let lifetime_window = winui3::Microsoft::UI::Xaml::Window::new()?;
+        std::mem::forget(lifetime_window);
         // The application object must outlive the pump; the callback scope does
         // not, so hand ownership to the process.
         std::mem::forget(app);
