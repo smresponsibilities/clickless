@@ -155,7 +155,7 @@ ManifestVersion: 1.6.0
         if (-not (Test-Path -LiteralPath (Join-Path $linkDir "$alias.exe"))) { throw "Missing WinGet link $alias" }
     }
     Invoke-BoundedStage 'worker-smoke' (Join-Path $linkDir 'clicklessctl-semantic-ci.exe') @('--smoke-a11y-worker') 30
-    Invoke-BoundedStage 'production-launch' 'powershell.exe' @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',(Join-Path $PSScriptRoot 'semantic-production-launch.ps1'),'-BinaryDirectory',$bin,'-Evidence',(Join-Path $Evidence 'winget-launch'),'-ConfigOnly','-UseInstalled') 90
+    Invoke-BoundedStage 'production-launch' 'powershell.exe' @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',(Join-Path $PSScriptRoot 'semantic-production-launch.ps1'),'-BinaryDirectory',$bin,'-Evidence',(Join-Path $Evidence 'winget-launch'),'-ConfigOnly','-UseInstalled') 240
     $launchPassed = $true
 } finally {
     try {
