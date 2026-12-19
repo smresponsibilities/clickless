@@ -75,6 +75,35 @@ pub mod win {
         }
     }
 
+    /// Serialize offline saves against daemon startup and other offline saves.
+    /// Reject a stale editor baseline while holding the same process guard.
+    /// This protects cooperating Clickless hosts, not arbitrary external writers.
+    pub fn save_standalone_config(
+        config: &clickless_core::config::Config,
+        expected: &clickless_core::config::Config,
+        path: &std::path::Path,
+    ) -> Result<(), String> {
+        use clickless_core::config::Config;
+        let _guard = SingleInstance::acquire().map_err(|error| {
+            format!("Quit Clickless before saving standalone settings: {error}")
+        })?;
+        config.validate().map_err(|error| error.to_string())?;
+        let current = match std::fs::read_to_string(path) {
+            Ok(raw) => Config::parse(&raw).map_err(|error| {
+                format!("Configuration changed or is invalid. Reopen Settings: {error}")
+            })?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Config::default(),
+            Err(error) => return Err(format!("Cannot read current configuration: {error}")),
+        };
+        if &current != expected {
+            return Err(
+                "Configuration changed since Settings opened. Reopen Settings before saving."
+                    .into(),
+            );
+        }
+        config.save_to_file(path).map_err(|error| error.to_string())
+    }
+
     /// Signals the running instance to open its Settings window. Safe to call
     /// when no instance runs: the event is auto-reset and simply stays unset.
     pub fn notify_open_settings() -> Result<(), String> {
@@ -144,6 +173,7 @@ pub mod win {
 #[cfg(windows)]
 pub use win::{
     MUTEX_NAME, SETTINGS_EVENT_NAME, SettingsRequest, SingleInstance, notify_open_settings,
+    save_standalone_config,
 };
 
 #[cfg(test)]
@@ -163,7 +193,28 @@ mod tests {
             let guard = first.unwrap();
             let second = SingleInstance::acquire();
             assert!(second.is_err());
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            use clickless_core::config::Config;
+            let baseline = Config::default();
+            let config = Config::parse("semantic_hotkey = \"F9\"").unwrap();
+            assert!(save_standalone_config(&config, &baseline, &path).is_err());
+            assert!(!path.exists());
             drop(guard);
+            save_standalone_config(&config, &baseline, &path).unwrap();
+            assert_eq!(Config::load_from_file(&path).unwrap(), config);
+            let original = std::fs::read(&path).unwrap();
+            let newer = Config::parse("semantic_hotkey = \"F8\"").unwrap();
+            assert!(save_standalone_config(&newer, &baseline, &path).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            save_standalone_config(&newer, &config, &path).unwrap();
+            assert_eq!(Config::load_from_file(&path).unwrap(), newer);
+            std::fs::write(&path, b"invalid = [").unwrap();
+            assert!(save_standalone_config(&config, &newer, &path).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), b"invalid = [");
+            std::fs::remove_file(&path).unwrap();
+            assert!(save_standalone_config(&config, &newer, &path).is_err());
+            assert!(!path.exists());
         }
         // After release, acquiring again succeeds.
         assert!(SingleInstance::acquire().is_ok());
