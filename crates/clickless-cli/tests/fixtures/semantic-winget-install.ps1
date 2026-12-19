@@ -61,7 +61,13 @@ function Invoke-BoundedStage([string]$Name, [string]$File, [string[]]$Arguments,
                 Get-ChildItem $diag -Filter '*.log' -File | Copy-Item -Destination $target -ErrorAction SilentlyContinue
             }
             & taskkill.exe /PID $proc.Id /T /F 2>&1 | Out-File (Join-Path $Evidence "winget-$safe-kill.txt")
-            throw "$Name timed out after $([math]::Round($watch.Elapsed.TotalSeconds,2)) seconds (cap=$Seconds)"
+            $progress = Join-Path $Evidence 'winget-launch/installed-launch-progress.log'
+            $lastStage = if (Test-Path -LiteralPath $progress) {
+                (Get-Content -LiteralPath $progress -Tail 8) -join '; '
+            } else { 'no installed launch progress emitted' }
+            # Preserve the exact stage and last successful mode in the Actions log,
+            # even when the timeout kills the child before its JSON report is written.
+            throw "$Name timed out after $([math]::Round($watch.Elapsed.TotalSeconds,2)) seconds (cap=$Seconds); progress: $lastStage"
         }
         [IO.File]::WriteAllText($stdout, $outTask.GetAwaiter().GetResult())
         [IO.File]::WriteAllText($stderr, $errTask.GetAwaiter().GetResult())
