@@ -359,11 +359,23 @@ jobs:
           & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-scoop-install.ps1" -Evidence "$env:RUNNER_TEMP\semantic-release-evidence"
 
       - name: Install and uninstall audited candidate via local WinGet manifest
+        id: semantic_winget
         if: ${{ !cancelled() && runner.os == 'Windows' && steps.semantic_pe_audit.outcome == 'success' }}
         timeout-minutes: 12
         shell: pwsh
         run: |
           & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-winget-install.ps1" -Evidence "$env:RUNNER_TEMP\semantic-release-evidence"
+
+      - name: Retain WinGet failure diagnostics
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.semantic_winget.outcome == 'failure' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-winget-acceptance-diagnostics
+          path: |
+            ${{ runner.temp }}/semantic-release-evidence/semantic-winget-result.json
+            ${{ runner.temp }}/semantic-release-evidence/winget-production-launch-*
+            ${{ runner.temp }}/semantic-release-evidence/winget-launch/installed-launch-progress.log
+          if-no-files-found: error
 
       # Run the previously late WinGet/Scoop acceptance before the expensive
       # canonical fuzz suite, without dropping that suite from Windows CI.

@@ -143,6 +143,8 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "Staged config rejected $mode" }
         "stage=start-daemon; mode=$mode" | Add-Content -LiteralPath (Join-Path $Evidence 'installed-launch-progress.log')
         $daemon = Start-Process -FilePath $gui -WorkingDirectory $launchDir -ArgumentList @('--no-tray','--config',('"' + $cfg + '"')) -PassThru
+        "stage=daemon-launch-returned; mode=$mode; pid=$($daemon.Id)" | Add-Content -LiteralPath (Join-Path $Evidence 'installed-launch-progress.log')
+        "stage=verify-daemon-image; mode=$mode" | Add-Content -LiteralPath (Join-Path $Evidence 'installed-launch-progress.log')
         # Use the process handle's Win32 image path and file identity rather
         # than MainModule's path spelling (long/short names or aliases).
         Wait-Condition 'production daemon image identity' 3000 {
@@ -156,6 +158,7 @@ try {
             return $true
         }
         $daemonImage = [SemanticOracle]::ProcessImage($daemon.Handle)
+        "stage=daemon-image-verified; mode=$mode" | Add-Content -LiteralPath (Join-Path $Evidence 'installed-launch-progress.log')
         "stage=wait-grid; mode=$mode" | Add-Content -LiteralPath (Join-Path $Evidence 'installed-launch-progress.log')
         Wait-Condition 'production grid overlay creation' 10000 {
             [SemanticOracle]::OwnsWindow('Clickless grid overlay', [uint32]$daemon.Id)
