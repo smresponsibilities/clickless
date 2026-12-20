@@ -1,3 +1,15 @@
+# Hash the retained screenshot bytes without depending on module autoload in the
+# no-profile Windows PowerShell 5.1 child used by the WinGet acceptance oracle.
+function Get-SemanticEvidenceSha256([string]$LiteralPath) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [IO.File]::OpenRead($LiteralPath)
+        try {
+            return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '')
+        } finally { $stream.Dispose() }
+    } finally { $sha.Dispose() }
+}
+
 # Capture real on-screen pixels from an owned foreground test window only.
 # Caller must load semantic-oracle-win32.ps1 and drawing/WinForms assemblies.
 function Save-SemanticWindowEvidence([IntPtr]$Window,[uint32]$Owner,[string]$Path) {
@@ -33,7 +45,7 @@ function Save-SemanticWindowEvidence([IntPtr]$Window,[uint32]$Owner,[string]$Pat
         if ([SemanticOracle]::GetForegroundWindow() -ne $Window) { throw 'Screenshot foreground changed after capture' }
         $null = [SemanticOracle]::OwnedBounds($Window,$Owner)
         $bitmap.Save($Path,[Drawing.Imaging.ImageFormat]::Png)
-        return [pscustomobject]@{ file=[IO.Path]::GetFileName($Path); sha256=(Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash; width=$width; height=$height; pid=$Owner }
+        return [pscustomobject]@{ file=[IO.Path]::GetFileName($Path); sha256=(Get-SemanticEvidenceSha256 $Path); width=$width; height=$height; pid=$Owner }
     } finally {
         if ($graphics) { $graphics.Dispose() }
         if ($bitmap) { $bitmap.Dispose() }

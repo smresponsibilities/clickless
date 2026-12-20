@@ -27,6 +27,21 @@ foreach ($path in $paths) {
     }
     Write-Host "Parsed $($path.Name)"
 }
+. (Join-Path $PSScriptRoot 'semantic-window-evidence.ps1')
+# Exercise the exact screenshot receipt hash under the missing-cmdlet
+# condition, without needing a screenshot or GUI process.
+$knownFile = Join-Path $env:RUNNER_TEMP ('semantic-evidence-' + [Guid]::NewGuid().ToString('N') + ' [].png')
+try {
+    [IO.File]::WriteAllBytes($knownFile, [byte[]](97, 98, 99))
+    $digest = & {
+        $PSModuleAutoLoadingPreference = 'None'
+        Get-SemanticEvidenceSha256 $knownFile
+    }
+    if ($digest -cne 'BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD') {
+        throw 'Screenshot evidence SHA-256 regression'
+    }
+    Write-Host 'Screenshot evidence hash works without PowerShell module autoload'
+} finally { [IO.File]::Delete($knownFile) }
 . (Join-Path $PSScriptRoot 'semantic-oracle-win32.ps1')
 . (Join-Path $PSScriptRoot 'semantic-fixture-host.ps1')
 # Compile the actual C# P/Invokes and validate the responsive wait with a
