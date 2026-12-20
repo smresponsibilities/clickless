@@ -41,19 +41,27 @@ function Invoke-BoundedStage([string]$Name, [string]$File, [string[]]$Arguments,
         $psi.FileName = $File
         $psi.UseShellExecute = $false
         $psi.CreateNoWindow = $true
-        $psi.RedirectStandardOutput = $true
-        $psi.RedirectStandardError = $true
+        # Preserve the shell launch under test while keeping the long-lived GUI
+        # off our stage-owned redirected pipes.
+        $capturePipes = $Name -ne 'production-launch'
+        $psi.RedirectStandardOutput = $capturePipes
+        $psi.RedirectStandardError = $capturePipes
+        if (-not $capturePipes) {
+            Write-Output 'production-launch: shell launch retained; no stage-owned diagnostic pipes'
+        }
         # Windows PowerShell 5.1 targets .NET Framework (no ArgumentList API).
         $psi.Arguments = (($Arguments | ForEach-Object { '"' + ($_ -replace '"', '\\"') + '"' }) -join ' ')
         $proc = [Diagnostics.Process]::new()
         $proc.StartInfo = $psi
         if (-not $proc.Start()) { throw "Unable to start $Name" }
-        # Stream bytes as they arrive. An inherited pipe can remain open after
-        # taskkill, so evidence must not depend on reaching EOF.
-        $outFile = [IO.FileStream]::new($stdout,[IO.FileMode]::Create,[IO.FileAccess]::Write,[IO.FileShare]::Read,1,$true)
-        $errFile = [IO.FileStream]::new($stderr,[IO.FileMode]::Create,[IO.FileAccess]::Write,[IO.FileShare]::Read,1,$true)
-        $outTask = $proc.StandardOutput.BaseStream.CopyToAsync($outFile)
-        $errTask = $proc.StandardError.BaseStream.CopyToAsync($errFile)
+        if ($capturePipes) {
+            # Stream bytes as they arrive. An inherited pipe can remain open after
+            # taskkill, so evidence must not depend on reaching EOF.
+            $outFile = [IO.FileStream]::new($stdout,[IO.FileMode]::Create,[IO.FileAccess]::Write,[IO.FileShare]::Read,1,$true)
+            $errFile = [IO.FileStream]::new($stderr,[IO.FileMode]::Create,[IO.FileAccess]::Write,[IO.FileShare]::Read,1,$true)
+            $outTask = $proc.StandardOutput.BaseStream.CopyToAsync($outFile)
+            $errTask = $proc.StandardError.BaseStream.CopyToAsync($errFile)
+        }
         if (-not $proc.WaitForExit($Seconds * 1000)) {
             try {
             $processes = @(Get-CimInstance Win32_Process | Where-Object {
@@ -79,9 +87,11 @@ function Invoke-BoundedStage([string]$Name, [string]$File, [string[]]$Arguments,
             # even when the timeout kills the child before its JSON report is written.
             throw "$Name timed out after $([math]::Round($watch.Elapsed.TotalSeconds,2)) seconds (cap=$Seconds); progress: $lastStage"
         }
-        $logsComplete = $false
-        try { $logsComplete = [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($outTask,$errTask),4000) }
-        catch { Write-Warning ("Process log stream fault: " + $_.Exception.Message) }
+        $logsComplete = -not $capturePipes
+        if ($capturePipes) {
+            try { $logsComplete = [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($outTask,$errTask),4000) }
+            catch { Write-Warning ("Process log stream fault: " + $_.Exception.Message) }
+        }
         if ($proc.ExitCode -ne 0) {
             # A failed WinGet command is diagnostic evidence too, not just a timeout.
             $diag = Join-Path $env:LOCALAPPDATA 'Packages/Microsoft.DesktopAppInstaller_8wekyb3d8bbwe/LocalState/DiagOutputDir'
