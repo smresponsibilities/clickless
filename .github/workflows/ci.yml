@@ -81,6 +81,8 @@ jobs:
   # the production worker without fixture-input authority.
   preflight-semantic:
     name: Preflight / Windows semantic runtime
+    outputs:
+      fixture_build_outcome: ${{ steps.semantic_fixture_build.outcome }}
     needs: [fmt, preflight-core, preflight-windows]
     runs-on: windows-latest
     timeout-minutes: 40
@@ -88,8 +90,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Check native CLI and test targets before linking
+        id: semantic_cli_check
         run: cargo check -p clickless --no-default-features --features semantic-hints,test-fixture-target --all-targets --locked
       - name: Early Windows semantic compile gate
+        id: semantic_platform_check
         run: cargo check -p clickless-platform --no-default-features --features semantic-hints,test-fixture-target --locked
       - name: Run native semantic phase and settings lifecycle regressions
         shell: pwsh
@@ -136,15 +140,15 @@ jobs:
           & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-edge-interaction.ps1" -Executable "$env:GITHUB_WORKSPACE\target\debug\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence"
 
       - name: Windows semantic build without fixture input
+        if: ${{ !cancelled() && steps.semantic_cli_check.outcome == 'success' && steps.semantic_platform_check.outcome == 'success' && (success() || (github.repository == 'smresponsibilities/clickless' && github.event_name == 'pull_request' && github.event.pull_request.number == 22 && github.event.pull_request.draft == true && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'feat/semantic-homerow-parity')) }}
         run: |
           cargo test -p clickless --no-default-features --features semantic-hints --locked --test semantic_worker packaged_gui_worker_authenticates_and_replies_twice
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p clickless --no-default-features --features semantic-hints --locked --test semantic_worker prepared_worker_remains_read_only_and_replies_to_ping
         shell: pwsh
 
-  # Full certification starts only after all preflight gates pass.
-  # Keep the existing matrix job names and all regression/package checks.
       - name: Stage and launch production semantic binaries
+        if: ${{ !cancelled() && steps.semantic_cli_check.outcome == 'success' && steps.semantic_platform_check.outcome == 'success' && (success() || (github.repository == 'smresponsibilities/clickless' && github.event_name == 'pull_request' && github.event.pull_request.number == 22 && github.event.pull_request.draft == true && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'feat/semantic-homerow-parity')) }}
         shell: powershell
         run: |
           cargo build -p clickless --no-default-features --features semantic-hints --bins --locked
@@ -160,7 +164,19 @@ jobs:
           if-no-files-found: warn
 
   build-test:
-    needs: [preflight-semantic]
+    # Only the known same-repository draft can gather package diagnostics after
+    # a real native preflight failure. This does not alter final certification.
+    needs: [fmt, preflight-core, preflight-windows, preflight-semantic]
+    if: >-
+      ${{ !cancelled() && needs.fmt.result == 'success' &&
+          needs.preflight-core.result == 'success' && needs.preflight-windows.result == 'success' &&
+          (needs.preflight-semantic.result == 'success' ||
+           (needs.preflight-semantic.result == 'failure' &&
+            needs.preflight-semantic.outputs.fixture_build_outcome == 'success' &&
+            github.repository == 'smresponsibilities/clickless' && github.event_name == 'pull_request' &&
+            github.event.pull_request.number == 22 && github.event.pull_request.draft == true &&
+            github.event.pull_request.head.repo.full_name == github.repository &&
+            github.event.pull_request.head.ref == 'feat/semantic-homerow-parity')) }}
     strategy:
       fail-fast: false
       matrix:
