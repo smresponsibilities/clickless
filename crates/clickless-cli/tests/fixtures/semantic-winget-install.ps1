@@ -27,6 +27,46 @@ $removed = $false
 $enabled = $false
 $bin = $null
 $stageTimes = @()
+function Read-ZoneEvidence([string]$MemberPath) {
+    try {
+        $streams = @(Get-Item -LiteralPath $MemberPath -Stream '*' -ErrorAction Stop)
+        if (-not ($streams | Where-Object { $_.Stream -ieq 'Zone.Identifier' })) {
+            return @{status='absent'; zone_id=$null}
+        }
+        $zoneIdLines = @(Get-Content -LiteralPath $MemberPath -Stream 'Zone.Identifier' -TotalCount 24 -ErrorAction Stop |
+            Where-Object { $_ -match '^\s*ZoneId\s*=\s*[0-4]\s*$' })
+        if ($zoneIdLines.Count -eq 1) {
+            return @{status='present'; zone_id=[int](($zoneIdLines[0] -split '=',2)[1].Trim())}
+        }
+        return @{status='present-unclassified'; zone_id=$null}
+    } catch {
+        return @{status='unreadable'; zone_id=$null}
+    }
+}
+function Save-ShellProcessEvidence([string]$Sample,[int]$LauncherId) {
+    # Snapshot only. Do not emit window titles, paths, command lines, or ADS URLs.
+    try {
+        $observer = [Diagnostics.Process]::GetCurrentProcess()
+        try { $sessionId = $observer.SessionId } finally { $observer.Dispose() }
+        $rows = @(
+            foreach ($processName in @('clickless','clickless-settings','smartscreen','consent','OpenWith','AppInstaller')) {
+                foreach ($p in @([Diagnostics.Process]::GetProcessesByName($processName))) {
+                    try {
+                        if ($p.SessionId -ne $sessionId) { continue }
+                        [pscustomobject]@{ role=$processName; pid=$p.Id; has_main_window=($p.MainWindowHandle -ne [IntPtr]::Zero) }
+                    } catch {
+                        # A transient process may exit between enumeration and readback.
+                    } finally { $p.Dispose() }
+                }
+            }
+        )
+        @{ sample=$Sample; utc=[DateTimeOffset]::UtcNow.ToString('o'); launcher_pid=$LauncherId;
+            match_count=$rows.Count; processes=@($rows | Select-Object -First 24) } |
+            ConvertTo-Json -Depth 3 | Set-Content -LiteralPath (Join-Path $Evidence "winget-production-launch-$Sample-observer.json")
+    } catch {
+        Write-Warning "WinGet launch process snapshot unavailable ($Sample)"
+    }
+}
 function Invoke-BoundedStage([string]$Name, [string]$File, [string[]]$Arguments, [int]$Seconds) {
     $safe = $Name -replace '[^a-zA-Z0-9_-]', '-'
     $stdout = Join-Path $Evidence "winget-$safe-stdout.txt"
@@ -62,12 +102,24 @@ function Invoke-BoundedStage([string]$Name, [string]$File, [string[]]$Arguments,
             $outTask = $proc.StandardOutput.BaseStream.CopyToAsync($outFile)
             $errTask = $proc.StandardError.BaseStream.CopyToAsync($errFile)
         }
-        if (-not $proc.WaitForExit($Seconds * 1000)) {
+        $finished = $false
+        if ($Name -eq 'production-launch') {
+            $finished = $proc.WaitForExit(2000)
+            if (-not $finished) {
+                Save-ShellProcessEvidence 'early' $proc.Id
+                $remaining = [int][Math]::Max(0, ($Seconds * 1000) - $watch.ElapsedMilliseconds)
+                $finished = $proc.WaitForExit($remaining)
+            }
+        } else {
+            $finished = $proc.WaitForExit($Seconds * 1000)
+        }
+        if (-not $finished) {
+            if ($Name -eq 'production-launch') { Save-ShellProcessEvidence 'timeout' $proc.Id }
             try {
             $processes = @(Get-CimInstance Win32_Process | Where-Object {
                 $_.ProcessId -eq $proc.Id -or $_.ParentProcessId -eq $proc.Id -or
                 $_.Name -match 'winget|clickless|powershell|AppInstaller'
-            } | Select-Object ProcessId,ParentProcessId,Name,CommandLine)
+            } | Select-Object -First 32 ProcessId,ParentProcessId,Name,SessionId)
             $processes | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $Evidence "winget-$safe-processes.json")
             $diag = Join-Path $env:LOCALAPPDATA 'Packages/Microsoft.DesktopAppInstaller_8wekyb3d8bbwe/LocalState/DiagOutputDir'
             if (Test-Path $diag) {
@@ -176,10 +228,17 @@ ManifestVersion: 1.6.0
     $candidates = @($candidates | Sort-Object -Unique)
     if ($candidates.Count -ne 1) { throw 'Cannot independently identify installed WinGet directory' }
     $bin = $candidates[0]
+    $identityRows = @()
     foreach ($member in $archiveResult.members) {
         $path = Join-Path $bin $member.name
         if ((Get-Item -LiteralPath $path).Length -ne $member.bytes) { throw "Installed member length mismatch: $($member.name)" }
-        if ((Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash -ne $member.sha256) { throw "WinGet installed mismatched bytes: $($member.name)" }
+        $installedSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLowerInvariant()
+        $matched = $installedSha -ieq $member.sha256
+        $identityRows += [pscustomobject]@{member=$member.name; expected_sha256=$member.sha256; installed_sha256=$installedSha;
+            matched=$matched; zone=(Read-ZoneEvidence $path)}
+        @{archive_sha256=$hash; members=$identityRows} | ConvertTo-Json -Depth 4 |
+            Set-Content -LiteralPath (Join-Path $Evidence 'semantic-winget-installed-identity.json')
+        if (-not $matched) { throw "WinGet installed mismatched bytes: $($member.name)" }
     }
     $actual = (& (Join-Path $bin 'clicklessctl.exe') --version | Out-String).Trim()
     if ($LASTEXITCODE -ne 0 -or $actual -cne "clickless $($archiveResult.version)") { throw "Installed version mismatch: $actual" }
