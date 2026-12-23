@@ -161,7 +161,7 @@ fn run_with_mode(gui: bool) -> Result<(), String> {
             }
             "--settings" => {
                 #[cfg(feature = "gpui-settings")]
-                return crate::ui_process::run();
+                return crate::ui_process::run_from_main_cli();
                 #[cfg(not(feature = "gpui-settings"))]
                 return Err("Settings UI is unavailable in this build".into());
             }

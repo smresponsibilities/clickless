@@ -55,6 +55,21 @@ fn help_advertises_bounded_output_smoke_path() {
     assert!(stdout.to_lowercase().contains("cursor"));
 }
 
+#[test]
+#[cfg(feature = "gpui-settings")]
+fn primary_cli_opens_settings_help_without_a_window() {
+    let output = Command::new(ctl())
+        .args(["--settings", "--help"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "documented Settings command failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("clickless-settings"));
+}
+
 /// The GUI target reports explicit-command errors through the dialog plus
 /// the local log instead of stderr: a bad config still fails loudly.
 /// (MessageBoxW returns immediately in a headless session.)
