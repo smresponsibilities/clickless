@@ -221,3 +221,58 @@ fn gui_target_logs_explicit_command_errors_instead_of_stderr() {
     assert!(log.contains("IO error"), "log names the fault: {log}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn checks_editable_semantic_alias_file_without_starting_input_or_echoing_selectors() {
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "clickless-alias-draft-{}-{nonce}",
+        std::process::id()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("aliases.toml");
+    let sample = include_bytes!("../../../configs/semantic-aliases.example.toml");
+    fs::write(&path, sample).unwrap();
+
+    let candidate = Command::new(ctl())
+        .env_remove("HOME")
+        .env_remove("APPDATA")
+        .arg("--check-semantic-aliases")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(candidate.status.success(), "{:?}", candidate.stderr);
+    assert!(String::from_utf8_lossy(&candidate.stdout).contains("1 rule. No labels activated."));
+    assert_eq!(fs::read(&path).unwrap(), sample);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+
+    let bad =
+        String::from_utf8_lossy(sample).to_string() + "runtime_id = \"must-not-be-printed\"\n";
+    fs::write(&path, &bad).unwrap();
+    let rejected = Command::new(ctl())
+        .arg("--check-semantic-aliases")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    let error = String::from_utf8_lossy(&rejected.stderr);
+    assert!(error.contains("BadFormat"), "{error}");
+    assert!(!error.contains("must-not-be-printed"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), bad);
+
+    let conflicting = Command::new(ctl())
+        .arg("--check-semantic-aliases")
+        .arg(&path)
+        .arg("--settings")
+        .output()
+        .unwrap();
+    assert!(!conflicting.status.success());
+    assert!(String::from_utf8_lossy(&conflicting.stderr).contains("Usage:"));
+    fs::remove_dir_all(dir).unwrap();
+}
