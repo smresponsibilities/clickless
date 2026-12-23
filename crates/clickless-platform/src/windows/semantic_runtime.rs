@@ -110,6 +110,20 @@ impl Capture {
         self.queue.clear();
     }
 
+    fn pending_matches_presentation(&self, search_editor_open: bool) -> bool {
+        self.queue.len() <= 1
+            || (search_editor_open
+                && self.active
+                && self.ready
+                && !self.cancelled
+                && self.query_mode
+                && !self.scroll_mode
+                && self
+                    .queue
+                    .iter()
+                    .all(|intent| matches!(intent, Intent::QueryChar(_) | Intent::Backspace)))
+    }
+
     // An empty/unavailable result is informational, not an input mode.
     // Keep ownership of earlier captured key-ups but never capture a new
     // key because a status banner is visible.
@@ -1429,9 +1443,17 @@ impl Runtime {
                 }
             }
         }
-        // Multiple key intents received before a presentation boundary
-        // cannot select a label from a not-yet-presented narrowed frame.
-        if self.capture.queue.len() > 1 {
+        // A visible search editor can accept burst typing and typo
+        // corrections. Action or mode-changing intents still require
+        // their own presentation boundary; only process one edit per pump.
+        let search_editor_open = self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.query.is_some());
+        if !self
+            .capture
+            .pending_matches_presentation(search_editor_open)
+        {
             return Err("Semantic input arrived before presentation".into());
         }
         if let Some(intent) = self.capture.queue.pop_front() {
@@ -1711,6 +1733,79 @@ mod tests {
             Some(true)
         );
         assert!(capture.owners.is_empty());
+    }
+
+    #[test]
+    fn visible_search_accepts_edit_bursts_and_escape_discards_them() {
+        let mut capture = Capture::new(ACTIVATION);
+        capture.active = true;
+        capture.ready = true;
+        capture.query_mode = true;
+        for vk in [0x53, BACKSPACE, 0x54] {
+            assert_eq!(
+                capture.key(key(vk, true, false), true, false, false),
+                Some(true)
+            );
+            assert_eq!(
+                capture.key(key(vk, false, false), true, false, false),
+                Some(true)
+            );
+        }
+        assert!(capture.pending_matches_presentation(true));
+        assert!(!capture.pending_matches_presentation(false));
+        assert_eq!(
+            capture.queue.iter().copied().collect::<Vec<_>>(),
+            [
+                Intent::QueryChar('s'),
+                Intent::Backspace,
+                Intent::QueryChar('t')
+            ]
+        );
+
+        assert_eq!(
+            capture.key(key(ESC, true, false), true, false, false),
+            Some(true)
+        );
+        assert!(!capture.active);
+        assert!(capture.cancelled);
+        assert!(capture.queue.is_empty());
+        assert_eq!(
+            capture.key(key(ESC, false, false), true, false, false),
+            Some(true)
+        );
+        assert!(capture.owners.is_empty());
+    }
+
+    #[test]
+    fn action_or_mode_change_still_requires_a_separate_presentation() {
+        let mut capture = Capture::new(ACTIVATION);
+        capture.active = true;
+        capture.ready = true;
+        capture.query_mode = true;
+        capture.queue.push_back(Intent::QueryChar('t'));
+        for intent in [
+            Intent::ToggleClick,
+            Intent::StartSearch,
+            Intent::UnicodeEntry,
+            Intent::SubmitSearch,
+            Intent::StartScroll,
+            Intent::ScrollDirection(ScrollDirection::Down),
+            Intent::Letter('a'),
+        ] {
+            capture.queue.push_back(intent);
+            assert!(!capture.pending_matches_presentation(true), "{intent:?}");
+            assert_eq!(capture.queue.pop_back(), Some(intent));
+        }
+
+        capture.queue.push_back(Intent::Backspace);
+        capture.ready = false;
+        assert!(!capture.pending_matches_presentation(true));
+        capture.ready = true;
+        capture.scroll_mode = true;
+        assert!(!capture.pending_matches_presentation(true));
+        capture.scroll_mode = false;
+        capture.query_mode = false;
+        assert!(!capture.pending_matches_presentation(true));
     }
 
     #[test]
