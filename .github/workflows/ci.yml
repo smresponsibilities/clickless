@@ -64,6 +64,8 @@ jobs:
       - name: Check WinGet timeout policy evidence filtering
         run: python crates/clickless-cli/tests/fixtures/semantic-winget-policy-evidence.py --self-test
 
+      - name: Check workspace Test evidence retention
+        run: python scripts/test_retain_cargo_test.py
       - name: Check required semantic CI gates
         run: python scripts/check_semantic_ci_gates.py --tier parity --self-test
 
@@ -301,7 +303,15 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.rust.outcome == 'success' && (runner.os != 'Linux' || steps.linux_setup.outcome == 'success') }}
         env:
           RUST_BACKTRACE: '1'
-        run: cargo test --locked --workspace --all-targets --all-features
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/retain_cargo_test.py "${{ runner.temp }}/clickless-workspace-test.log" --locked --workspace --all-targets --all-features
+      - name: Retain workspace Test evidence
+        if: ${{ always() && steps.test.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: clickless-workspace-test-${{ matrix.os }}
+          path: ${{ runner.temp }}/clickless-workspace-test.log
+          if-no-files-found: error
+          retention-days: 14
       - name: Ten fresh WinUI cold-start acceptance runs
         id: windows_cold
         if: ${{ !cancelled() && runner.os == 'Windows' && steps.checkout.outcome == 'success' && steps.rust.outcome == 'success' && steps.windows_runtime.outcome == 'success' }}
