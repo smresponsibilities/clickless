@@ -302,6 +302,31 @@ try {
         }
         Assert-Cursor $start.X $start.Y
         Save-Fixture 'parity-filtered-label.png'
+
+        # Re-enter and clear the draft, then explicitly insert U+00E9.
+        # This Enter must insert only: it must not submit, move, or click.
+        foreach ($vk in @(0x76, 0x76, 0x54, 0x72, 0x30, 0x30, 0x45, 0x39, 0x0d)) {
+            [SemanticOracle]::Key($form.Handle, [byte]$vk, $nonce)
+            Pump 100
+        }
+        if (Has-Label) { throw 'Unicode insert incorrectly submitted the search' }
+        Assert-Cursor $start.X $start.Y
+        if ($button.ClickCount -ne 0 -or $other.ClickCount -ne 0) {
+            throw 'Unicode insert emitted input'
+        }
+        Save-Fixture 'parity-unicode-draft.png'
+        foreach ($vk in @(0x53, 0x54, 0x0d)) {
+            [SemanticOracle]::Key($form.Handle, [byte]$vk, $nonce)
+            Pump 100
+        }
+        Until 'explicit Unicode query reveals only its matching label' 2000 {
+            if (-not (Has-Label)) { return $false }
+            $image = Capture-Fixture
+            try { return (-not (Test-BadgePanel $image $other)) }
+            finally { $image.Dispose() }
+        }
+        Assert-Cursor $start.X $start.Y
+
         [SemanticOracle]::Key($form.Handle, 0x53, $nonce)
         Pump 150
         Assert-Cursor $start.X $start.Y
@@ -328,6 +353,8 @@ try {
         @{
             typo_corrected_without_reactivation = $true
             no_match_had_no_actionable_badges_or_clicks = $true
+            unicode_insert_left_no_actionable_badges_or_clicks = $true
+            explicit_unicode_query_matched_accented_native_name = $true
             search_matched_accented_native_name = $true
             search_omitted_cross_script_lookalike = $true
             search_filtered_native_name = $true

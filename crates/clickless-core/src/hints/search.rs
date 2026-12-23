@@ -9,6 +9,65 @@ use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 pub const MAX_NAME_BYTES: usize = 256;
 pub const MAX_QUERY_BYTES: usize = 128;
 
+pub const MAX_TYPED_QUERY: usize = 24;
+const MAX_HEX_DIGITS: usize = 6;
+
+pub fn is_query_character(ch: char) -> bool {
+    ch == ' '
+        || ch.is_alphanumeric()
+        || unicode_normalization::char::canonical_combining_class(ch) > 0
+}
+
+/// Explicit keyboard fallback. It cannot select a control or submit a
+/// search. Keep digits and errors in the current modal editor only.
+#[derive(Default)]
+pub struct UnicodeEntry {
+    digits: String,
+    invalid: bool,
+}
+
+impl UnicodeEntry {
+    pub fn digits(&self) -> &str {
+        &self.digits
+    }
+
+    pub fn invalid(&self) -> bool {
+        self.invalid
+    }
+
+    pub fn push(&mut self, key: char) {
+        if key.is_ascii_hexdigit() && self.digits.len() < MAX_HEX_DIGITS {
+            self.digits.push(key.to_ascii_lowercase());
+            self.invalid = false;
+        } else {
+            self.invalid = true;
+        }
+    }
+
+    pub fn backspace(&mut self) {
+        self.digits.pop();
+        self.invalid = false;
+    }
+
+    /// A malformed/unsafe scalar or overlong draft must leave the user's
+    /// existing text intact. Appends one scalar at most, never a surrogate.
+    pub fn insert_once(&mut self, draft: &mut String) -> bool {
+        let scalar = u32::from_str_radix(&self.digits, 16)
+            .ok()
+            .and_then(char::from_u32)
+            .filter(|ch| is_query_character(*ch))
+            .filter(|_| !self.invalid && draft.chars().count() < MAX_TYPED_QUERY);
+        if let Some(ch) = scalar {
+            draft.push(ch);
+            self.digits.clear();
+            true
+        } else {
+            self.invalid = true;
+            false
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SearchError {
     TooMany,
@@ -179,6 +238,53 @@ mod tests {
             rank(&entries, &"x".repeat(MAX_QUERY_BYTES + 1)),
             Err(SearchError::QueryTooLong)
         );
+    }
+
+    #[test]
+    fn unicode_entry_inserts_one_bmp_or_supplementary_scalar_only() {
+        let mut draft = String::from("t");
+        let mut entry = UnicodeEntry::default();
+        for key in "00E9".chars() {
+            entry.push(key);
+        }
+        assert!(entry.insert_once(&mut draft));
+        assert_eq!(draft, "t\u{00e9}");
+        assert!(
+            !entry.insert_once(&mut draft),
+            "consumed text cannot be inserted twice"
+        );
+        entry.backspace();
+        for key in "20000".chars() {
+            entry.push(key);
+        }
+        assert!(entry.insert_once(&mut draft));
+        assert_eq!(draft, "t\u{00e9}\u{20000}");
+    }
+
+    #[test]
+    fn unicode_entry_rejects_controls_surrogates_overflow_and_unsafe_text() {
+        for hex in [
+            "", "0", "d800", "110000", "202e", "fe0f", "1f600", "0e9x", "00000e9",
+        ] {
+            let mut draft = String::from("unchanged");
+            let mut entry = UnicodeEntry::default();
+            for key in hex.chars() {
+                entry.push(key);
+            }
+            assert!(
+                !entry.insert_once(&mut draft),
+                "unexpected valid input {hex}"
+            );
+            assert!(entry.invalid());
+            assert_eq!(draft, "unchanged");
+        }
+        let mut full = "a".repeat(MAX_TYPED_QUERY);
+        let mut entry = UnicodeEntry::default();
+        for key in "00e9".chars() {
+            entry.push(key);
+        }
+        assert!(!entry.insert_once(&mut full));
+        assert_eq!(full.chars().count(), MAX_TYPED_QUERY);
     }
 
     #[test]
