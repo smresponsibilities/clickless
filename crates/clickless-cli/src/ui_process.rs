@@ -291,9 +291,14 @@ mod tests {
     #[test]
     fn main_cli_settings_marker_preserves_config_and_stays_disconnected() {
         let args = || {
-            ["clicklessctl", "--settings", "--config", "settings path.toml"]
-                .into_iter()
-                .map(String::from)
+            [
+                "clicklessctl",
+                "--settings",
+                "--config",
+                "settings path.toml",
+            ]
+            .into_iter()
+            .map(String::from)
         };
         let parsed = parse_settings_args(args(), true).expect("documented --settings dispatch");
         assert_eq!(parsed.config_path, Some("settings path.toml".into()));
