@@ -61,6 +61,9 @@ jobs:
         run: |
           cargo test -p clickless-core --locked --lib config::
 
+      - name: Check WinGet timeout policy evidence filtering
+        run: python crates/clickless-cli/tests/fixtures/semantic-winget-policy-evidence.py --self-test
+
       - name: Check required semantic CI gates
         run: python scripts/check_semantic_ci_gates.py --tier parity --self-test
 

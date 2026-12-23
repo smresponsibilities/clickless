@@ -67,6 +67,16 @@ function Save-ShellProcessEvidence([string]$Sample,[int]$LauncherId) {
         Write-Warning "WinGet launch process snapshot unavailable ($Sample)"
     }
 }
+function Save-LaunchPolicyEvidence([string]$InstalledDirectory,[DateTimeOffset]$Started,[DateTimeOffset]$Ended) {
+    try {
+        $probe = Join-Path $PSScriptRoot 'semantic-winget-policy-evidence.py'
+        $output = Join-Path $Evidence 'winget-production-launch-policy-events.json'
+        & python $probe --directory $InstalledDirectory --started $Started.ToString('o') --ended $Ended.ToString('o') --output $output
+        if ($LASTEXITCODE -ne 0) { Write-Warning 'WinGet launch policy-event probe failed' }
+    } catch {
+        Write-Warning 'WinGet launch policy-event probe unavailable'
+    }
+}
 function Invoke-BoundedStage([string]$Name, [string]$File, [string[]]$Arguments, [int]$Seconds) {
     $safe = $Name -replace '[^a-zA-Z0-9_-]', '-'
     $stdout = Join-Path $Evidence "winget-$safe-stdout.txt"
@@ -93,6 +103,7 @@ function Invoke-BoundedStage([string]$Name, [string]$File, [string[]]$Arguments,
         $psi.Arguments = (($Arguments | ForEach-Object { '"' + ($_ -replace '"', '\\"') + '"' }) -join ' ')
         $proc = [Diagnostics.Process]::new()
         $proc.StartInfo = $psi
+        if ($Name -eq 'production-launch') { Save-ShellProcessEvidence 'baseline' 0 }
         if (-not $proc.Start()) { throw "Unable to start $Name" }
         if ($capturePipes) {
             # Stream bytes as they arrive. An inherited pipe can remain open after
@@ -114,6 +125,7 @@ function Invoke-BoundedStage([string]$Name, [string]$File, [string[]]$Arguments,
             $finished = $proc.WaitForExit($Seconds * 1000)
         }
         if (-not $finished) {
+            $timedOutAt = [DateTimeOffset]::UtcNow
             if ($Name -eq 'production-launch') { Save-ShellProcessEvidence 'timeout' $proc.Id }
             try {
             $processes = @(Get-CimInstance Win32_Process | Where-Object {
@@ -130,6 +142,7 @@ function Invoke-BoundedStage([string]$Name, [string]$File, [string[]]$Arguments,
             } catch { Write-Warning ("Timeout diagnostics incomplete: " + $_.Exception.Message) }
             try { & taskkill.exe /PID $proc.Id /T /F 2>&1 | Out-File (Join-Path $Evidence "winget-$safe-kill.txt") }
             catch { Write-Warning ("Timed-out process termination diagnostics incomplete: " + $_.Exception.Message) }
+            if ($Name -eq 'production-launch') { Save-LaunchPolicyEvidence $bin $start $timedOutAt }
             $progress = Join-Path $Evidence 'winget-launch/installed-launch-progress.log'
             $lastStage = if (Test-Path -LiteralPath $progress) {
                 try { (Get-Content -LiteralPath $progress -Tail 8) -join '; ' }
