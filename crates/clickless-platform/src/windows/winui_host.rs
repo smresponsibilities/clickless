@@ -1487,14 +1487,23 @@ pub mod enabled {
         let description: TextBlock = xaml(
             r#"<TextBlock FontSize="12" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />"#,
         )?;
+        let description_text = if descriptor.key == "mouse_bindings" {
+            "Record a key, choose its action, and remove any shortcuts you do not need.".to_owned()
+        } else if descriptor.key == "semantic_hotkey" {
+            let mut access = semantic_access().1.to_owned();
+            if let Some(guide) = clickless_core::config::settings_model::semantic_mode_guide(
+                true,
+                cfg!(feature = "semantic-hints"),
+            ) {
+                access.push('\n');
+                access.push_str(guide);
+            }
+            access
+        } else {
+            descriptor.description.to_owned()
+        };
         description
-            .SetText(&HSTRING::from(if descriptor.key == "mouse_bindings" {
-                "Record a key, choose its action, and remove any shortcuts you do not need."
-            } else if descriptor.key == "semantic_hotkey" {
-                semantic_access().1
-            } else {
-                descriptor.description
-            }))
+            .SetText(&HSTRING::from(description_text))
             .map_err(|e| e.to_string())?;
         copy.Children()
             .map_err(|e| e.to_string())?

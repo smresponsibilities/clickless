@@ -78,14 +78,20 @@ pub fn semantic_activation_access(
     } else if attached {
         (
             false,
-            "Move only. Quit Clickless, open standalone Settings, save and restart.",
+            "Quit Clickless, open standalone Settings, save and restart to change activation.",
         )
     } else {
         (
             true,
-            "Move only, never clicks. Quit Clickless before saving; restart to activate.",
+            "Starts in Move. Quit Clickless before saving; restart to activate.",
         )
     }
+}
+
+pub fn semantic_mode_guide(windows: bool, feature: bool) -> Option<&'static str> {
+    (windows && feature).then_some(
+        "With hints visible: Enter arms Click; F7 searches by name; F6 scrolls; Esc closes.",
+    )
 }
 
 pub const SETTINGS: &[SettingDescriptor] = &[
@@ -117,7 +123,7 @@ pub const SETTINGS: &[SettingDescriptor] = &[
         key: "semantic_hotkey",
         page: SettingsPage::General,
         title: "Semantic navigation",
-        description: "Optional move-only hints, disabled by default. Changes require restart.",
+        description: "Find controls by name, move to them, explicitly click, or scroll. Off by default.",
         example: "Off",
         kind: SettingKind::Choice,
     },
@@ -330,6 +336,21 @@ pub fn settings_for(page: SettingsPage) -> impl Iterator<Item = &'static Setting
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guide_does_not_advertise_unsupported_modes() {
+        assert_eq!(semantic_mode_guide(false, true), None);
+        assert_eq!(semantic_mode_guide(true, false), None);
+        let guide = semantic_mode_guide(true, true).unwrap();
+        for key in ["Enter", "F6", "F7", "Esc"] {
+            assert!(guide.contains(key));
+        }
+        assert!(
+            semantic_activation_access(true, true, false, false)
+                .1
+                .contains("Starts in Move")
+        );
+    }
 
     #[test]
     fn semantic_access_requires_standalone_feature_enabled_windows() {

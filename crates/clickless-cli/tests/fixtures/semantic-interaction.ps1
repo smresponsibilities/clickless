@@ -270,10 +270,26 @@ try {
             try { return (-not (Test-BadgePanel $image $button) -and -not (Test-BadgePanel $image $other)) }
             finally { $image.Dispose() }
         }
-        foreach ($vk in @(0x54, 0x45, 0x53, 0x54)) {
+        # “tesx” does not match. Correct it in the same window and generation.
+        foreach ($vk in @(0x54, 0x45, 0x53, 0x58)) {
             [SemanticOracle]::Key($form.Handle, [byte]$vk, $nonce)
             Pump 100
         }
+        [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
+        Until 'no matches returns to editable search' 2000 {
+            [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id) -and
+                (Select-String -LiteralPath $readyLog -SimpleMatch 'semantic fixture: search retry presented' -Quiet)
+        }
+        if (Has-Label) { throw 'No-match search left an actionable badge visible' }
+        Assert-Cursor $start.X $start.Y
+        if ($button.ClickCount -ne 0 -or $other.ClickCount -ne 0) {
+            throw 'Search without matches unexpectedly clicked'
+        }
+        Save-Fixture 'parity-no-match.png'
+        [SemanticOracle]::Key($form.Handle, 0x08, $nonce)
+        Pump 100
+        [SemanticOracle]::Key($form.Handle, 0x54, $nonce)
+        Pump 100
         [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
         Until 'only the matching native name remains' 2000 {
             if (-not (Has-Label)) { return $false }
@@ -307,6 +323,8 @@ try {
         }
         Save-Fixture 'parity-after-click.png'
         @{
+            typo_corrected_without_reactivation = $true
+            no_match_had_no_actionable_badges_or_clicks = $true
             search_filtered_native_name = $true
             hidden_label_no_action = $true
             target_clicks = $button.ClickCount

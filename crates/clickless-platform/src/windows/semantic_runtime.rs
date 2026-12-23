@@ -9,7 +9,7 @@ use clickless_core::hints::Outcome;
 use clickless_core::hints::key_ownership::{KeyOwnership, Owner, PhysicalKeyId};
 use clickless_core::hints::lifecycle::{Controller, Request, Scope};
 use clickless_core::hints::presentation::{
-    SemanticFrame, SemanticStatus, query_frame, semantic_frame_with_click,
+    MAX_TYPED_QUERY, SearchPanel, SemanticFrame, SemanticStatus, search_frame,
     semantic_frame_with_status, status_frame,
 };
 use clickless_core::hints::scroll::ScrollDirection;
@@ -37,7 +37,6 @@ const BACKSPACE: u32 = 0x08;
 const ENTER: u32 = 0x0d;
 const SCROLL: u32 = 0x75; // F6, only while semantic labels are active.
 const SEARCH: u32 = 0x76; // F7, only while semantic labels are active.
-const MAX_QUERY: usize = 24;
 const QUEUE_CAP: usize = 16;
 const IPC_BUDGET: Duration = Duration::from_millis(500);
 const SESSION_BUDGET: Duration = Duration::from_secs(20);
@@ -372,6 +371,7 @@ struct Session {
     click_armed: bool,
     click_positioned: bool,
     query: Option<String>,
+    submitted_query: Option<String>,
     search_until: Option<Instant>,
     scroll_mode: bool,
     scroll_direction: Option<ScrollDirection>,
@@ -796,6 +796,7 @@ impl Runtime {
             click_armed: false,
             click_positioned: false,
             query: None,
+            submitted_query: None,
             search_until: None,
             scroll_mode: false,
             scroll_direction: None,
@@ -826,11 +827,20 @@ impl Runtime {
                 )),
             )?
         } else {
-            semantic_frame_with_click(
+            let filtered = session.submitted_query.is_some();
+            let text = match (session.click_armed, filtered, snapshot.truncated()) {
+                (true, _, true) => "click / partial / enter move / esc",
+                (true, _, false) => "click / enter move / f7 search / esc",
+                (false, true, true) => "matches / partial / f7 edit / enter click / esc",
+                (false, true, false) => "matches / f7 edit / enter click / esc",
+                (false, false, true) => "move / partial / f7 search / f6 scroll / esc",
+                (false, false, false) => "move / enter click / f7 search / f6 scroll / esc",
+            };
+            semantic_frame_with_status(
                 self.controller.visible(),
                 &monitors,
                 snapshot.truncated(),
-                session.click_armed,
+                Some(text),
             )?
         };
         self.show(&frame)?;
@@ -864,6 +874,7 @@ impl Runtime {
             session.presentation = None;
             session.click_armed = false;
             session.scroll_mode = true;
+            session.submitted_query = None;
             session.scroll_direction = None;
             self.capture.scroll_mode = true;
             self.capture.ready = false;
@@ -904,9 +915,17 @@ impl Runtime {
                 return Err("Search generation expired".into());
             }
             session.click_armed = false;
-            session.query = Some(String::new());
+            session.presentation = None;
+            // F7 opens the most recent query from results. In the editor,
+            // F7 clears it without requiring repeated backspace presses.
+            let query = if session.query.is_some() {
+                String::new()
+            } else {
+                session.submitted_query.take().unwrap_or_default()
+            };
+            let frame = search_frame(&session.local.monitor_rects(), &query, SearchPanel::Edit)?;
+            session.query = Some(query);
             self.capture.query_mode = true;
-            let frame = query_frame(&session.local.monitor_rects(), "")?;
             self.show(&frame)?;
             return Ok(());
         }
@@ -915,15 +934,18 @@ impl Runtime {
                 return Err("Search generation expired".into());
             }
             match intent {
-                Intent::QueryChar(ch) if query.len() < MAX_QUERY => query.push(ch),
+                Intent::QueryChar(ch) if query.len() < MAX_TYPED_QUERY => query.push(ch),
                 Intent::Backspace => {
                     query.pop();
                 }
                 Intent::SubmitSearch if !query.trim().is_empty() => {
                     let query = session.query.take().ok_or("Search unavailable")?;
+                    session.submitted_query = Some(query.clone());
                     self.capture.query_mode = false;
                     self.capture.ready = false;
                     session.presentation = None;
+                    let frame =
+                        search_frame(&session.local.monitor_rects(), "", SearchPanel::Pending)?;
                     let until = Instant::now() + IPC_BUDGET;
                     session.search_until = Some(until);
                     session
@@ -934,12 +956,32 @@ impl Runtime {
                             until,
                         })
                         .map_err(|_| "Semantic search unavailable".to_string())?;
+                    self.show(&frame)?;
                     return Ok(());
                 }
-                Intent::QueryChar(_) | Intent::SubmitSearch => return Ok(()),
+                Intent::SubmitSearch => {
+                    // No provider request: restore only labels from the
+                    // exact current, previously validated discovery snapshot.
+                    let ids: Vec<_> = self
+                        .controller
+                        .snapshot()
+                        .ok_or("Semantic snapshot missing")?
+                        .candidates()
+                        .iter()
+                        .map(|c| c.target.id)
+                        .collect();
+                    if !self.controller.filter(&ids, scope, now) {
+                        return Err("Semantic search scope changed".into());
+                    }
+                    session.query = None;
+                    session.submitted_query = None;
+                    self.capture.query_mode = false;
+                    return self.redraw();
+                }
+                Intent::QueryChar(_) => return Ok(()),
                 _ => return Err("Unexpected semantic search intent".into()),
             }
-            let frame = query_frame(&session.local.monitor_rects(), query)?;
+            let frame = search_frame(&session.local.monitor_rects(), query, SearchPanel::Edit)?;
             self.show(&frame)?;
             return Ok(());
         }
@@ -1055,9 +1097,28 @@ impl Runtime {
             if !self.controller.filter(&ids, scope, millis(clock)) {
                 return Err("Semantic search scope changed".into());
             }
+            if session.submitted_query.is_none() {
+                return Err("Unexpected semantic search result".into());
+            }
             if ids.is_empty() {
-                self.stop();
-                return self.status(SemanticStatus::Empty);
+                let query = session
+                    .submitted_query
+                    .take()
+                    .ok_or("Semantic query missing")?;
+                let frame = search_frame(
+                    &session.local.monitor_rects(),
+                    &query,
+                    SearchPanel::NoMatches,
+                )?;
+                session.query = Some(query);
+                self.show(&frame)?;
+                self.capture.query_mode = true;
+                self.capture.ready = true;
+                #[cfg(feature = "test-fixture-target")]
+                if self.fixture_input.is_some() {
+                    crate::gui_error::log_event("semantic fixture: search retry presented");
+                }
+                return Ok(());
             }
             return self.redraw();
         }

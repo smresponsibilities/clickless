@@ -746,7 +746,7 @@ impl Settings {
         palette: theme::Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let text = div()
+        let mut text = div()
             .flex()
             .flex_col()
             .gap_1()
@@ -763,6 +763,19 @@ impl Settings {
                         d.description
                     }),
             );
+        if d.key == "semantic_hotkey"
+            && let Some(guide) = clickless_core::config::settings_model::semantic_mode_guide(
+                cfg!(windows),
+                cfg!(feature = "semantic-hints"),
+            )
+        {
+            text = text.child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(palette.secondary)
+                    .child(guide),
+            );
+        }
         let mut row = div()
             .flex()
             .gap_4()

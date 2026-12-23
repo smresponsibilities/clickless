@@ -352,6 +352,34 @@ mod tests {
     }
 
     #[test]
+    fn empty_search_can_restore_existing_labels_but_not_in_a_new_scope() {
+        let mut controller = Controller::default();
+        let req = controller.begin(SCOPE, 0, 10, 100).unwrap();
+        controller
+            .accept(req, SCOPE, 1, snapshot(req, SCOPE))
+            .unwrap();
+        let initial = controller.visible().cloned().collect::<Vec<_>>();
+
+        assert!(controller.filter(&[], SCOPE, 2));
+        assert_eq!(controller.press('a', SCOPE, 3), Outcome::NoMatch);
+        assert!(controller.selection().is_none());
+        assert!(controller.filter(&[CANDIDATE.target.id], SCOPE, 4));
+        assert_eq!(controller.visible().cloned().collect::<Vec<_>>(), initial);
+
+        assert!(controller.filter(&[], SCOPE, 5));
+        assert!(!controller.filter(
+            &[CANDIDATE.target.id],
+            Scope {
+                worker_epoch: SCOPE.worker_epoch + 1,
+                ..SCOPE
+            },
+            6
+        ));
+        assert!(controller.snapshot().is_none());
+        assert!(controller.selection().is_none());
+    }
+
+    #[test]
     fn late_scan_does_not_replace_new_generation() {
         let mut c = Controller::default();
         let old = c.begin(SCOPE, 0, 10, 100).unwrap();
