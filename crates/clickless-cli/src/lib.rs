@@ -141,38 +141,144 @@ fn announce(gui: bool, message: String) {
     println!("{message}");
 }
 
-fn run_with_mode(gui: bool) -> Result<(), String> {
-    let mut args = env::args().skip(1);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchAction {
+    Run,
+    Help,
+    Version,
+    Settings,
+    CheckConfig,
+    SmokeOutput,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct LaunchOptions {
+    action: LaunchAction,
+    config_path: Option<std::path::PathBuf>,
+    no_tray: bool,
+}
+
+fn parse_launch_options(args: impl IntoIterator<Item = String>) -> Result<LaunchOptions, String> {
+    let mut args = args.into_iter();
+    let mut action = None;
     let mut config_path = None;
-    let mut check_config = false;
-    let mut smoke = false;
     let mut no_tray = false;
+    let mut help = false;
+    let mut settings_presentation = false;
     while let Some(arg) = args.next() {
-        match arg.as_str() {
+        let selected = match arg.as_str() {
             "--help" | "-h" => {
-                println!(
-                    "clickless - keyboard-driven pointer control\n\nUsage: clickless [OPTIONS]\n\n    --check-config        Validate TOML configuration only\n    --settings            Open the settings configuration window\n    --smoke-output        Move the cursor once, click left, scroll, then restore\n    --no-tray             Run without the tray icon and settings window\n    -c, --config FILE     Configuration file, otherwise defaults\n    -h, --help            Print help\n    -V, --version         Print version"
-                );
-                return Ok(());
+                help = true;
+                continue;
             }
-            "--version" | "-V" => {
-                println!("clickless {}", env!("CARGO_PKG_VERSION"));
-                return Ok(());
+            "--version" | "-V" => LaunchAction::Version,
+            "--settings" => LaunchAction::Settings,
+            "--check-config" => LaunchAction::CheckConfig,
+            "--smoke-output" => LaunchAction::SmokeOutput,
+            "--home" | "--gpui" => {
+                settings_presentation = true;
+                continue;
             }
-            "--settings" => {
-                #[cfg(feature = "gpui-settings")]
-                return crate::ui_process::run_from_main_cli();
-                #[cfg(not(feature = "gpui-settings"))]
-                return Err("Settings UI is unavailable in this build".into());
+            "--no-tray" => {
+                no_tray = true;
+                continue;
             }
-            "--check-config" => check_config = true,
-            "--smoke-output" => smoke = true,
-            "--no-tray" => no_tray = true,
             "--config" | "-c" => {
-                config_path = Some(args.next().ok_or("--config requires a file path")?);
+                if config_path.is_some() {
+                    return Err("--config may only be supplied once".into());
+                }
+                let path = args
+                    .next()
+                    .filter(|path| !path.is_empty() && !path.starts_with('-'))
+                    .ok_or("--config requires a file path")?;
+                config_path = Some(path.into());
+                continue;
             }
             _ => return Err(format!("Unsupported argument: {arg}")),
+        };
+        if action.is_some() {
+            return Err(
+                "Choose only one of --check-config, --settings, --smoke-output or --version".into(),
+            );
         }
+        action = Some(selected);
+    }
+
+    if settings_presentation && action != Some(LaunchAction::Settings) {
+        return Err("--home and --gpui require --settings".into());
+    }
+    let action = match (action, help) {
+        (None, true) => LaunchAction::Help,
+        (Some(LaunchAction::Settings), _) => LaunchAction::Settings,
+        (Some(_), true) => {
+            return Err("--help cannot be combined with another command except --settings".into());
+        }
+        (action, false) => action.unwrap_or(LaunchAction::Run),
+    };
+    Ok(LaunchOptions {
+        action,
+        config_path,
+        no_tray,
+    })
+}
+
+fn check_config_only(path: Option<&std::path::Path>) -> Result<(), String> {
+    let default_path;
+    let is_default = path.is_none();
+    let path = if let Some(path) = path {
+        path
+    } else {
+        default_path = clickless_core::config::default_config_path().map_err(|e| e.to_string())?;
+        &default_path
+    };
+    match std::fs::read_to_string(path) {
+        Ok(content) => {
+            Config::parse(&content)
+                .map_err(|e| format!("Invalid configuration {}: {e}", path.display()))?;
+        }
+        Err(error)
+            if is_default
+                && error.kind() == std::io::ErrorKind::NotFound
+                && matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) =>
+            {}
+
+        Err(error) => return Err(format!("IO error: {}: {error}", path.display())),
+    }
+    println!("Configuration valid. Pointer runtime is not started.");
+    Ok(())
+}
+
+fn run_with_mode(gui: bool) -> Result<(), String> {
+    let LaunchOptions {
+        action,
+        config_path,
+        no_tray,
+    } = parse_launch_options(env::args().skip(1))?;
+    match action {
+        LaunchAction::Help => {
+            println!(
+                "clickless - keyboard-driven pointer control\n\nUsage: clickless [OPTIONS]\n\n    --check-config        Validate TOML configuration only\n    --settings            Open the settings configuration window\n    --smoke-output        Move the cursor once, click left, scroll, then restore\n    --no-tray             Run without the tray icon and settings window\n    -c, --config FILE     Configuration file, otherwise defaults\n    -h, --help            Print help\n    -V, --version         Print version"
+            );
+            return Ok(());
+        }
+        LaunchAction::Version => {
+            println!("clickless {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        LaunchAction::Settings => {
+            #[cfg(feature = "gpui-settings")]
+            return crate::ui_process::run_from_main_cli();
+            #[cfg(not(feature = "gpui-settings"))]
+            return Err("Settings UI is unavailable in this build".into());
+        }
+        LaunchAction::CheckConfig => return check_config_only(config_path.as_deref()),
+        LaunchAction::SmokeOutput => {
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            return smoke_output();
+            #[cfg(all(not(windows), not(target_os = "linux"), not(target_os = "macos")))]
+            return Err("Output smoke path is not supported on this platform.".to_string());
+        }
+        LaunchAction::Run => {}
     }
 
     // The tray runtime is Windows-only today; elsewhere the flag is accepted
@@ -184,9 +290,9 @@ fn run_with_mode(gui: bool) -> Result<(), String> {
 
     // Acquire before loading the startup config, so offline settings cannot
     // commit a newer config after this process has already read an old one.
-    // Validation and output smoke commands do not own the runtime guard.
+    // Alternative commands returned before touching the runtime guard.
     #[cfg(windows)]
-    let _single_instance = if !check_config && !smoke {
+    let _single_instance = {
         use clickless_platform::windows::lifecycle;
         match lifecycle::SingleInstance::acquire() {
             Ok(instance) => Some(instance),
@@ -196,8 +302,6 @@ fn run_with_mode(gui: bool) -> Result<(), String> {
                 return Ok(());
             }
         }
-    } else {
-        None
     };
 
     #[cfg(all(feature = "gpui-settings", not(windows)))]
@@ -207,7 +311,6 @@ fn run_with_mode(gui: bool) -> Result<(), String> {
         start_paused,
         notice,
     } = if let Some(path) = config_path {
-        let path = std::path::PathBuf::from(path);
         resolve_startup(Some(&path))
     } else {
         // Saved settings take effect without a flag; a missing file means
@@ -217,27 +320,6 @@ fn run_with_mode(gui: bool) -> Result<(), String> {
             _ => resolve_startup(None),
         }
     };
-
-    if smoke {
-        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-        {
-            return smoke_output();
-        }
-        #[cfg(all(not(windows), not(target_os = "linux"), not(target_os = "macos")))]
-        {
-            return Err("Output smoke path is not supported on this platform.".to_string());
-        }
-    }
-
-    if check_config {
-        // Validation mode reports the file as-is: a malformed config fails
-        // here instead of booting paused defaults.
-        if let Some(notice) = notice {
-            return Err(notice);
-        }
-        println!("Configuration valid. Pointer runtime is not started.");
-        return Ok(());
-    }
 
     #[cfg(windows)]
     {
@@ -435,7 +517,6 @@ fn run_with_mode(gui: bool) -> Result<(), String> {
         {
             let path = selected_config_path
                 .clone()
-                .map(std::path::PathBuf::from)
                 .map(Ok)
                 .unwrap_or_else(clickless_core::config::default_config_path)
                 .map_err(|e| e.to_string())?;
@@ -639,7 +720,6 @@ fn run_with_mode(gui: bool) -> Result<(), String> {
         {
             let path = selected_config_path
                 .clone()
-                .map(std::path::PathBuf::from)
                 .map(Ok)
                 .unwrap_or_else(clickless_core::config::default_config_path)
                 .map_err(|e| e.to_string())?;
@@ -784,3 +864,69 @@ fn run_with_mode(gui: bool) -> Result<(), String> {
 pub mod ui;
 #[cfg(feature = "gpui-settings")]
 pub mod ui_process;
+
+#[cfg(test)]
+mod launch_options_tests {
+    use super::{LaunchAction, parse_launch_options};
+
+    fn options(args: &[&str]) -> Result<super::LaunchOptions, String> {
+        parse_launch_options(args.iter().map(|arg| (*arg).to_owned()))
+    }
+
+    #[test]
+    fn refuses_ambiguous_cli_actions_before_input_or_ui_dispatch() {
+        for first in [
+            "--check-config",
+            "--settings",
+            "--smoke-output",
+            "--version",
+        ] {
+            for second in [
+                "--check-config",
+                "--settings",
+                "--smoke-output",
+                "--version",
+            ] {
+                if first != second {
+                    assert!(
+                        options(&[first, second]).is_err(),
+                        "accepted {first} {second}"
+                    );
+                }
+            }
+        }
+        for command in ["--check-config", "--smoke-output", "--version"] {
+            assert!(options(&[command, "--help"]).is_err());
+            assert!(options(&["--help", command]).is_err());
+        }
+        for flag in ["--version", "--smoke-output", "--settings"] {
+            assert!(options(&["--check-config", "--config", flag]).is_err());
+        }
+        assert!(options(&["--config", "first.toml", "-c", "second.toml"]).is_err());
+    }
+
+    #[test]
+    fn retains_disambiguated_runtime_and_settings_actions() {
+        assert_eq!(options(&[]).unwrap().action, LaunchAction::Run);
+        assert_eq!(
+            options(&["--smoke-output"]).unwrap().action,
+            LaunchAction::SmokeOutput
+        );
+        assert_eq!(
+            options(&["--settings", "--help"]).unwrap().action,
+            LaunchAction::Settings
+        );
+        assert_eq!(
+            options(&["--gpui", "--settings"]).unwrap().action,
+            LaunchAction::Settings
+        );
+        assert!(options(&["--gpui"]).is_err());
+        let validation = options(&["--check-config", "-c", "a directory/config.toml"]).unwrap();
+        assert_eq!(validation.action, LaunchAction::CheckConfig);
+        assert_eq!(
+            validation.config_path,
+            Some("a directory/config.toml".into())
+        );
+        assert!(options(&["--config", "./-local.toml"]).is_ok());
+    }
+}

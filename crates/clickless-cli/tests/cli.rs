@@ -46,6 +46,128 @@ fn explicit_validation_and_information_commands_succeed() {
 }
 
 #[test]
+fn read_only_validation_rejects_version_or_help_instead_of_returning_false_success() {
+    for args in [
+        ["--check-config", "--version"],
+        ["--version", "--check-config"],
+        ["--check-config", "--help"],
+        ["--help", "--check-config"],
+    ] {
+        let output = Command::new(ctl()).args(args).output().unwrap();
+        assert!(
+            !output.status.success(),
+            "accepted conflicting flags {args:?}"
+        );
+        assert!(output.stdout.is_empty(), "printed an unrelated success");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("--check-config")
+                || String::from_utf8_lossy(&output.stderr).contains("--help cannot")
+        );
+    }
+}
+
+#[test]
+fn validation_checks_real_profile_config_without_creating_or_editing_it() {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    fn validation_at(root: &Path) -> Command {
+        let mut command = Command::new(ctl());
+        command
+            .env("HOME", root)
+            .env("APPDATA", root)
+            .arg("--check-config");
+        command
+    }
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let scratch = Scratch(std::env::temp_dir().join(format!(
+        "clickless-validation-{}-{nonce}",
+        std::process::id()
+    )));
+    fs::create_dir(&scratch.0).unwrap();
+    let base = if cfg!(windows) {
+        scratch.0.clone()
+    } else {
+        scratch.0.join(".config")
+    };
+    let config = base.join("clickless").join("clickless.toml");
+
+    let defaults = validation_at(&scratch.0).output().unwrap();
+    assert!(defaults.status.success());
+    assert!(String::from_utf8_lossy(&defaults.stdout).contains("Pointer runtime is not started."));
+    assert!(
+        !config.parent().unwrap().exists(),
+        "validation created a profile directory"
+    );
+    let unresolved = Command::new(ctl())
+        .arg("--check-config")
+        .env_remove("HOME")
+        .env_remove("APPDATA")
+        .output()
+        .unwrap();
+    assert!(
+        !unresolved.status.success(),
+        "unknown profile location reported as valid"
+    );
+    assert!(String::from_utf8_lossy(&unresolved.stderr).contains("not set"));
+
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::create_dir(&config).unwrap();
+    let unreadable = validation_at(&scratch.0).output().unwrap();
+    assert!(
+        !unreadable.status.success(),
+        "directory reported as valid config"
+    );
+    assert!(String::from_utf8_lossy(&unreadable.stderr).contains("IO error"));
+    fs::remove_dir(&config).unwrap();
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(scratch.0.join("missing.toml"), &config).unwrap();
+        let broken = validation_at(&scratch.0).output().unwrap();
+        assert!(
+            !broken.status.success(),
+            "dangling config symlink reported as valid"
+        );
+        assert!(
+            fs::symlink_metadata(&config)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        fs::remove_file(&config).unwrap();
+    }
+
+    let invalid = b"[settings]\nhold_ms = 0\n";
+    fs::write(&config, invalid).unwrap();
+    let rejected = validation_at(&scratch.0).output().unwrap();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("hold_ms"));
+    assert_eq!(fs::read(&config).unwrap(), invalid);
+    let explicit = scratch.0.join("valid config.toml");
+    fs::write(&explicit, b"[settings]\nhold_ms = 350\n").unwrap();
+    let accepted = validation_at(&scratch.0)
+        .arg("--config")
+        .arg(&explicit)
+        .output()
+        .unwrap();
+    assert!(accepted.status.success(), "valid explicit file rejected");
+    assert_eq!(fs::read(&config).unwrap(), invalid);
+    assert_eq!(fs::read(&explicit).unwrap(), b"[settings]\nhold_ms = 350\n");
+}
+
+#[test]
 fn help_advertises_bounded_output_smoke_path() {
     let output = Command::new(ctl()).arg("--help").output().unwrap();
     assert!(output.status.success());
