@@ -112,7 +112,8 @@ if ($Mode -eq 'native-scroll') {
         $a = $inner.PointToScreen([Windows.Point]::new(0,0))
         $z = $inner.PointToScreen([Windows.Point]::new($inner.ActualWidth,$inner.ActualHeight))
         $values = @([int]$a.X,[int]$a.Y,[int]$z.X,[int]$z.Y,
-            [int]$inner.VerticalOffset,[int]$outer.VerticalOffset,[int]$sibling.VerticalOffset)
+            [int]$inner.VerticalOffset,[int]$outer.VerticalOffset,[int]$sibling.VerticalOffset,
+            [int]$inner.ViewportHeight)
         [IO.File]::WriteAllText($oraclePath + '.tmp', ($values -join ' '))
         Move-Item -LiteralPath ($oraclePath + '.tmp') -Destination $oraclePath -Force
     })

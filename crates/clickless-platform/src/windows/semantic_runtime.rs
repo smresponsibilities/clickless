@@ -35,6 +35,8 @@ fn activation_vk(hotkey: SemanticHotkey) -> u32 {
 const ESC: u32 = 0x1b;
 const BACKSPACE: u32 = 0x08;
 const ENTER: u32 = 0x0d;
+const HALF_UP: u32 = 0x73; // F4, only in scroll mode.
+const HALF_DOWN: u32 = 0x74; // F5, only in scroll mode.
 const SCROLL: u32 = 0x75; // F6, only while semantic labels are active.
 const SEARCH: u32 = 0x76; // F7, only while semantic labels are active.
 const QUEUE_CAP: usize = 16;
@@ -170,6 +172,8 @@ impl Capture {
                 0x22 => Some(ScrollDirection::PageDown),
                 0x24 => Some(ScrollDirection::Top),
                 0x23 => Some(ScrollDirection::Bottom),
+                HALF_UP => Some(ScrollDirection::HalfPageUp),
+                HALF_DOWN => Some(ScrollDirection::HalfPageDown),
                 _ => None,
             }
         } else {
@@ -822,7 +826,7 @@ impl Runtime {
                 &monitors,
                 snapshot.truncated(),
                 Some(session.scroll_direction.map_or(
-                    "scroll / arrows pgup pgdn home end",
+                    "scroll arrows pgup pgdn home end / f4 f5 half",
                     ScrollDirection::status,
                 )),
             )?
@@ -1662,7 +1666,7 @@ mod tests {
     #[test]
     fn search_and_scroll_keys_are_modal_and_balanced() {
         let mut capture = Capture::new(ACTIVATION);
-        for vk in [SEARCH, SCROLL, 0x28] {
+        for vk in [SEARCH, SCROLL, 0x28, HALF_UP, HALF_DOWN] {
             assert_eq!(capture.key(key(vk, true, false), true, true, false), None);
             assert_eq!(capture.key(key(vk, false, false), true, true, false), None);
         }
@@ -1694,6 +1698,31 @@ mod tests {
             capture.queue.pop_front(),
             Some(Intent::ScrollDirection(ScrollDirection::Down))
         );
+        for (vk, dir) in [
+            (HALF_UP, ScrollDirection::HalfPageUp),
+            (HALF_DOWN, ScrollDirection::HalfPageDown),
+        ] {
+            assert_eq!(
+                capture.key(key(vk, true, false), true, false, false),
+                Some(true)
+            );
+            assert_eq!(
+                capture.key(key(vk, true, false), true, false, false),
+                Some(true)
+            );
+            assert_eq!(
+                capture.key(key(vk, false, false), true, false, false),
+                Some(true)
+            );
+            assert_eq!(
+                capture.queue.pop_front(),
+                Some(Intent::ScrollDirection(dir))
+            );
+            assert!(
+                capture.queue.is_empty(),
+                "held key repeated a scroll direction"
+            );
+        }
         assert!(capture.owners.is_empty());
     }
 

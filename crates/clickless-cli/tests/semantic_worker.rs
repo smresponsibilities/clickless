@@ -345,7 +345,7 @@ fn native_nested_scroll_changes_only_selected_region() {
                     .map(str::parse)
                     .collect::<Result<_, _>>()
                     .ok()?;
-                <[i64; 7]>::try_from(values).ok()
+                <[i64; 8]>::try_from(values).ok()
             })
     };
     let until = Instant::now() + Duration::from_secs(5);
@@ -356,46 +356,50 @@ fn native_nested_scroll_changes_only_selected_region() {
         assert!(Instant::now() < until, "WPF scroll oracle absent");
         std::thread::sleep(Duration::from_millis(50));
     };
-    assert_eq!(&before[4..], &[0, 0, 0]);
+    assert_eq!(&before[4..7], &[0, 0, 0]);
+    assert!(before[7] > 0, "inner viewport unavailable");
     let executable = std::path::Path::new(env!("CARGO_BIN_EXE_clickless"));
     let until = Instant::now() + Duration::from_secs(5);
     let mut worker = Worker::spawn(executable, 1, until).expect("authenticated worker");
     worker.prepare(until).expect("prepared UIA worker");
-    let snapshot = worker
-        .discover_scroll(1, Instant::now() + Duration::from_secs(5))
-        .expect("discover actual scroll regions");
-    assert_eq!(snapshot.window().token, hwnd, "wrong foreground window");
-    let regions: Vec<_> = snapshot
-        .candidates()
-        .iter()
-        .filter(|candidate| {
-            let bounds = candidate.target.bounds;
-            candidate.role == SemanticRole::Other
-                && (bounds.x - before[0]).abs() <= 2
-                && (bounds.y - before[1]).abs() <= 2
-                && (bounds.x + bounds.width - before[2]).abs() <= 2
-                && (bounds.y + bounds.height - before[3]).abs() <= 2
-        })
-        .collect();
-    assert_eq!(regions.len(), 1, "inner region identity ambiguous");
-    let token = SelectionToken {
-        worker_epoch: snapshot.worker_epoch(),
-        generation: snapshot.generation(),
-        window: snapshot.window(),
-        candidate: *regions[0],
+    let scroll = |worker: &mut Worker, generation, direction| {
+        let snapshot = worker
+            .discover_scroll(generation, Instant::now() + Duration::from_secs(5))
+            .expect("discover actual scroll regions");
+        assert_eq!(snapshot.window().token, hwnd, "wrong foreground window");
+        let regions: Vec<_> = snapshot
+            .candidates()
+            .iter()
+            .filter(|candidate| {
+                let bounds = candidate.target.bounds;
+                candidate.role == SemanticRole::Other
+                    && (bounds.x - before[0]).abs() <= 2
+                    && (bounds.y - before[1]).abs() <= 2
+                    && (bounds.x + bounds.width - before[2]).abs() <= 2
+                    && (bounds.y + bounds.height - before[3]).abs() <= 2
+            })
+            .collect();
+        assert_eq!(regions.len(), 1, "inner region identity ambiguous");
+        let token = SelectionToken {
+            worker_epoch: snapshot.worker_epoch(),
+            generation: snapshot.generation(),
+            window: snapshot.window(),
+            candidate: *regions[0],
+        };
+        let receipt = worker
+            .scroll(
+                token,
+                direction,
+                Instant::now() + Duration::from_millis(500),
+            )
+            .expect("one explicit native scroll");
+        assert_eq!(receipt, token);
     };
-    let receipt = worker
-        .scroll(
-            token,
-            ScrollDirection::Down,
-            Instant::now() + Duration::from_millis(500),
-        )
-        .expect("one explicit native scroll");
-    assert_eq!(receipt, token);
+    scroll(&mut worker, 1, ScrollDirection::Down);
     let until = Instant::now() + Duration::from_secs(2);
     let after = loop {
         if let Some(values) = read_oracle() {
-            assert_eq!(&values[5..], &before[5..], "unselected region scrolled");
+            assert_eq!(&values[5..7], &before[5..7], "unselected region scrolled");
             if values[4] > before[4] {
                 break values;
             }
@@ -407,6 +411,41 @@ fn native_nested_scroll_changes_only_selected_region() {
         "native nested scroll offsets before={:?} after={:?}",
         &before[4..],
         &after[4..]
+    );
+    let changed_offset = |previous| {
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(values) = read_oracle() {
+                assert_eq!(&values[5..7], &before[5..7], "unselected region scrolled");
+                assert_eq!(values[7], before[7], "inner viewport changed");
+                if values[4] != previous {
+                    return values[4];
+                }
+            }
+            assert!(
+                Instant::now() < until,
+                "half-page action did not change the selected region"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    scroll(&mut worker, 2, ScrollDirection::HalfPageDown);
+    let down = changed_offset(after[4]);
+    assert!(
+        ((down - after[4]) * 2 - before[7]).abs() <= 3,
+        "half-page down moved {} DIP, viewport {}",
+        down - after[4],
+        before[7]
+    );
+    scroll(&mut worker, 3, ScrollDirection::HalfPageUp);
+    let up = changed_offset(down);
+    assert!(
+        (up - after[4]).abs() <= 2,
+        "half-page up did not undo the displacement"
+    );
+    eprintln!(
+        "native half-page viewport={} small={} half_down={} half_up={}",
+        before[7], after[4], down, up
     );
     worker
         .shutdown(Instant::now() + Duration::from_secs(2))
