@@ -147,6 +147,19 @@ fn validation_checks_real_profile_config_without_creating_or_editing_it() {
                 .is_symlink()
         );
         fs::remove_file(&config).unwrap();
+        // A broken link to the entire profile directory is not a fresh install.
+        let parent = config.parent().unwrap();
+        fs::remove_dir(parent).unwrap();
+        std::os::unix::fs::symlink(scratch.0.join("missing-profile"), parent).unwrap();
+        let broken_parent = validation_at(&scratch.0).output().unwrap();
+        assert!(
+            !broken_parent.status.success(),
+            "dangling profile directory was treated as first run"
+        );
+        assert!(String::from_utf8_lossy(&broken_parent.stderr).contains("IO error"));
+        assert!(fs::symlink_metadata(parent).unwrap().is_symlink());
+        fs::remove_file(parent).unwrap();
+        fs::create_dir(parent).unwrap();
     }
 
     let invalid = b"[settings]\nhold_ms = 0\n";

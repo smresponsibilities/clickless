@@ -184,15 +184,8 @@ fn run_settings(from_main_cli: bool) -> Result<(), String> {
     let mut input = BufReader::new(std::io::stdin());
     let seed = if connected {
         ui_protocol::read_config(&mut input)?
-    } else if path.exists() {
-        Config::load_from_file(&path).map_err(|e| e.to_string())?
     } else {
-        #[cfg(target_os = "macos")]
-        {
-            clickless_platform::macos::default_config()
-        }
-        #[cfg(not(target_os = "macos"))]
-        Config::default()
+        crate::read_optional_config(&path)?.unwrap_or_else(crate::platform_defaults)
     };
     let replies = ui_protocol::read_replies(input);
     let responses = std::sync::Mutex::new(replies.responses);
