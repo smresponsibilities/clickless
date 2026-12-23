@@ -241,17 +241,14 @@ ManifestVersion: 1.6.0
     $candidates = @($candidates | Sort-Object -Unique)
     if ($candidates.Count -ne 1) { throw 'Cannot independently identify installed WinGet directory' }
     $bin = $candidates[0]
-    $identityRows = @()
-    foreach ($member in $archiveResult.members) {
-        $path = Join-Path $bin $member.name
-        if ((Get-Item -LiteralPath $path).Length -ne $member.bytes) { throw "Installed member length mismatch: $($member.name)" }
-        $installedSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLowerInvariant()
-        $matched = $installedSha -ieq $member.sha256
-        $identityRows += [pscustomobject]@{member=$member.name; expected_sha256=$member.sha256; installed_sha256=$installedSha;
-            matched=$matched; zone=(Read-ZoneEvidence $path)}
-        @{archive_sha256=$hash; members=$identityRows} | ConvertTo-Json -Depth 4 |
-            Set-Content -LiteralPath (Join-Path $Evidence 'semantic-winget-installed-identity.json')
-        if (-not $matched) { throw "WinGet installed mismatched bytes: $($member.name)" }
+    $identityRows = @(Read-SemanticInstalledMembers $bin $archiveResult.members { param($MemberPath) Read-ZoneEvidence $MemberPath })
+    @{archive_sha256=$hash; members=$identityRows} | ConvertTo-Json -Depth 5 |
+        Set-Content -LiteralPath (Join-Path $Evidence 'semantic-winget-installed-identity.json')
+    $invalidMembers = @($identityRows | Where-Object { -not $_.matched })
+    if ($identityRows.Count -ne $archiveResult.members.Count) { throw 'Incomplete WinGet installed member readback' }
+    if ($invalidMembers.Count -ne 0) {
+        $summary = @($invalidMembers | ForEach-Object { "$($_.member): $($_.issues -join ',')" }) -join '; '
+        throw "WinGet installed member verification failed: $summary"
     }
     $actual = (& (Join-Path $bin 'clicklessctl.exe') --version | Out-String).Trim()
     if ($LASTEXITCODE -ne 0 -or $actual -cne "clickless $($archiveResult.version)") { throw "Installed version mismatch: $actual" }
