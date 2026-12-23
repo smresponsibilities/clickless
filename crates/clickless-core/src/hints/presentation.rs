@@ -236,7 +236,7 @@ pub fn search_frame(
     let title = if panel == SearchPanel::NoMatches {
         "no matches"
     } else {
-        "search by name"
+        "search by name / accents optional"
     };
     let help = if query.trim().is_empty() {
         "enter shows all / esc closes"
