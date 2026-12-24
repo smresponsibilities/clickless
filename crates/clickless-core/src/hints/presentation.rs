@@ -1,5 +1,6 @@
 //! Semantic badge presentation. Geometry only: never a pointer destination.
 use super::geometry::{intersection, place_badge};
+use super::search::{MAX_TYPED_QUERY, UnicodeEntry, is_query_character};
 use super::{Hint, MAX_TARGETS};
 use crate::backend::overlay::frame_bounds;
 use crate::grid::{OverlayCell, OverlayFrame, Rect};
@@ -201,13 +202,64 @@ pub fn semantic_frame_with_status<'a>(
     })
 }
 
-pub const MAX_TYPED_QUERY: usize = 24;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SearchPanel {
     Edit,
     NoMatches,
     Pending,
+}
+
+const QUERY_PREVIEW_WIDTH: usize = 43;
+
+fn query_preview(query: &str) -> String {
+    // Status text uses the existing deterministic ASCII bitmap renderer.
+    // Represent each non-ASCII scalar faithfully as a complete U+ token;
+    // keep the most recent text visible on even the smallest allowed width.
+    let tokens: Vec<_> = query
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii() {
+                ch.to_string()
+            } else {
+                format!(" u+{:04x} ", ch as u32)
+            }
+        })
+        .collect();
+    let total: usize = tokens.iter().map(String::len).sum();
+    if total <= QUERY_PREVIEW_WIDTH {
+        return tokens.concat();
+    }
+    let mut width = 4;
+    let start = tokens
+        .iter()
+        .rposition(|token| {
+            width += token.len();
+            width > QUERY_PREVIEW_WIDTH
+        })
+        .map_or(0, |i| i + 1);
+    format!("... {}", tokens[start..].concat())
+}
+
+fn search_rows(
+    monitors: &[Rect],
+    title: &str,
+    body: Option<(&str, &str)>,
+) -> Result<SemanticFrame, &'static str> {
+    let mut frame = semantic_frame(std::iter::empty(), monitors, false)?;
+    let row = frame.frame.cells[0].rect;
+    frame.frame.cells[0].label = title.into();
+    if let Some((query, help)) = body {
+        if monitors[0].height < 108 {
+            return Err("Semantic display too short for search");
+        }
+        for (i, label) in [query, help].into_iter().enumerate() {
+            frame.frame.cells.push(OverlayCell {
+                rect: Rect::new(row.x, row.y + 36 * (i as i64 + 1), row.width, 36),
+                label: label.into(),
+            });
+        }
+    }
+    Ok(frame)
 }
 
 /// Text drawn here is limited to the user's explicit in-memory query. The
@@ -217,21 +269,14 @@ pub fn search_frame(
     query: &str,
     panel: SearchPanel,
 ) -> Result<SemanticFrame, &'static str> {
-    if query.len() > MAX_TYPED_QUERY
-        || !query
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b' ')
+    if query.len() > MAX_TYPED_QUERY * 4
+        || query.chars().count() > MAX_TYPED_QUERY
+        || !query.chars().all(is_query_character)
     {
         return Err("Invalid semantic query");
     }
-    let mut frame = semantic_frame(std::iter::empty(), monitors, false)?;
-    let row = frame.frame.cells[0].rect;
     if panel == SearchPanel::Pending {
-        frame.frame.cells[0].label = "searching / esc".into();
-        return Ok(frame);
-    }
-    if monitors[0].height < 108 {
-        return Err("Semantic display too short for search");
+        return search_rows(monitors, "searching / esc", None);
     }
     let title = if panel == SearchPanel::NoMatches {
         "no matches"
@@ -239,28 +284,38 @@ pub fn search_frame(
         "search by name / accents optional"
     };
     let help = if query.trim().is_empty() {
-        "enter shows all / esc closes"
+        "enter shows all / f3 unicode / esc"
     } else {
-        "edit and enter / f7 clears / esc closes"
+        "enter finds / f3 unicode / f7 clear / esc"
     };
-    frame.frame.cells[0].label = title.into();
-    for (i, label) in [
-        if query.is_empty() {
-            "type a name"
-        } else {
-            query
-        },
-        help,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        frame.frame.cells.push(OverlayCell {
-            rect: Rect::new(row.x, row.y + 36 * (i as i64 + 1), row.width, 36),
-            label: label.into(),
-        });
-    }
-    Ok(frame)
+    let preview = if query.is_empty() {
+        "type a name".into()
+    } else {
+        query_preview(query)
+    };
+    search_rows(monitors, title, Some((&preview, help)))
+}
+
+/// Scalar entry has no badges: Enter can insert but not query/click.
+pub fn unicode_entry_frame(
+    monitors: &[Rect],
+    entry: &UnicodeEntry,
+) -> Result<SemanticFrame, &'static str> {
+    let title = if entry.invalid() {
+        "cannot insert / edit hex"
+    } else {
+        "unicode character"
+    };
+    let text = if entry.digits().is_empty() {
+        "type up to six hex digits".to_owned()
+    } else {
+        format!("u+{}", entry.digits())
+    };
+    search_rows(
+        monitors,
+        title,
+        Some((&text, "enter inserts / f3 returns / esc closes")),
+    )
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -317,8 +372,32 @@ mod tests {
         let pending = search_frame(&[monitor], "tesx", SearchPanel::Pending).unwrap();
         assert_eq!(pending.frame().cells.len(), 1);
         assert_eq!(pending.frame().cells[0].label, "searching / esc");
-        assert!(search_frame(&[monitor], "é", SearchPanel::Edit).is_err());
+        assert!(search_frame(&[monitor], "\u{202e}", SearchPanel::Edit).is_err());
         assert!(search_frame(&[monitor], &"x".repeat(25), SearchPanel::Edit).is_err());
+    }
+
+    #[test]
+    fn unicode_search_preview_keeps_whole_codepoints_narrow_and_visible() {
+        let monitor = Rect::new(-320, 0, 320, 108);
+        let mut entry = UnicodeEntry::default();
+        for key in "00e9".chars() {
+            entry.push(key);
+        }
+        let compose = unicode_entry_frame(&[monitor], &entry).unwrap();
+        assert_eq!(compose.frame().cells[1].label, "u+00e9");
+        assert!(compose.overflow().is_empty());
+        assert!(!compose.directly_visible(1));
+        let frame = search_frame(
+            &[monitor],
+            &"\u{20000}".repeat(MAX_TYPED_QUERY),
+            SearchPanel::Edit,
+        )
+        .unwrap();
+        let text = &frame.frame().cells[1].label;
+        assert!(text.starts_with("... "));
+        assert!(text.ends_with(" u+20000 "));
+        assert!(text.len() <= QUERY_PREVIEW_WIDTH);
+        assert!(!frame.directly_visible(1));
     }
 
     #[test]

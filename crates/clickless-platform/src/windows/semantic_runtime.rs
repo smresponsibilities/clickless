@@ -9,10 +9,11 @@ use clickless_core::hints::Outcome;
 use clickless_core::hints::key_ownership::{KeyOwnership, Owner, PhysicalKeyId};
 use clickless_core::hints::lifecycle::{Controller, Request, Scope};
 use clickless_core::hints::presentation::{
-    MAX_TYPED_QUERY, SearchPanel, SemanticFrame, SemanticStatus, search_frame,
-    semantic_frame_with_status, status_frame,
+    SearchPanel, SemanticFrame, SemanticStatus, search_frame, semantic_frame_with_status,
+    status_frame, unicode_entry_frame,
 };
 use clickless_core::hints::scroll::ScrollDirection;
+use clickless_core::hints::search::{MAX_TYPED_QUERY, UnicodeEntry};
 use clickless_core::hints::snapshot::{
     DiscoverySnapshot, PointOrigin, SelectionToken, SemanticRole,
 };
@@ -35,6 +36,7 @@ fn activation_vk(hotkey: SemanticHotkey) -> u32 {
 const ESC: u32 = 0x1b;
 const BACKSPACE: u32 = 0x08;
 const ENTER: u32 = 0x0d;
+const UNICODE: u32 = 0x72; // F3, only inside the search editor.
 const HALF_UP: u32 = 0x73; // F4, only in scroll mode.
 const HALF_DOWN: u32 = 0x74; // F5, only in scroll mode.
 const SCROLL: u32 = 0x75; // F6, only while semantic labels are active.
@@ -51,6 +53,7 @@ enum Intent {
     ToggleClick,
     StartSearch,
     QueryChar(char),
+    UnicodeEntry,
     SubmitSearch,
     StartScroll,
     ScrollDirection(ScrollDirection),
@@ -183,6 +186,7 @@ impl Capture {
             && (key.vk == self.activation
                 || matches!(key.vk, ESC | BACKSPACE | ENTER | SEARCH | SCROLL)
                 || direction.is_some()
+                || (self.query_mode && key.vk == UNICODE)
                 || if self.query_mode {
                     query_char.is_some()
                 } else {
@@ -215,6 +219,8 @@ impl Capture {
         } else {
             let intent = if key.vk == BACKSPACE {
                 Intent::Backspace
+            } else if key.vk == UNICODE && self.query_mode {
+                Intent::UnicodeEntry
             } else if key.vk == SCROLL {
                 Intent::StartScroll
             } else if let Some(direction) = direction {
@@ -375,6 +381,7 @@ struct Session {
     click_armed: bool,
     click_positioned: bool,
     query: Option<String>,
+    unicode_entry: Option<UnicodeEntry>,
     submitted_query: Option<String>,
     search_until: Option<Instant>,
     scroll_mode: bool,
@@ -800,6 +807,7 @@ impl Runtime {
             click_armed: false,
             click_positioned: false,
             query: None,
+            unicode_entry: None,
             submitted_query: None,
             search_until: None,
             scroll_mode: false,
@@ -929,6 +937,7 @@ impl Runtime {
             };
             let frame = search_frame(&session.local.monitor_rects(), &query, SearchPanel::Edit)?;
             session.query = Some(query);
+            session.unicode_entry = None;
             self.capture.query_mode = true;
             self.show(&frame)?;
             return Ok(());
@@ -937,8 +946,47 @@ impl Runtime {
             if !self.controller.touch(scope, now) {
                 return Err("Search generation expired".into());
             }
+            if intent == Intent::UnicodeEntry || session.unicode_entry.is_some() {
+                match intent {
+                    Intent::UnicodeEntry => {
+                        // F3 a second time discards only the code-point
+                        // entry, never the pending search query.
+                        if session.unicode_entry.take().is_none() {
+                            session.unicode_entry = Some(UnicodeEntry::default());
+                        }
+                    }
+                    Intent::QueryChar(ch) => session
+                        .unicode_entry
+                        .as_mut()
+                        .ok_or("Unicode editor unavailable")?
+                        .push(ch),
+                    Intent::Backspace => session
+                        .unicode_entry
+                        .as_mut()
+                        .ok_or("Unicode editor unavailable")?
+                        .backspace(),
+                    Intent::SubmitSearch => {
+                        if session
+                            .unicode_entry
+                            .as_mut()
+                            .ok_or("Unicode editor unavailable")?
+                            .insert_once(query)
+                        {
+                            session.unicode_entry = None;
+                        }
+                    }
+                    _ => return Err("Unexpected Unicode editor intent".into()),
+                }
+                let frame = if let Some(entry) = session.unicode_entry.as_ref() {
+                    unicode_entry_frame(&session.local.monitor_rects(), entry)?
+                } else {
+                    search_frame(&session.local.monitor_rects(), query, SearchPanel::Edit)?
+                };
+                self.show(&frame)?;
+                return Ok(());
+            }
             match intent {
-                Intent::QueryChar(ch) if query.len() < MAX_TYPED_QUERY => query.push(ch),
+                Intent::QueryChar(ch) if query.chars().count() < MAX_TYPED_QUERY => query.push(ch),
                 Intent::Backspace => {
                     query.pop();
                 }
@@ -999,6 +1047,7 @@ impl Runtime {
             }
             Intent::StartSearch
             | Intent::QueryChar(_)
+            | Intent::UnicodeEntry
             | Intent::SubmitSearch
             | Intent::StartScroll
             | Intent::ScrollDirection(_) => {
@@ -1079,6 +1128,7 @@ impl Runtime {
                 || !self.capture.queue.is_empty()
                 || session.presentation.is_some()
                 || session.query.is_some()
+                || session.unicode_entry.is_some()
                 || session.verify_until.is_some()
                 || Instant::now() >= until
                 || Instant::now() >= session.expires
@@ -1660,6 +1710,39 @@ mod tests {
             capture.key(key(ENTER, false, false), true, false, false),
             Some(true)
         );
+        assert!(capture.owners.is_empty());
+    }
+
+    #[test]
+    fn unicode_key_is_owned_only_inside_search_and_balances_repeats() {
+        for scroll_mode in [false, true] {
+            let mut capture = Capture::new(ACTIVATION);
+            capture.active = true;
+            capture.ready = true;
+            capture.scroll_mode = scroll_mode;
+            assert_eq!(
+                capture.key(key(UNICODE, true, false), true, false, false),
+                None
+            );
+            assert_eq!(
+                capture.key(key(UNICODE, false, false), true, false, false),
+                None
+            );
+            assert!(capture.owners.is_empty());
+            assert!(capture.queue.is_empty());
+        }
+        let mut capture = Capture::new(ACTIVATION);
+        capture.active = true;
+        capture.ready = true;
+        capture.query_mode = true;
+        for down in [true, true, false] {
+            assert_eq!(
+                capture.key(key(UNICODE, down, false), true, false, false),
+                Some(true)
+            );
+        }
+        assert_eq!(capture.queue.pop_front(), Some(Intent::UnicodeEntry));
+        assert!(capture.queue.is_empty());
         assert!(capture.owners.is_empty());
     }
 
