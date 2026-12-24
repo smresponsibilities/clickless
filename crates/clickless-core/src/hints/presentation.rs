@@ -201,10 +201,23 @@ pub fn semantic_frame_with_status<'a>(
     })
 }
 
-/// Query UI contains no selectable labels. Only bounded ASCII input from
-/// the explicit search mode is displayed, never provider names.
-pub fn query_frame(monitors: &[Rect], query: &str) -> Result<SemanticFrame, &'static str> {
-    if query.len() > 24
+pub const MAX_TYPED_QUERY: usize = 24;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchPanel {
+    Edit,
+    NoMatches,
+    Pending,
+}
+
+/// Text drawn here is limited to the user's explicit in-memory query. The
+/// frames never contain provider names or selectable targets.
+pub fn search_frame(
+    monitors: &[Rect],
+    query: &str,
+    panel: SearchPanel,
+) -> Result<SemanticFrame, &'static str> {
+    if query.len() > MAX_TYPED_QUERY
         || !query
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b' ')
@@ -212,7 +225,41 @@ pub fn query_frame(monitors: &[Rect], query: &str) -> Result<SemanticFrame, &'st
         return Err("Invalid semantic query");
     }
     let mut frame = semantic_frame(std::iter::empty(), monitors, false)?;
-    frame.frame.cells[0].label = format!("search: {query}");
+    let row = frame.frame.cells[0].rect;
+    if panel == SearchPanel::Pending {
+        frame.frame.cells[0].label = "searching / esc".into();
+        return Ok(frame);
+    }
+    if monitors[0].height < 108 {
+        return Err("Semantic display too short for search");
+    }
+    let title = if panel == SearchPanel::NoMatches {
+        "no matches"
+    } else {
+        "search by name"
+    };
+    let help = if query.trim().is_empty() {
+        "enter shows all / esc closes"
+    } else {
+        "edit and enter / f7 clears / esc closes"
+    };
+    frame.frame.cells[0].label = title.into();
+    for (i, label) in [
+        if query.is_empty() {
+            "type a name"
+        } else {
+            query
+        },
+        help,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        frame.frame.cells.push(OverlayCell {
+            rect: Rect::new(row.x, row.y + 36 * (i as i64 + 1), row.width, 36),
+            label: label.into(),
+        });
+    }
     Ok(frame)
 }
 
@@ -242,6 +289,37 @@ pub fn status_frame(
 mod tests {
     use super::*;
     use crate::hints::{HintSession, Target};
+
+    #[test]
+    fn search_panels_have_no_targets_and_fit_small_negative_origin_monitor() {
+        let monitor = Rect::new(-320, -108, 320, 108);
+        let frame = search_frame(&[monitor], "tesx", SearchPanel::NoMatches).unwrap();
+        assert!(!frame.directly_visible(1));
+        assert!(frame.overflow().is_empty());
+        assert_eq!(frame.frame().cells[0].label, "no matches");
+        assert_eq!(frame.frame().cells[1].label, "tesx");
+        assert!(
+            frame
+                .frame()
+                .cells
+                .iter()
+                .all(|cell| intersection(monitor, cell.rect) == Some(cell.rect)
+                    && cell.label.len() * 6 + 4 <= cell.rect.width as usize)
+        );
+        // Exercise the same rasterizer as the Windows layered window,
+        // rather than inferring that laid-out strings become pixels.
+        let render = crate::backend::overlay::render_frame(frame.frame()).unwrap();
+        assert_eq!(render.origin, (-320, -108));
+        assert_eq!((render.width, render.height), (320, 108));
+        for row in render.pixels.chunks_exact(320 * 36 * 4) {
+            assert!(row.chunks_exact(4).any(|p| p[3] == 255 && p[0] > 170));
+        }
+        let pending = search_frame(&[monitor], "tesx", SearchPanel::Pending).unwrap();
+        assert_eq!(pending.frame().cells.len(), 1);
+        assert_eq!(pending.frame().cells[0].label, "searching / esc");
+        assert!(search_frame(&[monitor], "é", SearchPanel::Edit).is_err());
+        assert!(search_frame(&[monitor], &"x".repeat(25), SearchPanel::Edit).is_err());
+    }
 
     #[test]
     fn negative_monitor_origin_and_no_pointer_marker() {
