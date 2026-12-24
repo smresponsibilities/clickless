@@ -10,6 +10,8 @@ pub enum ScrollDirection {
     PageDown = 6,
     Top = 7,
     Bottom = 8,
+    HalfPageUp = 9,
+    HalfPageDown = 10,
 }
 
 impl ScrollDirection {
@@ -23,6 +25,8 @@ impl ScrollDirection {
             6 => Some(Self::PageDown),
             7 => Some(Self::Top),
             8 => Some(Self::Bottom),
+            9 => Some(Self::HalfPageUp),
+            10 => Some(Self::HalfPageDown),
             _ => None,
         }
     }
@@ -34,12 +38,35 @@ impl ScrollDirection {
     pub fn increasing(self) -> bool {
         matches!(
             self,
-            Self::Down | Self::Right | Self::PageDown | Self::Bottom
+            Self::Down | Self::Right | Self::PageDown | Self::Bottom | Self::HalfPageDown
         )
     }
 
     pub fn page(self) -> bool {
         matches!(self, Self::PageUp | Self::PageDown)
+    }
+
+    pub fn half_page(self) -> bool {
+        matches!(self, Self::HalfPageUp | Self::HalfPageDown)
+    }
+
+    /// UIA reports the viewport as a percent of the total extent, but its
+    /// position is a percent of (extent minus viewport). Calculate a half
+    /// viewport in that second coordinate system. No inferred dimensions.
+    pub fn half_page_destination(self, percent: f64, viewport: f64) -> Option<f64> {
+        if !self.half_page()
+            || !self.can_scroll(true, percent)
+            || !(viewport > 0.0 && viewport < 100.0)
+        {
+            return None;
+        }
+        let step = 50.0 * viewport / (100.0 - viewport);
+        let result = if self.increasing() {
+            (percent + step).min(100.0)
+        } else {
+            (percent - step).max(0.0)
+        };
+        (result != percent).then_some(result)
     }
 
     pub fn endpoint(self) -> Option<f64> {
@@ -60,6 +87,8 @@ impl ScrollDirection {
             Self::PageDown => "page down / label / esc",
             Self::Top => "top / label / esc",
             Self::Bottom => "bottom / label / esc",
+            Self::HalfPageUp => "half page up / label / esc",
+            Self::HalfPageDown => "half page down / label / esc",
         }
     }
 
@@ -90,11 +119,33 @@ mod tests {
             ScrollDirection::PageDown,
             ScrollDirection::Top,
             ScrollDirection::Bottom,
+            ScrollDirection::HalfPageUp,
+            ScrollDirection::HalfPageDown,
         ] {
             assert_eq!(ScrollDirection::decode(d as u8), Some(d));
         }
         assert_eq!(ScrollDirection::decode(0), None);
         assert_eq!(ScrollDirection::decode(255), None);
+    }
+
+    #[test]
+    fn half_page_uses_viewport_units_and_clamps_without_wrapping() {
+        use ScrollDirection::*;
+        // Extent 500, viewport 100: half a page is 50 of the 400 remaining.
+        assert_eq!(HalfPageDown.half_page_destination(20.0, 20.0), Some(32.5));
+        assert_eq!(HalfPageUp.half_page_destination(20.0, 20.0), Some(7.5));
+        assert_eq!(HalfPageDown.half_page_destination(95.0, 20.0), Some(100.0));
+        assert_eq!(HalfPageUp.half_page_destination(5.0, 20.0), Some(0.0));
+        assert_eq!(HalfPageDown.half_page_destination(20.0, 90.0), Some(100.0));
+        assert_eq!(HalfPageUp.half_page_destination(0.0, 20.0), None);
+        assert_eq!(HalfPageDown.half_page_destination(100.0, 20.0), None);
+        assert_eq!(PageDown.half_page_destination(20.0, 20.0), None);
+        for invalid in [0.0, -1.0, 100.0, 101.0, f64::INFINITY, f64::NAN] {
+            assert_eq!(HalfPageDown.half_page_destination(20.0, invalid), None);
+        }
+        for invalid in [-1.0, 101.0, f64::INFINITY, f64::NAN] {
+            assert_eq!(HalfPageDown.half_page_destination(invalid, 30.0), None);
+        }
     }
 
     #[test]

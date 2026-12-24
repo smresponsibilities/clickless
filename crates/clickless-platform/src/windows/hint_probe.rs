@@ -1106,12 +1106,25 @@ impl ProbeSession {
                 )
             }
         };
+        let percent = percent.map_err(|_| "Scroll position unavailable")?;
         if !direction.can_scroll(
             scrollable.map_err(|_| "Scroll axis unavailable")?.as_bool(),
-            percent.map_err(|_| "Scroll position unavailable")?,
+            percent,
         ) {
             return Err("Scroll axis exhausted or unavailable".into());
         }
+        let destination = if direction.half_page() {
+            check_deadline()?;
+            let viewport = unsafe { pattern.CurrentVerticalViewSize() }
+                .map_err(|_| "Native vertical viewport unavailable")?;
+            Some(
+                direction
+                    .half_page_destination(percent, viewport)
+                    .ok_or("Native vertical viewport or step invalid")?,
+            )
+        } else {
+            direction.endpoint()
+        };
         if WindowIdentity::capture(window)? != generation.identity
             || window_bounds(window)? != generation.window_bounds
             || super::display::displays() != generation.displays
@@ -1126,7 +1139,7 @@ impl ProbeSession {
                 return Err("Held button or modifier prevents semantic scroll".into());
             }
         }
-        if let Some(percent) = direction.endpoint() {
+        if let Some(percent) = destination {
             // UIA_ScrollPatternNoScroll is -1.0; preserve the other axis
             // even if it becomes scrollable between validation and action.
             unsafe { pattern.SetScrollPercent(-1.0, percent) }
