@@ -17,6 +17,22 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--check-semantic-aliases") {
+        if let [flag, path] = args.as_slice()
+            && flag == "--check-semantic-aliases"
+            && !path.starts_with('-')
+        {
+            return check_semantic_aliases(std::path::Path::new(path));
+        }
+        return Err("Usage: clicklessctl --check-semantic-aliases FILE".into());
+    }
+    if args.as_slice() == ["--help"] || args.as_slice() == ["-h"] {
+        clickless_cli::run()?;
+        println!(
+            "    --check-semantic-aliases FILE    Validate an offline alias draft; never activates labels"
+        );
+        return Ok(());
+    }
     #[cfg(all(windows, feature = "semantic-hints"))]
     if args.as_slice() == ["--smoke-a11y-worker"] {
         let executable = std::env::current_exe().map_err(|_| "Cannot resolve worker executable")?;
@@ -48,6 +64,28 @@ fn run() -> Result<(), String> {
         );
     }
     clickless_cli::run()
+}
+
+fn check_semantic_aliases(path: &std::path::Path) -> Result<(), String> {
+    use clickless_core::hints::alias_book::{AliasBook, MAX_ALIAS_FILE_BYTES};
+    use std::io::Read;
+
+    let metadata = std::fs::symlink_metadata(path).map_err(|_| "Alias draft file unavailable")?;
+    if !metadata.is_file() || metadata.len() > MAX_ALIAS_FILE_BYTES as u64 {
+        return Err("Alias draft must be a regular local file of at most 16384 bytes.".into());
+    }
+    let mut content = Vec::new();
+    std::fs::File::open(path)
+        .map_err(|_| "Alias draft file unavailable")?
+        .take(MAX_ALIAS_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut content)
+        .map_err(|_| "Cannot read alias draft file")?;
+    let text = std::str::from_utf8(&content).map_err(|_| "Alias draft is not UTF-8")?;
+    let book = AliasBook::parse(text).map_err(|error| format!("Invalid alias draft: {error:?}"))?;
+    let count = book.rule_count();
+    let noun = if count == 1 { "rule" } else { "rules" };
+    println!("Alias draft valid: {count} {noun}. No labels activated.");
+    Ok(())
 }
 
 #[cfg(all(windows, feature = "semantic-hints"))]

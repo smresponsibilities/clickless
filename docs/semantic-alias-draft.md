@@ -1,0 +1,5 @@
+# Offline semantic alias drafts
+
+Edit a copy of [the offline example](../configs/semantic-aliases.example.toml) and run the console alias validator: **clicklessctl --check-semantic-aliases FILE**. It validates a versioned app/profile/build scope, an exact app-owned parent-to-control route, an allowed role, and prefix-free user labels. It does not open a desktop session, persist anything on your behalf, or attach a label to an actual window.
+
+The core dry-run can suggest only a display label for exactly one current, scoped, explicitly unprotected candidate from a complete independently obtained survey. Missing, session-local only, duplicated, stale, or truncated evidence never selects by guesswork. Predicates and result IDs are not action authorizations. A fixture simulates two relaunches with changed ephemeral IDs; it is not native provider certification. [Microsoft’s AutomationId contract](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-automation-element-propids) permits IDs reused under different parents and does not promise stability across builds. Runtime collection and proof stay a separate opt-in step; default discovery remains text-free.

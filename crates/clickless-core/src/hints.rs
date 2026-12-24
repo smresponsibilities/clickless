@@ -6,6 +6,7 @@ use std::collections::HashSet;
 // Bounded, UI-independent lifecycle for asynchronous discovery. A caller
 // owns the clock and invalidates scope on foreground, permission or display
 // changes. The native provider must still revalidate at dispatch time.
+pub mod alias_book;
 pub mod aliases;
 pub mod allocator;
 pub mod geometry;
