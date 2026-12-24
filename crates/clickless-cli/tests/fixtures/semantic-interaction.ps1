@@ -289,10 +289,15 @@ try {
             throw 'Search without matches unexpectedly clicked'
         }
         Save-Fixture 'parity-no-match.png'
+        # Send the corrective edits back-to-back without waiting for an overlay
+        # paint. Enter remains separate from those non-invoking edits.
         [SemanticOracle]::Key($form.Handle, 0x08, $nonce)
-        Pump 100
         [SemanticOracle]::Key($form.Handle, 0x54, $nonce)
         Pump 100
+        if (-not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id) -or (Has-Label)) {
+            throw 'Rapid typo correction closed search or exposed an actionable badge'
+        }
+        Assert-Cursor $start.X $start.Y
         [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
         Until 'only the matching native name remains' 2000 {
             if (-not (Has-Label)) { return $false }
@@ -352,6 +357,7 @@ try {
         Save-Fixture 'parity-after-click.png'
         @{
             typo_corrected_without_reactivation = $true
+            rapid_edits_remained_non_invoking_before_submit = $true
             no_match_had_no_actionable_badges_or_clicks = $true
             unicode_insert_left_no_actionable_badges_or_clicks = $true
             explicit_unicode_query_matched_accented_native_name = $true
