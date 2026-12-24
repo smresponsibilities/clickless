@@ -1462,6 +1462,7 @@ pub mod enabled {
             r#"<Grid Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="8" Padding="20,16" RowSpacing="0"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions></Grid>"#,
         )?;
         let wide = [
+            "semantic_hotkey",
             "mouse_bindings",
             "nested_keys",
             "column_keys",
@@ -1470,7 +1471,9 @@ pub mod enabled {
         ]
         .contains(&descriptor.key)
             || descriptor.kind == SettingKind::Color;
-        let row: Grid = xaml(if wide {
+        let row: Grid = xaml(if descriptor.key == "semantic_hotkey" {
+            r#"<Grid RowSpacing="14"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions></Grid>"#
+        } else if wide {
             r#"<Grid RowSpacing="14"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions></Grid>"#
         } else {
             r#"<Grid ColumnSpacing="24" RowSpacing="0"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions></Grid>"#
@@ -1641,6 +1644,37 @@ pub mod enabled {
             .map_err(|e| e.to_string())?
             .Append(&view)
             .map_err(|e| e.to_string())?;
+        if descriptor.key == "semantic_hotkey"
+            && let Some(steps) = clickless_core::config::settings_model::semantic_quick_start(
+                true,
+                cfg!(feature = "semantic-hints"),
+            )
+        {
+            let steps_panel: StackPanel = xaml(r#"<StackPanel Spacing="4" />"#)?;
+            steps_panel
+                .Children()
+                .map_err(|e| e.to_string())?
+                .Append(&text_block("Keyboard walkthrough", 13.0)?)
+                .map_err(|e| e.to_string())?;
+            for &(title, help) in steps {
+                let steps_text: TextBlock = xaml(
+                    r#"<TextBlock FontSize="12" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />"#,
+                )?;
+                steps_text
+                    .SetText(&HSTRING::from(format!("{title}: {help}")))
+                    .map_err(|e| e.to_string())?;
+                steps_panel
+                    .Children()
+                    .map_err(|e| e.to_string())?
+                    .Append(&steps_text)
+                    .map_err(|e| e.to_string())?;
+            }
+            Grid::SetRow(&steps_panel, 2).map_err(|e| e.to_string())?;
+            row.Children()
+                .map_err(|e| e.to_string())?
+                .Append(&steps_panel)
+                .map_err(|e| e.to_string())?;
+        }
         if !wide {
             let view = view.clone();
             let copy = copy.clone();

@@ -211,10 +211,13 @@ function Save-Fixture([string]$name) {
 try {
     $form = New-Object SemanticFixtureHost
     $form.Show()
-    $button = $form.AddButton('Test target')
+    # U+00E9 must match a plain 'test' query. Main move-only fixture remains unchanged.
+    $targetText = if ($ParityOnly) { 'T' + [char]0x00e9 + 'st target' } else { 'Test target' }
+    $button = $form.AddButton($targetText)
     $button.SetBounds(120, 70, 200, 80)
     if ($ParityOnly) {
-        $other = $form.AddButton('Other target')
+        # U+0435 is Cyrillic, not an accented form of Latin e.
+        $other = $form.AddButton('T' + [char]0x0435 + 'st decoy')
         $other.SetBounds(120, 165, 200, 65)
     }
     Pump 100
@@ -325,6 +328,8 @@ try {
         @{
             typo_corrected_without_reactivation = $true
             no_match_had_no_actionable_badges_or_clicks = $true
+            search_matched_accented_native_name = $true
+            search_omitted_cross_script_lookalike = $true
             search_filtered_native_name = $true
             hidden_label_no_action = $true
             target_clicks = $button.ClickCount

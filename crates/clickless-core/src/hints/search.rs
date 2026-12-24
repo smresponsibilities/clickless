@@ -4,6 +4,7 @@
 use super::MAX_TARGETS;
 use super::snapshot::Candidate;
 use std::collections::HashSet;
+use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 pub const MAX_NAME_BYTES: usize = 256;
 pub const MAX_QUERY_BYTES: usize = 128;
@@ -29,9 +30,50 @@ pub struct SearchMatch {
     pub quality: MatchQuality,
 }
 
+fn canonical_lower(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    text.nfc().flat_map(char::to_lowercase).nfc().collect()
+}
+
+/// Basic Latin diacritics are useful keyboard fallbacks, not equivalences
+/// across scripts. Do not transliterate letters, remove variation selectors,
+/// or silently strip marks from a non-Latin base.
+fn latin_keyboard_fold(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut latin_base = false;
+    for ch in text.nfd() {
+        if latin_base && ('\u{0300}'..='\u{036f}').contains(&ch) && is_combining_mark(ch) {
+            continue;
+        }
+        latin_base = ch.is_ascii_alphabetic();
+        output.push(ch);
+    }
+    output
+}
+
+fn match_quality(name: &str, query: &str) -> Option<MatchQuality> {
+    if name == query {
+        Some(MatchQuality::Exact)
+    } else if name.starts_with(query) {
+        Some(MatchQuality::Prefix)
+    } else if name
+        .split(|ch: char| !ch.is_alphanumeric() && !is_combining_mark(ch))
+        .any(|word| word.starts_with(query))
+    {
+        Some(MatchQuality::WordPrefix)
+    } else if name.contains(query) {
+        Some(MatchQuality::Substring)
+    } else {
+        None
+    }
+}
+
 /// Returns only target IDs and quality, never the input names. Unknown
 /// protection must be rejected by the provider before constructing an entry.
-/// Matching is Unicode lowercase, not locale-specific normalization.
+/// Canonical and case matches rank above optional ASCII keyboard fallbacks.
+/// Ranking never grants selection or changes the original snapshot labels.
 pub fn rank(entries: &[(Candidate, &str)], query: &str) -> Result<Vec<SearchMatch>, SearchError> {
     if entries.len() > MAX_TARGETS {
         return Err(SearchError::TooMany);
@@ -39,7 +81,8 @@ pub fn rank(entries: &[(Candidate, &str)], query: &str) -> Result<Vec<SearchMatc
     if query.len() > MAX_QUERY_BYTES {
         return Err(SearchError::QueryTooLong);
     }
-    let query = query.trim().to_lowercase();
+    let query = canonical_lower(query.trim());
+    let allow_fallback = query.is_ascii() && query.bytes().any(|ch| ch.is_ascii_alphabetic());
     let mut seen = HashSet::new();
     let mut matches = Vec::new();
     for (candidate, name) in entries {
@@ -53,28 +96,26 @@ pub fn rank(entries: &[(Candidate, &str)], query: &str) -> Result<Vec<SearchMatc
         {
             continue;
         }
-        let name = name.trim().to_lowercase();
-        let quality = if name == query {
-            MatchQuality::Exact
-        } else if name.starts_with(&query) {
-            MatchQuality::Prefix
-        } else if name
-            .split(|c: char| !c.is_alphanumeric())
-            .any(|word| word.starts_with(&query))
-        {
-            MatchQuality::WordPrefix
-        } else if name.contains(&query) {
-            MatchQuality::Substring
-        } else {
-            continue;
+        let name = canonical_lower(name.trim());
+        let matched = match_quality(&name, &query).map(|quality| (false, quality));
+        let fallback = || {
+            (allow_fallback && !name.is_ascii())
+                .then(|| latin_keyboard_fold(&name))
+                .and_then(|folded| match_quality(&folded, &query))
+                .map(|quality| (true, quality))
         };
-        matches.push(SearchMatch {
-            target_id: candidate.target.id,
-            quality,
-        });
+        if let Some((folded, quality)) = matched.or_else(fallback) {
+            matches.push((
+                folded,
+                SearchMatch {
+                    target_id: candidate.target.id,
+                    quality,
+                },
+            ));
+        }
     }
-    matches.sort_unstable_by_key(|m| (m.quality, m.target_id));
-    Ok(matches)
+    matches.sort_unstable_by_key(|(folded, m)| (*folded, m.quality, m.target_id));
+    Ok(matches.into_iter().map(|(_, matched)| matched).collect())
 }
 
 #[cfg(test)]
@@ -138,6 +179,41 @@ mod tests {
             rank(&entries, &"x".repeat(MAX_QUERY_BYTES + 1)),
             Err(SearchError::QueryTooLong)
         );
+    }
+
+    #[test]
+    fn ascii_keyboard_finds_accented_names_without_cross_script_folding() {
+        let button = |id| candidate(id, SemanticRole::Button, false);
+        let entries = [
+            (button(2), "te\u{301}st"),
+            (button(1), "T\u{e9}st target"),
+            (button(6), "Quick TEST"),
+            (button(4), "T\u{0435}st"), // Cyrillic e is not a Latin accent.
+            (button(5), "Test"),
+            (candidate(9, SemanticRole::Edit, true), "T\u{e9}st Password"),
+        ];
+        let ids: Vec<_> = rank(&entries, "test")
+            .unwrap()
+            .into_iter()
+            .map(|m| m.target_id)
+            .collect();
+        assert_eq!(ids, [5, 6, 2, 1]);
+    }
+
+    #[test]
+    fn composed_and_decomposed_queries_are_equal_without_blanket_mark_removal() {
+        let c = candidate(7, SemanticRole::Button, false);
+        assert_eq!(
+            rank(&[(c, "E\u{301}diter")], "\u{c9}diter").unwrap()[0].quality,
+            MatchQuality::Exact
+        );
+        assert_eq!(
+            rank(&[(c, "E\u{301}diter")], "e\u{301}diter").unwrap()[0].quality,
+            MatchQuality::Exact
+        );
+        assert!(rank(&[(c, "Strasse")], "Stra\u{df}e").unwrap().is_empty());
+        assert_eq!(latin_keyboard_fold("a\u{fe0f}"), "a\u{fe0f}");
+        assert_eq!(latin_keyboard_fold("\u{430}\u{301}"), "\u{430}\u{301}");
     }
 
     #[test]

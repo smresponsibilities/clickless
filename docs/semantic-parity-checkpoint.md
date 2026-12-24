@@ -5,12 +5,12 @@ This draft is based on the Windows parity branch (#22), not the move-only P0 bra
 | Roadmap | Current parity branch | Not yet certified or implemented |
 |---|---|---|
 | #16 Explicit click | Enter visibly arms Click after opening move hints; a label still requires overlay hide, foreground/geometry validation, and a second check after hover. | Physical mixed-DPI/multi-monitor evidence and native acceptance on this exact change. |
-| #17 Name search | F7 opens search, Enter submits. No results now leaves the draft editable; Backspace fixes a typo, F7 clears, and Enter on an empty query restores the original same-window labels. | UIA names are read only during explicit search. The editor accepts 24 ASCII characters, not Unicode/IME; no automatic target choice or stored queries. |
+| #17 Name search | F7 opens search, Enter submits. No results now leaves the draft editable; Backspace fixes a typo, F7 clears, and Enter on an empty query restores the original same-window labels. | UIA names are read only during explicit search. Plain Latin input finds common accented names, but the editor still accepts 24 ASCII characters and does not implement Unicode/IME typing. No automatic target choice or stored queries. |
 | #18 Scoped scrolling | F6, then select one region and direction. Arrows move in small steps; Page Up/Down and Home/End set larger movements; F4/F5 choose half a vertical viewport. | Continuous scroll and broader native app verification. The extended WPF fixture checks half-page displacement on the selected region; hosted execution is not claimed. |
 | #19 Stable custom labels | Core reserves aliases without label collisions. | Persistent app-scoped identity, editing UI, and uniqueness checks across relaunch; not shipped. |
 | #21 macOS accessibility | Existing macOS pointer and grid are not a semantic provider. | Native foreground AX discovery and fresh selection verification for Intel and ARM. |
 | #20 Vision | No screenshot capture or model is started. | Independent opt-in, on-device-only detection and permission/physical QA. |
-| Semantics UI | Overlay shows Move/Click/Search/Scroll controls; all three Windows Settings hosts explain them only on a feature-capable build. | Screen reader and UIA proof for this exact revision, plus wider accessibility and platform review. |
+| Semantics UI | Overlay shows Move/Click/Search/Scroll controls; all three Windows Settings hosts explain them only on a feature-capable build. GPUI and WinUI show a read-only first-run walkthrough. | Screen reader and UIA proof for this exact revision, plus wider accessibility and platform review. |
 
 Reference: [Homerow's official changelog](https://homerow.app/changelog). Source feature comparison only, not a claim about Clickless or a measured competitor benchmark.
 
@@ -18,3 +18,13 @@ The updated Windows search fixture still ends with one balanced click on the cor
 
 
 For half-page behavior, see [UIA viewport semantics](https://learn.microsoft.com/en-us/dotnet/api/system.windows.automation.scrollpattern.scrollpatterninformation.verticalviewsize) and the [WPF provider implementation](https://source.dot.net/presentationframework/System/Windows/Automation/Peers/ScrollViewerAutomationPeer.cs.html). Clickless sends only one verified vertical ScrollPattern request, keeps the horizontal axis unchanged, rejects unavailable/invalid metrics, and never falls back to wheel or repeats.
+
+
+## First-time keyboard check
+1. In standalone Windows Settings on a semantic-enabled build, find **Semantic navigation** in General, review the read-only walkthrough, choose F8 or F9 and restart. In unsupported builds, the walkthrough is omitted. Opening help itself cannot move or click.
+2. Open a synthetic two-button window, press the selected activation key, and check the overlay starts in Move. F7 with a wrong name leaves editable search and no active badge; Backspace corrects it. Searching with plain Latin keys for the accented button must reveal only that original badge, not the Cyrillic-lookalike decoy.
+3. On the results, Enter explicitly arms Click; selecting the visible target must emit one down/up pair, while typing a hidden label before arming does nothing. The legacy fixture verifies selection/click effects, not a provider's return alone.
+4. With a fresh activation, choose F6 and then a direction before choosing a region label. F4/F5 here select a half page. Esc, focus change, or the existing deadline stop semantic mode and release its key ownership. Continuous scroll is still out of scope.
+5. Repeat at native scale and high contrast with Windows screen reading. The current cloud build verifies the core workflow copy, local overlay rasterization, and compile checks as reported; it does not certify native host layout, reader announcements, full keyboard composition, or an actual physical first-run.
+
+Canonical matching follows the Unicode normalization forms provided by [unicode-normalization](https://github.com/unicode-rs/unicode-normalization). The fallback strips only common combining marks attached to Latin ASCII bases; it does not transliterate other scripts or normalize compatibility glyphs.
