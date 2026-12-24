@@ -1,6 +1,8 @@
 use clickless_core::config::Config;
 use std::env;
 
+mod profile_file;
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod unix_lifecycle;
 
@@ -42,31 +44,98 @@ pub struct StartupPlan {
 /// Resolves the boot config without side effects. Missing file means
 /// defaults; malformed file means paused defaults plus a notice.
 pub fn resolve_startup(config_path: Option<&std::path::Path>) -> StartupPlan {
+    startup_plan(config_path.map_or(Ok(None), |path| {
+        Config::load_from_file(path)
+            .map(Some)
+            .map_err(|err| format!("Config {} ignored: {err}", path.display()))
+    }))
+}
+
+fn platform_defaults() -> Config {
     #[cfg(target_os = "macos")]
-    let defaults = clickless_platform::macos::default_config;
+    {
+        clickless_platform::macos::default_config()
+    }
     #[cfg(not(target_os = "macos"))]
-    let defaults = Config::default;
-    let Some(path) = config_path else {
-        return StartupPlan {
-            config: defaults(),
-            start_paused: false,
-            notice: None,
-        };
-    };
-    match Config::load_from_file(path) {
+    Config::default()
+}
+
+fn read_optional_config(path: &std::path::Path) -> Result<Option<Config>, String> {
+    profile_file::read_optional(path)
+        .map_err(|err| format!("IO error: {}: {err}", path.display()))?
+        .map(|text| {
+            Config::parse(&text)
+                .map_err(|err| format!("Invalid configuration {}: {err}", path.display()))
+        })
+        .transpose()
+}
+
+fn startup_plan(result: Result<Option<Config>, String>) -> StartupPlan {
+    match result {
         Ok(config) => StartupPlan {
-            config,
+            config: config.unwrap_or_else(platform_defaults),
             start_paused: false,
             notice: None,
         },
         Err(err) => StartupPlan {
-            config: defaults(),
+            config: platform_defaults(),
             start_paused: true,
             notice: Some(format!(
-                "Config {} ignored: {err}. Running paused on defaults; the file was left untouched.",
-                path.display()
+                "{err}. Running paused on defaults; no configuration was written."
             )),
         },
+    }
+}
+
+fn default_startup_plan(
+    path: Result<std::path::PathBuf, clickless_core::config::ConfigError>,
+) -> StartupPlan {
+    startup_plan(
+        path.map_err(|e| e.to_string())
+            .and_then(|p| read_optional_config(&p)),
+    )
+}
+
+#[cfg(test)]
+mod default_profile_tests {
+    use super::*;
+    use std::{fs, path::Path};
+
+    #[test]
+    fn no_default_location_pauses_instead_of_arming_pointer() {
+        let plan = default_startup_plan(Err(clickless_core::config::ConfigError::IoError(
+            "profile unavailable".into(),
+        )));
+        assert!(plan.start_paused);
+        assert!(plan.notice.unwrap().contains("profile unavailable"));
+    }
+
+    #[test]
+    fn implicit_first_run_and_unreadable_settings_are_not_the_same() {
+        let root =
+            std::env::temp_dir().join(format!("clickless-default-plan-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let cfg = root.join("clickless.toml");
+        let choose = |p: &Path| default_startup_plan(Ok(p.to_path_buf()));
+        assert!(!choose(&cfg).start_paused);
+        assert!(!cfg.exists());
+        fs::write(&cfg, "[settings]\nhold_ms = 350\n").unwrap();
+        let valid = choose(&cfg);
+        assert!(!valid.start_paused);
+        assert_eq!(valid.config.settings.hold_ms, 350);
+        assert!(choose(&cfg.join("file-is-not-a-directory")).start_paused);
+        #[cfg(unix)]
+        {
+            let link = root.join("dangling");
+            std::os::unix::fs::symlink(root.join("absent"), &link).unwrap();
+            for path in [&link, &link.join("settings.toml")] {
+                let rejected = choose(path);
+                assert!(rejected.start_paused);
+                assert!(rejected.notice.is_some());
+            }
+            assert!(fs::symlink_metadata(link).unwrap().is_symlink());
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -223,26 +292,11 @@ fn parse_launch_options(args: impl IntoIterator<Item = String>) -> Result<Launch
 }
 
 fn check_config_only(path: Option<&std::path::Path>) -> Result<(), String> {
-    let default_path;
-    let is_default = path.is_none();
-    let path = if let Some(path) = path {
-        path
+    if let Some(path) = path {
+        Config::load_from_file(path).map_err(|e| e.to_string())?;
     } else {
-        default_path = clickless_core::config::default_config_path().map_err(|e| e.to_string())?;
-        &default_path
-    };
-    match std::fs::read_to_string(path) {
-        Ok(content) => {
-            Config::parse(&content)
-                .map_err(|e| format!("Invalid configuration {}: {e}", path.display()))?;
-        }
-        Err(error)
-            if is_default
-                && error.kind() == std::io::ErrorKind::NotFound
-                && matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) =>
-            {}
-
-        Err(error) => return Err(format!("IO error: {}: {error}", path.display())),
+        let path = clickless_core::config::default_config_path().map_err(|e| e.to_string())?;
+        read_optional_config(&path)?;
     }
     println!("Configuration valid. Pointer runtime is not started.");
     Ok(())
@@ -313,12 +367,7 @@ fn run_with_mode(gui: bool) -> Result<(), String> {
     } = if let Some(path) = config_path {
         resolve_startup(Some(&path))
     } else {
-        // Saved settings take effect without a flag; a missing file means
-        // defaults, a malformed one boots paused with a notice.
-        match clickless_core::config::default_config_path() {
-            Ok(def) if def.exists() => resolve_startup(Some(&def)),
-            _ => resolve_startup(None),
-        }
+        default_startup_plan(clickless_core::config::default_config_path())
     };
 
     #[cfg(windows)]

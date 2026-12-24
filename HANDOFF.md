@@ -10,3 +10,11 @@ Red: no public release; historical prepublication source differs from draft rebu
 ## Semantic navigation / Homerow parity (draft PR #22)
 
 See [semantic engineering handoff](docs/semantic-engineering-handoff.md) for current code baseline, first three native features, exact CI evidence and unresolved failures, audit inventory, roadmap and help needed. Keep stacked PRs and release gates intact.
+
+## Ticket 028 follow-up: unreadable default profiles
+
+The normal startup path treated any false `Path::exists()` result as first run. A missing profile environment or dangling settings link therefore selected **unpaused** defaults. A broken parent-directory link also made the original `clicklessctl --check-config` exit 0. In a disposable Linux profile the rebuilt old CLI (0cfdcb2b) exited 0; the new CLI exited 1 on the identical link, preserving it.
+
+Daemon startup now uses the same strict optional read as validation and offline GPUI settings. Only a genuinely absent default config gets the normal first-run behavior. Read/parse/location errors produce a paused startup plan or a visible error in the editor/validator. A valid symlink still resolves normally. No change to global input dispatch, WinGet launch, security policy or the release gate.
+
+Locally: `cargo fmt --all --check`; `cargo test --locked -p clickless --no-default-features --lib --test cli --test startup` (5 library, 5 CLI, 3 startup passed). Executed the real CLI against the broken directory link as above. Native GUI and installed-Windows validation are separate and not claimed. Keep this fix stacked until those acceptance checks run; do not replace the in-flight WinGet evidence for #22.
