@@ -13,7 +13,7 @@ use clickless_core::hints::presentation::{
     status_frame, unicode_entry_frame,
 };
 use clickless_core::hints::scroll::ScrollDirection;
-use clickless_core::hints::search::{MAX_TYPED_QUERY, UnicodeEntry};
+use clickless_core::hints::search::{MAX_TYPED_QUERY, UnicodeEntry, erase_query_word};
 use clickless_core::hints::snapshot::{
     DiscoverySnapshot, PointOrigin, SelectionToken, SemanticRole,
 };
@@ -36,6 +36,7 @@ fn activation_vk(hotkey: SemanticHotkey) -> u32 {
 const ESC: u32 = 0x1b;
 const BACKSPACE: u32 = 0x08;
 const ENTER: u32 = 0x0d;
+const ERASE_WORD: u32 = 0x71; // F2, scoped to the active search editor.
 const UNICODE: u32 = 0x72; // F3, only inside the search editor.
 const HALF_UP: u32 = 0x73; // F4, only in scroll mode.
 const HALF_DOWN: u32 = 0x74; // F5, only in scroll mode.
@@ -54,6 +55,7 @@ enum Intent {
     StartSearch,
     QueryChar(char),
     UnicodeEntry,
+    EraseWord,
     SubmitSearch,
     StartScroll,
     ScrollDirection(ScrollDirection),
@@ -118,10 +120,12 @@ impl Capture {
                 && !self.cancelled
                 && self.query_mode
                 && !self.scroll_mode
-                && self
-                    .queue
-                    .iter()
-                    .all(|intent| matches!(intent, Intent::QueryChar(_) | Intent::Backspace)))
+                && self.queue.iter().all(|intent| {
+                    matches!(
+                        intent,
+                        Intent::QueryChar(_) | Intent::Backspace | Intent::EraseWord
+                    )
+                }))
     }
 
     // An empty/unavailable result is informational, not an input mode.
@@ -200,7 +204,7 @@ impl Capture {
             && (key.vk == self.activation
                 || matches!(key.vk, ESC | BACKSPACE | ENTER | SEARCH | SCROLL)
                 || direction.is_some()
-                || (self.query_mode && key.vk == UNICODE)
+                || (self.query_mode && matches!(key.vk, UNICODE | ERASE_WORD))
                 || if self.query_mode {
                     query_char.is_some()
                 } else {
@@ -233,6 +237,8 @@ impl Capture {
         } else {
             let intent = if key.vk == BACKSPACE {
                 Intent::Backspace
+            } else if key.vk == ERASE_WORD && self.query_mode {
+                Intent::EraseWord
             } else if key.vk == UNICODE && self.query_mode {
                 Intent::UnicodeEntry
             } else if key.vk == SCROLL {
@@ -969,6 +975,9 @@ impl Runtime {
                             session.unicode_entry = Some(UnicodeEntry::default());
                         }
                     }
+                    // The hex editor is not the name editor: F2 clears
+                    // only hex input and can never change the query or submit.
+                    Intent::EraseWord => session.unicode_entry = Some(UnicodeEntry::default()),
                     Intent::QueryChar(ch) => session
                         .unicode_entry
                         .as_mut()
@@ -1001,6 +1010,7 @@ impl Runtime {
             }
             match intent {
                 Intent::QueryChar(ch) if query.chars().count() < MAX_TYPED_QUERY => query.push(ch),
+                Intent::EraseWord => erase_query_word(query),
                 Intent::Backspace => {
                     query.pop();
                 }
@@ -1063,6 +1073,7 @@ impl Runtime {
             | Intent::QueryChar(_)
             | Intent::UnicodeEntry
             | Intent::SubmitSearch
+            | Intent::EraseWord
             | Intent::StartScroll
             | Intent::ScrollDirection(_) => {
                 return Err("Unexpected semantic query intent".into());
@@ -1741,7 +1752,7 @@ mod tests {
         capture.active = true;
         capture.ready = true;
         capture.query_mode = true;
-        for vk in [0x53, BACKSPACE, 0x54] {
+        for vk in [0x53, BACKSPACE, ERASE_WORD, 0x54] {
             assert_eq!(
                 capture.key(key(vk, true, false), true, false, false),
                 Some(true)
@@ -1758,6 +1769,7 @@ mod tests {
             [
                 Intent::QueryChar('s'),
                 Intent::Backspace,
+                Intent::EraseWord,
                 Intent::QueryChar('t')
             ]
         );
@@ -1774,6 +1786,26 @@ mod tests {
             Some(true)
         );
         assert!(capture.owners.is_empty());
+    }
+
+    #[test]
+    fn f2_is_not_taken_from_an_application_or_scroll_mode() {
+        for (active, scroll_mode) in [(false, false), (true, false), (true, true)] {
+            let mut capture = Capture::new(ACTIVATION);
+            capture.active = active;
+            capture.ready = true;
+            capture.scroll_mode = scroll_mode;
+            assert_eq!(
+                capture.key(key(ERASE_WORD, true, false), true, false, false),
+                None
+            );
+            assert_eq!(
+                capture.key(key(ERASE_WORD, false, false), true, false, false),
+                None
+            );
+            assert!(capture.queue.is_empty());
+            assert!(capture.owners.is_empty());
+        }
     }
 
     #[test]

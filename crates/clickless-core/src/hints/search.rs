@@ -81,6 +81,8 @@ pub enum MatchQuality {
     Prefix,
     WordPrefix,
     Substring,
+    OrderedWords,
+    Initials,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,6 +114,59 @@ fn latin_keyboard_fold(text: &str) -> String {
     output
 }
 
+fn name_words(text: &str) -> impl Iterator<Item = &str> + Clone {
+    text.split(|ch: char| !ch.is_alphanumeric() && !is_combining_mark(ch))
+        .filter(|word| !word.is_empty())
+}
+
+/// A typed space marks a new word. Distinct name words must satisfy the
+/// fragments from left to right; a single name word cannot satisfy both.
+fn ordered_words(name: &str, query: &str) -> bool {
+    let mut fragments = query.split_whitespace();
+    let Some(first) = fragments.next() else {
+        return false;
+    };
+    let Some(second) = fragments.next() else {
+        return false;
+    };
+    let mut words = name_words(name);
+    [first, second]
+        .into_iter()
+        .chain(fragments)
+        .all(|fragment| words.any(|word| word.starts_with(fragment)))
+}
+
+/// Consecutive word initials, NOT an arbitrary fuzzy subsequence. Restrict
+/// this shorthand to the physical keyboard alphabet to avoid surprising
+/// cross-script matches. No single-letter expansion.
+fn initials(name: &str, query: &str) -> bool {
+    if query.len() < 2 || !query.bytes().all(|b| b.is_ascii_lowercase()) {
+        return false;
+    }
+    let mut words = name_words(name);
+    let q = query.as_bytes();
+    while let Some(word) = words.next() {
+        if word.as_bytes()[0] == q[0]
+            && words
+                .clone()
+                .map(|w| w.as_bytes()[0])
+                .take(q.len() - 1)
+                .eq(q[1..].iter().copied())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Remove the last query term (and trailing spaces), preserving the space
+/// after any preceding term so the next keystroke starts its replacement.
+pub fn erase_query_word(query: &mut String) {
+    let without_padding = query.trim_end_matches(' ');
+    let new_len = without_padding.rfind(' ').map_or(0, |i| i + 1);
+    query.truncate(new_len);
+}
+
 fn match_quality(name: &str, query: &str) -> Option<MatchQuality> {
     if name == query {
         Some(MatchQuality::Exact)
@@ -124,9 +179,21 @@ fn match_quality(name: &str, query: &str) -> Option<MatchQuality> {
         Some(MatchQuality::WordPrefix)
     } else if name.contains(query) {
         Some(MatchQuality::Substring)
+    } else if ordered_words(name, query) {
+        Some(MatchQuality::OrderedWords)
+    } else if initials(name, query) {
+        Some(MatchQuality::Initials)
     } else {
         None
     }
+}
+
+fn rank_key(folded: bool, quality: MatchQuality) -> (bool, bool, MatchQuality) {
+    (
+        matches!(quality, MatchQuality::OrderedWords | MatchQuality::Initials),
+        folded,
+        quality,
+    )
 }
 
 /// Returns only target IDs and quality, never the input names. Unknown
@@ -156,16 +223,23 @@ pub fn rank(entries: &[(Candidate, &str)], query: &str) -> Result<Vec<SearchMatc
             continue;
         }
         let name = canonical_lower(name.trim());
-        let matched = match_quality(&name, &query).map(|quality| (false, quality));
+        let matched = match_quality(&name, &query).map(|quality| rank_key(false, quality));
         let fallback = || {
             (allow_fallback && !name.is_ascii())
                 .then(|| latin_keyboard_fold(&name))
                 .and_then(|folded| match_quality(&folded, &query))
-                .map(|quality| (true, quality))
+                .map(|quality| rank_key(true, quality))
         };
-        if let Some((folded, quality)) = matched.or_else(fallback) {
+        // No accent-folding pass can outrank an ordinary direct match.
+        // For shorthand, a folded literal can still be a better result.
+        let best = match matched {
+            Some(direct @ (false, _, _)) => Some(direct),
+            Some(shorthand) => Some(fallback().map_or(shorthand, |key| key.min(shorthand))),
+            None => fallback(),
+        };
+        if let Some(key @ (_, _, quality)) = best {
             matches.push((
-                folded,
+                key,
                 SearchMatch {
                     target_id: candidate.target.id,
                     quality,
@@ -173,7 +247,7 @@ pub fn rank(entries: &[(Candidate, &str)], query: &str) -> Result<Vec<SearchMatc
             ));
         }
     }
-    matches.sort_unstable_by_key(|(folded, m)| (*folded, m.quality, m.target_id));
+    matches.sort_unstable_by_key(|(key, m)| (*key, m.target_id));
     Ok(matches.into_iter().map(|(_, matched)| matched).collect())
 }
 
@@ -320,6 +394,133 @@ mod tests {
         assert!(rank(&[(c, "Strasse")], "Stra\u{df}e").unwrap().is_empty());
         assert_eq!(latin_keyboard_fold("a\u{fe0f}"), "a\u{fe0f}");
         assert_eq!(latin_keyboard_fold("\u{430}\u{301}"), "\u{430}\u{301}");
+    }
+
+    #[test]
+    fn ordered_word_fragments_and_initials_only_filter_candidates() {
+        let button = |id| candidate(id, SemanticRole::Button, false);
+        let entries = [
+            (button(1), "Open workspace settings"),
+            (button(2), "Settings for workspace"),
+            (button(3), "Workspace-setting defaults"),
+            (button(4), "WS"),
+            (button(5), "Common WSDL"),
+            (button(6), "Workspaces"),
+            (button(7), "Save as"),
+            (button(8), "Save all as"),
+        ];
+        let ids = |q| {
+            rank(&entries, q)
+                .unwrap()
+                .into_iter()
+                .map(|m| m.target_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids("wor set"), [1, 3]);
+        assert_eq!(ids("ws"), [4, 5, 1, 3]);
+        assert_eq!(ids("set wor"), [2]);
+        assert_eq!(ids("sav  as"), [7, 8]);
+        assert!(ids("wor wor").is_empty()); // cannot reuse a word
+        assert!(ids("wd").is_empty()); // no arbitrary subsequences
+        assert!(ids("wsa").is_empty()); // no nonadjacent initial jumps
+    }
+
+    #[test]
+    fn abbreviation_keeps_the_name_and_script_boundaries() {
+        let entries = [
+            (
+                candidate(9, SemanticRole::Button, true),
+                "Edit résumé title",
+            ),
+            (candidate(8, SemanticRole::Edit, false), "Edit résumé title"),
+            (
+                candidate(7, SemanticRole::Button, false),
+                "Edit résumé title",
+            ),
+            (
+                candidate(1, SemanticRole::Button, false),
+                "Edit rеsume title",
+            ), // Cyrillic е
+            (
+                candidate(6, SemanticRole::Button, false),
+                "Edit\nresume title",
+            ),
+        ];
+        let ids = rank(&entries, "re ti")
+            .unwrap()
+            .into_iter()
+            .map(|m| m.target_id)
+            .collect::<Vec<_>>();
+        assert_eq!(ids, [7]);
+        let same = candidate(1, SemanticRole::Button, false);
+        assert_eq!(
+            rank(&[(same, "Open tab"), (same, "Open top")], "ot"),
+            Err(SearchError::DuplicateTarget)
+        );
+    }
+
+    #[test]
+    fn accent_folded_literals_precede_shortcuts() {
+        let entries = [
+            (candidate(1, SemanticRole::Button, false), "Two steps"),
+            (candidate(9, SemanticRole::Button, false), "Tś"),
+        ];
+        let hits = rank(&entries, "ts").unwrap();
+        assert_eq!(
+            hits,
+            [
+                SearchMatch {
+                    target_id: 9,
+                    quality: MatchQuality::Exact
+                },
+                SearchMatch {
+                    target_id: 1,
+                    quality: MatchQuality::Initials
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn word_correction_preserves_unicode_and_never_submits() {
+        for (source, result) in [
+            ("", ""),
+            ("  ", ""),
+            ("word", ""),
+            ("wor wrong  ", "wor "),
+            ("re\u{301}  名", "re\u{301}  "),
+        ] {
+            let mut draft = source.to_string();
+            erase_query_word(&mut draft);
+            assert_eq!(draft, result);
+        }
+    }
+
+    #[test]
+    fn abbreviations_respect_existing_bounds_and_deterministic_order() {
+        let mut entries: Vec<_> = (1..=MAX_TARGETS)
+            .rev()
+            .map(|id| {
+                (
+                    candidate(id as u64, SemanticRole::Button, false),
+                    "Open file dialog",
+                )
+            })
+            .collect();
+        let hits = rank(&entries, "of").unwrap();
+        assert_eq!(hits.len(), MAX_TARGETS);
+        assert!(hits.iter().all(|m| m.quality == MatchQuality::Initials));
+        assert!(
+            hits.windows(2)
+                .all(|pair| pair[0].target_id < pair[1].target_id)
+        );
+        assert!(rank(&entries, "od").unwrap().is_empty()); // not adjacent initials
+        assert_eq!(rank(&entries, "op di").unwrap().len(), MAX_TARGETS); // explicitly spaced skips words
+        entries.push((
+            candidate(1000, SemanticRole::Button, false),
+            "Open file dialog",
+        ));
+        assert_eq!(rank(&entries, "of"), Err(SearchError::TooMany));
     }
 
     #[test]

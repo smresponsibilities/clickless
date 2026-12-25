@@ -332,6 +332,32 @@ try {
         }
         Assert-Cursor $start.X $start.Y
 
+        # F7 on results edits; F7 again clears. Enter an ordered fragment
+        # query, replace only the incorrect word using F2, then submit. A
+        # second independent query uses consecutive initials. Neither
+        # returning a single result nor editing it is permission to move.
+        foreach ($probe in @(
+            @{ Sequence = @(0x76, 0x76, 0x54, 0x45, 0x20, 0x5a, 0x71, 0x54, 0x41) }
+            @{ Sequence = @(0x76, 0x76, 0x54, 0x54) }
+        )) {
+            foreach ($vk in $probe.Sequence) {
+                [SemanticOracle]::Key($form.Handle, [byte]$vk, $nonce)
+                Pump 65
+            }
+            if (Has-Label) { throw 'Editing an abbreviation exposed an actionable badge' }
+            [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
+            Until 'abbreviation reveals only its matching native button' 2000 {
+                if (-not (Has-Label)) { return $false }
+                $image = Capture-Fixture
+                try { return (-not (Test-BadgePanel $image $other)) }
+                finally { $image.Dispose() }
+            }
+            Assert-Cursor $start.X $start.Y
+            if ($button.ClickCount -ne 0 -or $other.ClickCount -ne 0) {
+                throw 'Abbreviated search automatically invoked its result'
+            }
+        }
+
         [SemanticOracle]::Key($form.Handle, 0x53, $nonce)
         Pump 150
         Assert-Cursor $start.X $start.Y
@@ -364,6 +390,8 @@ try {
             search_matched_accented_native_name = $true
             search_omitted_cross_script_lookalike = $true
             search_filtered_native_name = $true
+            ordered_word_search_corrected_with_f2 = $true
+            initials_filtered_without_moving_or_clicking = $true
             hidden_label_no_action = $true
             target_clicks = $button.ClickCount
             target_down = $button.MouseDownCount

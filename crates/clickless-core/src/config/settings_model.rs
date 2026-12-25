@@ -102,8 +102,8 @@ pub fn semantic_quick_start(
 ) -> Option<&'static [(&'static str, &'static str)]> {
     (windows && feature).then_some(&[
         ("1. Turn on hints", "Quit Clickless. In standalone Settings, choose F8 or F9, save, then restart. Off stays off."),
-        ("2. Find a control", "Press your chosen key. Type a visible label to move only, or press F7, type a name, then Enter. Plain letters match common accents."),
-        ("3. Correct or stop", "No matches? Edit with Backspace, or press F7 to clear. Enter on an empty search shows all labels. Esc closes without acting."),
+        ("2. Find a control", "Press your chosen key. Type a visible label to move only, or press F7, type a name, then Enter. Try “wor set” or “ws” for Workspace Settings. Plain letters match common accents."),
+        ("3. Correct or stop", "No matches? Backspace edits a letter, F2 erases a word, and F7 clears the query. Enter on an empty search shows all labels. Esc closes without acting."),
         ("4. Click or scroll", "When labels are visible, Enter arms Click. To scroll, press F6, choose a direction, then type the region label. F4/F5 scroll half a page in Scroll mode."),
     ])
 }

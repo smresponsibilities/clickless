@@ -65,3 +65,9 @@ See [current engineering handoff](semantic-engineering-handoff.md) for exact bra
 ## Expanded audit and implementation package
 
 Read [execution playbook](semantic-execution-playbook.md), [acceptance matrix](semantic-acceptance-matrix.md) and [research register](semantic-research-register.md) before next implementation. Latest native baseline/Edge pass on 28edd013 is narrower than earlier certification because upstream workflow merge removed mandatory gates. Windows Clippy failure confirmed; restore gates and fix lint first. Full status in [handoff](semantic-engineering-handoff.md).
+
+### F7: find controls without typing their whole names
+
+In the Windows hint session, press **F7** and type `wor set` or `ws` for **Workspace Settings**. Space-separated fragments match the beginnings of different words in order; they can skip an intervening word. Initials must match consecutive words, so `ws` is not a shortcut for **Workspace and Settings**. Literal matches remain preferred. This is a filter, not a command: even a single result still requires its visible hint label before the pointer can move.
+
+**F2** erases the last word in the search editor. **Backspace** erases a character, **F7** clears the query, and **Esc** exits. F2 in the F3 Unicode entry clears only its hex digits. F2 is not taken from the foreground app outside a search editor. Nothing is stored; password, text-entry, and document names are still excluded before ranking. Native evidence comes from the Windows parity job, not from Linux unit tests.

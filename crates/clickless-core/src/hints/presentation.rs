@@ -281,15 +281,15 @@ pub fn search_frame(
     let title = if panel == SearchPanel::NoMatches {
         "no matches"
     } else {
-        "search by name / accents optional"
+        "search by name / words or initials"
     };
     let help = if query.trim().is_empty() {
         "enter shows all / f3 unicode / esc"
     } else {
-        "enter finds / f3 unicode / f7 clear / esc"
+        "enter finds / f2 undo word / f3 unicode / esc"
     };
     let preview = if query.is_empty() {
-        "type a name".into()
+        "type a name, e.g. open tab or ot".into()
     } else {
         query_preview(query)
     };
