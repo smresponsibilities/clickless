@@ -36,3 +36,7 @@ Red: Tab/arrow traversal wrapped inside the current page, requiring a separate p
 ## Native mixed-DPI acceptance lane (#43)
 
 Red: the ordinary one-monitor WinForms oracle could not certify the same foreground HWND crossing displays with genuinely different DPI. The opt-in fixture requires two distinct usable monitor handles and different native DPI on the same process-owned HWND, then checks two fresh exact moves, stale-badge rejection after the transition, and foreground loss to an owned synthetic decoy. No new product input logic, display changes, launch permissions, or hosted jobs. Native execution requires a disposable mixed-DPI Windows desktop; a missing or not-run receipt is not a pass. Run the independent receipt reader against the exact clean-source and executable hashes when that desktop is available.
+
+## Bounded F7 undo and redo (#43)
+
+Red: F7 could edit a typo but did not support undoing a correction or redoing it after a no-match retry. F4/F5 now restore a bounded local text-and-caret history only while editing a query. Existing armed click and scroll shortcuts outside the editor, action verification, and separate Enter submission remain in place. Five core regressions cover grapheme caret, no-op/branching behavior, the 16-edit cap, Unicode insertion, and unchanged search eligibility. The native WinForms test also distinguishes an undo-restored non-match from a redo-restored match after separate full submits. Run the exact-head native case when an isolated Windows desktop is available.

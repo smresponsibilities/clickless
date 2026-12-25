@@ -661,6 +661,29 @@ label = "g"
         if (-not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id) -or (Has-Label)) {
             throw 'Rapid typo correction closed search or exposed an actionable badge'
         }
+        # Undo both repairs to restore "tesx". Only a later Enter may submit it.
+        $retryBeforeUndo = @(Select-String -LiteralPath $readyLog -SimpleMatch 'semantic fixture: search retry presented').Count
+        [SemanticOracle]::Key($form.Handle, 0x73, $nonce)
+        [SemanticOracle]::Key($form.Handle, 0x73, $nonce)
+        Pump 100
+        if (-not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id) -or (Has-Label)) {
+            throw 'Undo exposed a result before explicit submit'
+        }
+        Assert-Cursor $start.X $start.Y
+        [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
+        Until 'undo restored the original non-matching draft' 2000 {
+            [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id) -and
+                (@(Select-String -LiteralPath $readyLog -SimpleMatch 'semantic fixture: search retry presented').Count -gt $retryBeforeUndo)
+        }
+        if (Has-Label) { throw 'Undo-restored no-match draft exposed a badge' }
+        Save-Fixture 'parity-search-after-undo.png'
+        # Redo survives a no-match submission, but cannot itself run a query.
+        [SemanticOracle]::Key($form.Handle, 0x74, $nonce)
+        [SemanticOracle]::Key($form.Handle, 0x74, $nonce)
+        Pump 100
+        if (-not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id) -or (Has-Label)) {
+            throw 'Redo exposed a result before explicit submit'
+        }
         Assert-Cursor $start.X $start.Y
         [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
         Until 'only the matching native name remains' 2000 {
@@ -1035,6 +1058,7 @@ label = "g"
             ordinary_key_typed_after_focus = $true
             typo_corrected_without_reactivation = $true
             rapid_edits_remained_non_invoking_before_submit = $true
+            undo_redo_changed_only_the_draft_until_explicit_submit = $true
             no_match_had_no_actionable_badges_or_clicks = $true
             unicode_insert_left_no_actionable_badges_or_clicks = $true
             explicit_unicode_query_matched_accented_native_name = $true

@@ -356,6 +356,8 @@ impl Capture {
                 HOME => Some(QueryEdit::Start),
                 END => Some(QueryEdit::End),
                 DELETE => Some(QueryEdit::Delete),
+                F4 => Some(QueryEdit::Undo),
+                F5 => Some(QueryEdit::Redo),
                 _ => None,
             }
         } else {
@@ -2769,13 +2771,23 @@ mod tests {
 
     #[test]
     fn alternate_keys_arm_only_hints_and_keep_half_page_in_scroll() {
-        for (vk, button, direction) in [
-            (F4, Button::Right, ScrollDirection::HalfPageUp),
-            (F5, Button::Middle, ScrollDirection::HalfPageDown),
+        for (vk, button, direction, edit) in [
+            (
+                F4,
+                Button::Right,
+                ScrollDirection::HalfPageUp,
+                QueryEdit::Undo,
+            ),
+            (
+                F5,
+                Button::Middle,
+                ScrollDirection::HalfPageDown,
+                QueryEdit::Redo,
+            ),
         ] {
             for (active, query, scroll, expected) in [
                 (false, false, false, None),
-                (true, true, false, None),
+                (true, true, false, Some(Intent::EditQuery(edit))),
                 (true, false, true, Some(Intent::ScrollDirection(direction))),
                 (true, false, false, Some(Intent::ToggleClick(button))),
             ] {
@@ -2883,6 +2895,8 @@ mod tests {
             (HOME, QueryEdit::Start),
             (END, QueryEdit::End),
             (DELETE, QueryEdit::Delete),
+            (F4, QueryEdit::Undo),
+            (F5, QueryEdit::Redo),
         ] {
             for down in [true, true, false] {
                 assert_eq!(
@@ -2892,7 +2906,7 @@ mod tests {
             }
             assert_eq!(editor.queue.back(), Some(&Intent::EditQuery(expected)));
         }
-        assert_eq!(editor.queue.len(), 5);
+        assert_eq!(editor.queue.len(), 7);
         assert!(editor.owners.is_empty());
         assert!(editor.pending_matches_presentation(true));
         editor.queue.push_back(Intent::SubmitSearch);
@@ -2905,6 +2919,8 @@ mod tests {
             (END, ScrollDirection::Bottom),
             (LEFT, ScrollDirection::Left),
             (RIGHT, ScrollDirection::Right),
+            (F4, ScrollDirection::HalfPageUp),
+            (F5, ScrollDirection::HalfPageDown),
         ] {
             let mut scroll = Capture::new(ACTIVATION);
             scroll.active = true;
@@ -2916,12 +2932,11 @@ mod tests {
                 Some(Intent::ScrollDirection(direction))
             );
         }
-        let mut passive = Capture::new(ACTIVATION);
-        assert_eq!(
-            passive.key(key(DELETE, true, false), true, true, false),
-            None
-        );
-        assert!(passive.queue.is_empty());
+        for vk in [DELETE, F4, F5] {
+            let mut passive = Capture::new(ACTIVATION);
+            assert_eq!(passive.key(key(vk, true, false), true, true, false), None);
+            assert!(passive.queue.is_empty());
+        }
     }
 
     #[test]

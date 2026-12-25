@@ -3,7 +3,7 @@
 //! protection status before reading names from a provider.
 use super::MAX_TARGETS;
 use super::snapshot::Candidate;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -12,6 +12,7 @@ pub const MAX_QUERY_BYTES: usize = 128;
 
 pub const MAX_TYPED_QUERY: usize = 24;
 const MAX_HEX_DIGITS: usize = 6;
+const MAX_QUERY_HISTORY: usize = 16;
 
 /// A ranked result view, never an authorization to select or move.
 pub const SEARCH_PAGE_SIZE: usize = 12;
@@ -119,6 +120,13 @@ pub enum QueryEdit {
     Start,
     End,
     Delete,
+    Undo,
+    Redo,
+}
+
+struct QueryCheckpoint {
+    text: String,
+    caret: usize,
 }
 
 /// Ephemeral, bounded query text. The byte caret is always on a whole
@@ -127,6 +135,10 @@ pub enum QueryEdit {
 pub struct QueryDraft {
     text: String,
     caret: usize,
+    // The combined stacks have at most MAX_QUERY_HISTORY checkpoints.
+    // They belong only to this explicit search draft, not to a provider.
+    undo: VecDeque<QueryCheckpoint>,
+    redo: Vec<QueryCheckpoint>,
 }
 
 impl QueryDraft {
@@ -158,10 +170,29 @@ impl QueryDraft {
             .unwrap_or(self.text.len())
     }
 
+    fn remember_edit(&mut self) {
+        if self.undo.len() == MAX_QUERY_HISTORY {
+            self.undo.pop_front();
+        }
+        self.undo.push_back(QueryCheckpoint {
+            text: self.text.clone(),
+            caret: self.caret,
+        });
+        self.redo.clear();
+    }
+
+    fn restore(&mut self, old: QueryCheckpoint) -> QueryCheckpoint {
+        QueryCheckpoint {
+            text: std::mem::replace(&mut self.text, old.text),
+            caret: std::mem::replace(&mut self.caret, old.caret),
+        }
+    }
+
     pub fn insert(&mut self, ch: char) -> bool {
         if !is_query_character(ch) || self.text.chars().count() >= MAX_TYPED_QUERY {
             return false;
         }
+        self.remember_edit();
         self.text.insert(self.caret, ch);
         let next = self.caret + ch.len_utf8();
         let caret = self
@@ -173,6 +204,10 @@ impl QueryDraft {
     }
 
     fn erase_range(&mut self, start: usize, end: usize) {
+        if start == end {
+            return;
+        }
+        self.remember_edit();
         self.text.replace_range(start..end, "");
         let caret = self
             .positions()
@@ -192,16 +227,25 @@ impl QueryDraft {
     }
 
     pub fn edit(&mut self, op: QueryEdit) {
-        self.caret = match op {
-            QueryEdit::Left => self.left(),
-            QueryEdit::Right => self.right(),
-            QueryEdit::Start => 0,
-            QueryEdit::End => self.text.len(),
-            QueryEdit::Delete => {
-                self.erase_range(self.caret, self.right());
-                self.caret
+        match op {
+            QueryEdit::Left => self.caret = self.left(),
+            QueryEdit::Right => self.caret = self.right(),
+            QueryEdit::Start => self.caret = 0,
+            QueryEdit::End => self.caret = self.text.len(),
+            QueryEdit::Delete => self.erase_range(self.caret, self.right()),
+            QueryEdit::Undo => {
+                if let Some(previous) = self.undo.pop_back() {
+                    let current = self.restore(previous);
+                    self.redo.push(current);
+                }
             }
-        };
+            QueryEdit::Redo => {
+                if let Some(restored) = self.redo.pop() {
+                    let current = self.restore(restored);
+                    self.undo.push_back(current);
+                }
+            }
+        }
     }
 }
 
@@ -469,6 +513,81 @@ mod tests {
     }
 
     #[test]
+    fn undo_and_redo_restore_text_and_the_exact_grapheme_caret() {
+        use QueryEdit::*;
+        let mut d = draft("a\u{301}b");
+        d.edit(Start);
+        d.edit(Right);
+        assert!(d.insert('x'));
+        d.edit(Left);
+        d.edit(Delete);
+        assert_eq!(d.around_caret(), ("a\u{301}", "b"));
+        d.edit(Undo);
+        assert_eq!(d.around_caret(), ("a\u{301}", "xb"));
+        d.edit(Redo);
+        assert_eq!(d.around_caret(), ("a\u{301}", "b"));
+    }
+
+    #[test]
+    fn no_op_edit_keeps_redo_but_a_new_text_change_branches_history() {
+        use QueryEdit::*;
+        let mut d = draft("one two");
+        d.erase_word();
+        assert_eq!(d.as_str(), "one ");
+        d.edit(Undo);
+        d.edit(End);
+        d.edit(Delete);
+        assert!(!d.insert('\u{202e}'));
+        d.edit(Redo);
+        assert_eq!(d.as_str(), "one ");
+        d.edit(Undo);
+        assert!(d.insert('x'));
+        d.edit(Redo);
+        assert_eq!(d.as_str(), "one twox");
+    }
+
+    #[test]
+    fn query_history_caps_old_edits_without_losing_the_latest_redo() {
+        use QueryEdit::*;
+        let mut d = QueryDraft::default();
+        for _ in 0..MAX_QUERY_HISTORY * 3 {
+            assert!(d.insert('a'));
+            d.backspace();
+        }
+        assert_eq!(d.undo.len(), MAX_QUERY_HISTORY);
+        for _ in 0..MAX_QUERY_HISTORY {
+            d.edit(Undo);
+        }
+        assert_eq!(d.redo.len(), MAX_QUERY_HISTORY);
+        let before = d.as_str().to_owned();
+        d.edit(Undo);
+        assert_eq!(d.as_str(), before);
+        for _ in 0..MAX_QUERY_HISTORY {
+            d.edit(Redo);
+        }
+        assert!(d.as_str().is_empty());
+        assert!(d.redo.is_empty());
+        assert_eq!(d.undo.len(), MAX_QUERY_HISTORY);
+    }
+
+    #[test]
+    fn accepting_a_hex_scalar_is_one_undoable_edit() {
+        use QueryEdit::*;
+        let mut d = draft("ab");
+        d.edit(Left);
+        let mut entry = UnicodeEntry::default();
+        for ch in "e9".chars() {
+            entry.push(ch);
+        }
+        assert!(entry.insert_at_caret(&mut d));
+        assert_eq!(d.around_caret(), ("aé", "b"));
+        d.edit(Undo);
+        assert_eq!(d.around_caret(), ("a", "b"));
+        d.edit(Redo);
+        assert_eq!(d.around_caret(), ("aé", "b"));
+    }
+
+    #[test]
     fn ranked_navigation_walks_visible_edges_of_the_whole_query() {
         let ranked: Vec<_> = (1..=27).collect();
         let first = SearchPage::default();
@@ -710,6 +829,32 @@ mod tests {
             role,
             is_password: protected,
         }
+    }
+
+    #[test]
+    fn undo_and_redo_keep_the_search_filters_for_protected_and_cross_script_names() {
+        use QueryEdit::*;
+        let entries = [
+            (candidate(1, SemanticRole::Button, false), "Tést target"),
+            (candidate(2, SemanticRole::Button, false), "Tеst decoy"),
+            (candidate(3, SemanticRole::Edit, false), "tesx"),
+            (candidate(4, SemanticRole::Button, true), "test"),
+        ];
+        let mut query = draft("tesx");
+        query.backspace();
+        assert!(query.insert('t'));
+        for step in [Undo, Undo] {
+            query.edit(step);
+        }
+        assert_eq!(query.as_str(), "tesx");
+        assert!(rank(&entries, query.as_str()).unwrap().is_empty());
+        for step in [Redo, Redo] {
+            query.edit(step);
+        }
+        assert_eq!(query.as_str(), "test");
+        let result = rank(&entries, query.as_str()).unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].target_id, 1);
     }
 
     #[test]

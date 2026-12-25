@@ -550,16 +550,16 @@ pub fn search_edit_frame(
         return search_rows(monitors, "searching / esc", None);
     }
     let title = if panel == SearchPanel::UnsupportedKey {
-        "no direct letter / f3 unicode"
+        "no direct letter / f3 unicode / esc"
     } else if panel == SearchPanel::NoMatches {
-        "no matches"
+        "no matches / esc"
     } else {
-        "search / left right home end del"
+        "search / left right home end del / esc"
     };
     let help = if draft.as_str().trim().is_empty() {
-        "enter shows all / f3 unicode / esc"
+        "enter shows all / f4 undo f5 redo / f3 unicode"
     } else {
-        "enter finds / f2 undo word / f3 unicode / esc"
+        "enter finds / f4 undo f5 redo / f2 word f3 unicode"
     };
     let preview = if draft.as_str().is_empty() {
         "| try open tab or ot".into()
@@ -814,6 +814,14 @@ mod tests {
         draft.edit(Right);
         let frame = search_edit_frame(&[monitor], &draft, SearchPanel::Edit).unwrap();
         assert_eq!(frame.frame().cells[1].label, "t|est target");
+        assert!(frame.frame().cells[2].label.contains("f4 undo f5 redo"));
+        assert!(
+            frame
+                .frame()
+                .cells
+                .iter()
+                .all(|cell| cell.label.len() * 6 + 4 <= 320)
+        );
         assert!(!frame.directly_visible(1));
         assert!(crate::backend::overlay::glyph_rows('|').is_some());
         crate::backend::overlay::render_frame(frame.frame()).unwrap();
