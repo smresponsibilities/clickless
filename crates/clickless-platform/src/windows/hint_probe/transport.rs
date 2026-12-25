@@ -8,8 +8,8 @@ use clickless_core::hints::alias_book::{AliasPreview, MAX_RULES, ResolvedLabels}
 use clickless_core::hints::search::SearchAnswer;
 use clickless_core::hints::snapshot::{DiscoverySnapshot, SelectionToken};
 use clickless_core::hints::wire::payload::{
-    decode_search_answer, decode_snapshot, decode_token, encode_search_answer, encode_snapshot,
-    encode_token,
+    SelectionSource, decode_search_answer, decode_snapshot, decode_token, decode_verification,
+    encode_search_answer, encode_snapshot, encode_token, encode_verification,
 };
 use clickless_core::hints::wire::{HEADER_LEN, Header, Kind};
 use std::time::{Duration, Instant};
@@ -191,7 +191,7 @@ pub fn worker_entry() -> Option<Result<(), String>> {
                     let generation = u64::from_le_bytes(generation.try_into().unwrap());
                     let query =
                         std::str::from_utf8(query).map_err(|_| "Invalid semantic search")?;
-                    let session = provider.as_ref().ok_or("Provider unavailable")?;
+                    let session = provider.as_mut().ok_or("Provider unavailable")?;
                     let answer = session.search(request.epoch, generation, query)?;
                     encode_search_answer(answer).map_err(|_| "Invalid semantic search reply".into())
                 })(),
@@ -214,25 +214,30 @@ pub fn worker_entry() -> Option<Result<(), String>> {
                     let (tick, token_bytes) =
                         payload.split_at_checked(8).ok_or("Invalid focus request")?;
                     let deadline = u64::from_le_bytes(tick.try_into().unwrap());
-                    let token = decode_token(token_bytes).map_err(|_| "Invalid focus token")?;
+                    let (token, source) =
+                        decode_verification(token_bytes).map_err(|_| "Invalid focus token")?;
                     if token.worker_epoch != request.epoch {
                         return Err("Stale worker epoch".into());
                     }
                     let session = provider.as_mut().ok_or("Provider unavailable")?;
-                    Ok(encode_token(session.focus(token, deadline)?))
+                    Ok(encode_verification(
+                        session.focus(token, source, deadline)?,
+                        source,
+                    ))
                 })(),
                 Kind::Verify | Kind::PrepareClick => (|| {
-                    let token = decode_token(&payload).map_err(|_| "Invalid verification token")?;
+                    let (token, source) =
+                        decode_verification(&payload).map_err(|_| "Invalid verification token")?;
                     if token.worker_epoch != request.epoch {
                         return Err("Stale worker epoch".into());
                     }
                     let session = provider.as_mut().ok_or("Provider unavailable")?;
                     let verified = if request.kind == Kind::PrepareClick {
-                        session.prepare_click(token)?
+                        session.prepare_click(token, source)?
                     } else {
-                        session.verify(token)?
+                        session.verify(token, source)?
                     };
-                    Ok(encode_token(verified))
+                    Ok(encode_verification(verified, source))
                 })(),
                 _ => return Err("Unexpected worker message".into()),
             };
@@ -245,7 +250,7 @@ pub fn worker_entry() -> Option<Result<(), String>> {
                     // The wire payload stays a text-free allowlist code; record the
                     // full local reason here so CI evidence keeps the diagnostic.
                     crate::gui_error::log_event(&format!("worker request rejected: {reason}"));
-                    (Kind::Error, failure::encode(&reason).to_vec())
+                    (Kind::Error, failure::encode(&reason))
                 }
             };
             let reply = Header::new(kind, request.epoch, request.request, bytes.len())
@@ -479,6 +484,7 @@ impl Worker {
     pub fn focus(
         &mut self,
         token: SelectionToken,
+        source: SelectionSource,
         until: Instant,
     ) -> Result<SelectionToken, String> {
         use windows_sys::Win32::System::SystemInformation::GetTickCount64;
@@ -491,13 +497,13 @@ impl Worker {
         }
         let deadline = unsafe { GetTickCount64() }.saturating_add(remaining);
         let mut payload = deadline.to_le_bytes().to_vec();
-        payload.extend_from_slice(&encode_token(token));
+        payload.extend_from_slice(&encode_verification(token, source));
         self.transact(Kind::Focus, &payload, until, |bytes| {
-            let receipt = decode_token(bytes).map_err(|_| "Invalid native focus receipt")?;
-            if receipt != token {
+            let receipt = decode_verification(bytes).map_err(|_| "Invalid native focus receipt")?;
+            if receipt != (token, source) {
                 return Err("Stale native focus receipt".into());
             }
-            Ok(receipt)
+            Ok(receipt.0)
         })
     }
 
@@ -549,31 +555,35 @@ impl Worker {
     pub fn prepare_click(
         &mut self,
         token: SelectionToken,
+        source: SelectionSource,
         until: Instant,
     ) -> Result<SelectionToken, String> {
-        self.verify_kind(Kind::PrepareClick, token, until)
+        self.verify_kind(Kind::PrepareClick, token, source, until)
     }
 
     pub fn verify(
         &mut self,
         token: SelectionToken,
+        source: SelectionSource,
         until: Instant,
     ) -> Result<SelectionToken, String> {
-        self.verify_kind(Kind::Verify, token, until)
+        self.verify_kind(Kind::Verify, token, source, until)
     }
 
     fn verify_kind(
         &mut self,
         kind: Kind,
         token: SelectionToken,
+        source: SelectionSource,
         until: Instant,
     ) -> Result<SelectionToken, String> {
-        self.transact(kind, &encode_token(token), until, |bytes| {
-            let observed = decode_token(bytes).map_err(|_| "Invalid verification payload")?;
-            if observed != token {
+        self.transact(kind, &encode_verification(token, source), until, |bytes| {
+            let observed =
+                decode_verification(bytes).map_err(|_| "Invalid verification payload")?;
+            if observed != (token, source) {
                 return Err("Stale verification reply".into());
             }
-            Ok(observed)
+            Ok(observed.0)
         })
     }
 

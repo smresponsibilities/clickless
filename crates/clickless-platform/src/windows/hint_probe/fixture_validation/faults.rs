@@ -343,7 +343,11 @@ pub fn dense_and_moved_controls(executable: &Path) -> Result<(), String> {
         if moved != (x + 80, y) {
             return Err("Fixture did not move by expected distance".into());
         }
-        match worker.verify(token, until()) {
+        match worker.verify(
+            token,
+            clickless_core::hints::wire::payload::SelectionSource::Labels,
+            until(),
+        ) {
             Err(error)
                 if error == "Native element geometry, identity or visibility changed"
                     || error == "Native element changed" => {}

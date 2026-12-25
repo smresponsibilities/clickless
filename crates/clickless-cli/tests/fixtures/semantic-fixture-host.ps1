@@ -239,6 +239,7 @@ public sealed class SemanticFixtureHost : IDisposable {
             owner.OnUi(delegate { if (!button.Focus()) throw new InvalidOperationException("Cannot focus the fixture decoy"); });
         }
         public Point PointToScreen(Point point) { return ToScreen(handle, point); }
+        public void SetName(string title) { owner.OnUi(delegate { button.Text = title; }); }
         public void SetBounds(int x, int y, int width, int height) {
             owner.OnUi(delegate {
                 button.SetBounds(x, y, width, height);

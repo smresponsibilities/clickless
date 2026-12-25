@@ -41,6 +41,9 @@ fn activation_vk(hotkey: SemanticHotkey) -> u32 {
         SemanticHotkey::F9 => 0x78,
     }
 }
+use clickless_core::hints::search_witness::NAME_CHANGED;
+use clickless_core::hints::wire::payload::SelectionSource;
+
 const ESC: u32 = 0x1b;
 const BACKSPACE: u32 = 0x08;
 const ENTER: u32 = 0x0d;
@@ -502,6 +505,7 @@ struct WarmWorker {
 
 struct Verify {
     token: SelectionToken,
+    source: SelectionSource,
     until: Instant,
 }
 
@@ -713,6 +717,16 @@ struct Session {
     scroll_mode: bool,
     scroll_direction: Option<ScrollDirection>,
     completed_scroll_steps: u8,
+}
+
+impl Session {
+    fn selection_source(&self) -> SelectionSource {
+        if self.submitted_query.is_some() {
+            SelectionSource::Search
+        } else {
+            SelectionSource::Labels
+        }
+    }
 }
 
 pub(super) struct Runtime {
@@ -1068,19 +1082,20 @@ impl Runtime {
                             }
                         }
                         Command::PrepareClick(verify) => {
-                            let result = worker.prepare_click(verify.token, verify.until);
+                            let result =
+                                worker.prepare_click(verify.token, verify.source, verify.until);
                             let failed = result.is_err();
                             if reply_tx.send(Reply::ClickPrepared(result)).is_err() || failed {
                                 break;
                             }
                         }
                         Command::Focus(verify) => {
-                            let result = worker.focus(verify.token, verify.until);
+                            let result = worker.focus(verify.token, verify.source, verify.until);
                             let _ = reply_tx.send(Reply::Focused(result));
                             break;
                         }
                         Command::Verify(verify) => {
-                            let result = worker.verify(verify.token, verify.until);
+                            let result = worker.verify(verify.token, verify.source, verify.until);
                             let _ = reply_tx.send(Reply::Verified(result));
                             break;
                         }
@@ -1703,9 +1718,14 @@ impl Runtime {
                     }
                 } else {
                     session.selected_action = Some(session.action);
+                    let verify = Verify {
+                        token,
+                        until,
+                        source: session.selection_source(),
+                    };
                     match session.action {
-                        Action::Click(_) => Command::PrepareClick(Verify { token, until }),
-                        Action::Move => Command::Verify(Verify { token, until }),
+                        Action::Click(_) => Command::PrepareClick(verify),
+                        Action::Move => Command::Verify(verify),
                         Action::Focus => {
                             // An action runs in a worker only after the
                             // independent daemon-side hit check, with the
@@ -1718,7 +1738,7 @@ impl Runtime {
                             {
                                 return Err("Semantic focus interrupted before dispatch".into());
                             }
-                            Command::Focus(Verify { token, until })
+                            Command::Focus(verify)
                         }
                     }
                 };
@@ -2109,7 +2129,11 @@ impl Runtime {
                 // Same original deadline; a second UIA check after hover.
                 session
                     .commands
-                    .try_send(Command::Verify(Verify { token, until }))
+                    .try_send(Command::Verify(Verify {
+                        token,
+                        until,
+                        source: session.selection_source(),
+                    }))
                     .map_err(|_| "Post-move click verification unavailable".to_string())?;
                 Ok(())
             }
@@ -2291,7 +2315,12 @@ impl Runtime {
             self.stop();
             crate::gui_error::log_event(&format!("semantic session cancelled: {error}"));
             if allowed {
-                let _ = self.status(SemanticStatus::Unavailable);
+                let status = if error == NAME_CHANGED {
+                    SemanticStatus::SearchChanged
+                } else {
+                    SemanticStatus::Unavailable
+                };
+                let _ = self.status(status);
             }
         }
     }

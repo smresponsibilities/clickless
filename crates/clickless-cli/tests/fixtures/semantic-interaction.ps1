@@ -216,12 +216,12 @@ function Has-DenseFrame([bool]$narrowed) {
 # documentation warns that same-process queries on the UI thread can
 # stall message dispatch. Query the synthetic control in a separate
 # process while continuously pumping the WinForms provider thread.
-function Get-IndependentPoint($control) {
+function Get-IndependentPoint($control, [switch]$IncludeIdentity) {
     $queryFile = Join-Path $fixtureDir 'query-point.ps1'
     $resultFile = Join-Path $fixtureDir 'query-point.json'
     Remove-Item -LiteralPath $resultFile -Force -ErrorAction SilentlyContinue
     @'
-param([long]$Hwnd, [long]$Root, [string]$Result)
+param([long]$Hwnd, [long]$Root, [string]$Result, [switch]$IncludeIdentity)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase
 $rootElement = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$Root)
@@ -231,13 +231,20 @@ $point = New-Object Windows.Point
 if (-not $element.TryGetClickablePoint([ref]$point)) {
     throw 'Independent UIA point unavailable'
 }
-@{ x = $point.X; y = $point.Y } | ConvertTo-Json | Set-Content -LiteralPath $Result
+$witness = @{ x = $point.X; y = $point.Y }
+if ($IncludeIdentity) {
+    $witness.name = $element.Current.Name
+    $witness.runtime_id = ($element.GetRuntimeId() -join ',')
+}
+$witness | ConvertTo-Json | Set-Content -LiteralPath $Result -Encoding UTF8
 '@ | Set-Content -LiteralPath $queryFile -Encoding UTF8
-    $client = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList @(
+    $arguments = @(
         '-NoProfile', '-NonInteractive', '-Mta', '-File', ('"' + $queryFile + '"'),
         '-Hwnd', $control.Handle.ToInt64(), '-Root', $form.Handle.ToInt64(),
         '-Result', ('"' + $resultFile + '"')
-    ) -WindowStyle Hidden -PassThru
+    )
+    if ($IncludeIdentity) { $arguments += '-IncludeIdentity' }
+    $client = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList $arguments -WindowStyle Hidden -PassThru
     try {
         Until 'independent out-of-process UIA point' 10000 { $client.HasExited }
         if ($client.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $resultFile)) {
@@ -245,6 +252,7 @@ if (-not $element.TryGetClickablePoint([ref]$point)) {
         }
         Assert-Foreground
         $point = Get-Content -LiteralPath $resultFile -Raw | ConvertFrom-Json
+        if ($IncludeIdentity) { return $point }
         return (New-Object Drawing.Point(
             ([int][Math]::Round($point.x, [MidpointRounding]::AwayFromZero)),
             ([int][Math]::Round($point.y, [MidpointRounding]::AwayFromZero))))
@@ -488,6 +496,62 @@ try {
     }
 
     if ($ParityOnly) {
+        $originalTarget = Get-IndependentPoint $button -IncludeIdentity
+        if ($originalTarget.name -cne $targetText -or -not $originalTarget.runtime_id) {
+            throw 'Independent UIA client did not identify the original synthetic control'
+        }
+        function Worker-PreparedCount {
+            @(Select-String -LiteralPath $readyLog -SimpleMatch 'semantic fixture: worker prepared').Count
+        }
+        # A fresh modal session provides the timing budget for both the
+        # negative transition and the independent provider read.
+        [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+        Until 'initial badge before the rename control' 2000 { Has-Label }
+        foreach ($vk in @(0x76, 0x54, 0x45, 0x53, 0x54, 0x0d)) {
+            [SemanticOracle]::Key($form.Handle, [byte]$vk, $nonce)
+            Pump 100
+        }
+        Until 'original name matched before rename' 2000 {
+            if (-not (Has-Label)) { return $false }
+            $image = Capture-Fixture
+            try { return (-not (Test-BadgePanel $image $other)) }
+            finally { $image.Dispose() }
+        }
+        [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
+        Pump 120
+        [SemanticOracle]::Key($form.Handle, 0x09, $nonce)
+        Until 'stale probe explicitly armed and focused target' 1500 {
+            (Get-FocusedButton) -eq 'target'
+        }
+        # Do not recreate the WinForms handle or change its bounds. This
+        # stale result would pass only a runtime-ID/point equality check.
+        $previousPrepared = Worker-PreparedCount
+        $replacement = 'Archive target'
+        $button.SetName($replacement)
+        $changedTarget = Get-IndependentPoint $button -IncludeIdentity
+        if ($changedTarget.name -cne $replacement -or
+            $changedTarget.runtime_id -cne $originalTarget.runtime_id -or
+            $changedTarget.x -ne $originalTarget.x -or $changedTarget.y -ne $originalTarget.y -or
+            (Get-FocusedButton) -ne 'target') {
+            throw 'Renamed-result control did not preserve the same live point, runtime ID, and painted result'
+        }
+        [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
+        Until 'same-control rename refuses the stale armed result' 2000 {
+            Select-String -LiteralPath $readyLog -SimpleMatch 'semantic session cancelled: Semantic search result changed; search again' -Quiet
+        }
+        Pump 550
+        Assert-Foreground
+        Assert-Cursor $start.X $start.Y
+        if ($form.ClickCount -ne 0 -or $button.MouseDownCount -ne 0 -or
+            $button.MouseUpCount -ne 0 -or $other.MouseDownCount -ne 0 -or
+            $other.MouseUpCount -ne 0 -or (Has-Label)) {
+            throw 'Stale search moved the cursor, clicked, or kept an actionable badge'
+        }
+        # Restore and submit again; do not treat rejection alone as a pass.
+        $button.SetName($targetText)
+        Until 'fresh worker after renamed-result rejection' 3500 {
+            (Worker-PreparedCount) -gt $previousPrepared
+        }
         [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
         Until 'two native labels visible' 2000 {
             if (-not (Has-Label)) { return $false }
@@ -813,9 +877,6 @@ label = "g"
             (Get-FocusedButton) -eq 'target'
         }
         Assert-Cursor $start.X $start.Y
-        function Worker-PreparedCount {
-            @(Select-String -LiteralPath $readyLog -SimpleMatch 'semantic fixture: worker prepared').Count
-        }
         $previousPrepared = Worker-PreparedCount
         [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
         Until 'one actual click on the matching button' 2000 {
@@ -1109,6 +1170,8 @@ label = "g"
             ranked_focus_cycled_with_no_cursor_or_click = $true
             reverse_tab_cycled_without_output = $true
             query_editor_cleared_result_focus = $true
+            same_runtime_id_and_point_rename_rejected_before_any_output = $true
+            fresh_query_after_rename_recovered_exact_click = $true
             focused_enter_clicked_once_after_explicit_arming = $true
             hidden_label_no_action = $true
             target_clicks = $button.ClickCount

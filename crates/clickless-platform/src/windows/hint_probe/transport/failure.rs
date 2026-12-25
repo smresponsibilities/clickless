@@ -260,17 +260,24 @@ const REASONS: &[&str] = &[
     "Native focus did not resolve to selected control",
 ];
 
-// Code zero is the unknown failure; 255 stays invalid. Prevent wraparound
+use clickless_core::hints::search_witness::NAME_CHANGED;
+const SEARCH_CHANGED: [u8; 2] = [255, 1];
+
+// Code zero is the unknown failure; 255 has no standalone meaning. Prevent wraparound
 // at compile time if another worker failure is added.
 const _: () = assert!(REASONS.len() < u8::MAX as usize);
 
-pub(super) fn encode(reason: &str) -> [u8; 1] {
+pub(super) fn encode(reason: &str) -> Vec<u8> {
+    if reason == NAME_CHANGED {
+        return SEARCH_CHANGED.to_vec();
+    }
     let code = REASONS.iter().position(|value| *value == reason);
-    [code.map_or(0, |index| (index + 1) as u8)]
+    vec![code.map_or(0, |index| (index + 1) as u8)]
 }
 
 pub(super) fn decode(bytes: &[u8]) -> &'static str {
     match bytes {
+        [255, 1] => NAME_CHANGED,
         [0] => "Worker rejected request (unknown provider failure)",
         [code] => REASONS
             .get(usize::from(*code) - 1)
@@ -294,5 +301,9 @@ mod tests {
         assert_eq!(decode(&[255]), "Invalid worker failure code");
         assert_eq!(decode(&[]), "Invalid worker failure payload");
         assert_eq!(decode(&[1, 2]), "Invalid worker failure payload");
+        assert_eq!(encode(NAME_CHANGED), SEARCH_CHANGED);
+        assert_eq!(decode(&SEARCH_CHANGED), NAME_CHANGED);
+        assert_eq!(decode(&[255, 2]), "Invalid worker failure payload");
+        assert_eq!(decode(&[255, 1, 0]), "Invalid worker failure payload");
     }
 }

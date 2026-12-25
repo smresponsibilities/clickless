@@ -32,12 +32,13 @@ use clickless_core::grid::Rect;
 use clickless_core::hints::alias_book::{AliasPreview, ResolvedLabels};
 use clickless_core::hints::geometry::{provisional_center, reported_point_bounds, visible_bounds};
 use clickless_core::hints::scroll::ScrollDirection;
-use clickless_core::hints::search::SearchAnswer;
+use clickless_core::hints::search::{MAX_NAME_BYTES, SearchAnswer};
+use clickless_core::hints::search_witness::{NAME_CHANGED, SearchWitnesses};
 use clickless_core::hints::snapshot::{
     Candidate, CoordinateSpace, DiscoverySnapshot, Monitor, PointOrigin, SelectionToken,
     SemanticRole, WindowIdentity as SnapshotWindow,
 };
-use clickless_core::hints::wire::action_tick_is_current;
+use clickless_core::hints::wire::{action_tick_is_current, payload::SelectionSource};
 use clickless_core::hints::{MAX_TARGETS, Target};
 use std::collections::{HashMap, HashSet};
 pub mod daemon_scope;
@@ -327,6 +328,28 @@ fn password_status(element: &IUIAutomationElement) -> Option<bool> {
     bool::try_from(&value).ok()
 }
 
+fn live_password_status(element: &IUIAutomationElement) -> Option<bool> {
+    let value =
+        unsafe { element.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true) }.ok()?;
+    if value.vt() != VT_BOOL {
+        return None;
+    }
+    bool::try_from(&value).ok()
+}
+
+fn live_search_name(element: &IUIAutomationElement) -> Option<String> {
+    // Reject lossy conversion: different provider strings must not compare
+    // equal because a malformed UTF-16 sequence became a replacement glyph.
+    // The supervisor still bounds the RPC before BSTR size can be checked.
+    let name = unsafe { element.CurrentName() }.ok()?;
+    if name.is_empty() || name.len() > MAX_NAME_BYTES {
+        return None;
+    }
+    String::try_from(&name)
+        .ok()
+        .filter(|text| text.len() <= MAX_NAME_BYTES)
+}
+
 fn cached_search_eligibility(parts: [Option<bool>; 4]) -> Option<bool> {
     if parts.contains(&Some(false)) {
         Some(false)
@@ -483,7 +506,8 @@ struct RetainedGeneration {
     scroll_mode: bool,
     truncated: bool,
     saved_labels: Option<saved_labels::ActiveLabels>,
-    click_prepared: bool,
+    click_prepared: Option<(SelectionToken, SelectionSource)>,
+    search_witnesses: SearchWitnesses,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1002,7 +1026,8 @@ impl ProbeSession {
             scroll_mode,
             truncated,
             saved_labels: None,
-            click_prepared: false,
+            click_prepared: None,
+            search_witnesses: SearchWitnesses::default(),
         });
         Ok((snapshot, visited))
     }
@@ -1013,7 +1038,7 @@ impl ProbeSession {
             .take()
             .ok_or("No active discovery generation")?;
         if generation.scroll_mode
-            || generation.click_prepared
+            || generation.click_prepared.is_some()
             || generation.saved_labels.is_some()
             || generation.epoch != epoch
             || generation.generation != id
@@ -1085,27 +1110,35 @@ impl ProbeSession {
     /// Default discovery still reads no names. Unknown protection is denied
     /// before calling CurrentName, and text-bearing roles are excluded.
     pub fn search(
-        &self,
+        &mut self,
         epoch: u64,
         generation_id: u64,
         query: &str,
     ) -> Result<SearchAnswer, String> {
-        use clickless_core::hints::search::{MAX_NAME_BYTES, MAX_QUERY_BYTES, rank_or_offer};
+        use clickless_core::hints::search::{MAX_QUERY_BYTES, rank_or_offer};
 
         if query.trim().is_empty() || query.len() > MAX_QUERY_BYTES {
             return Err("Invalid semantic search".into());
         }
         let generation = self
             .retained
-            .as_ref()
+            .as_mut()
             .ok_or("No active discovery generation")?;
+        // Invalidate any previous results before starting a new query, even
+        // when collection stops early or produces only a text-only suggestion.
+        generation.search_witnesses = SearchWitnesses::default();
         if generation.scroll_mode
+            || generation.click_prepared.is_some()
             || generation.saved_labels.is_some()
             || generation.epoch != epoch
             || generation.generation != generation_id
         {
             return Err("Stale native selection".into());
         }
+        let generation = self
+            .retained
+            .as_ref()
+            .ok_or("No active discovery generation")?;
         let started = Instant::now();
         let window = generation.window;
         let revision = generation.snapshot_window.revision;
@@ -1193,31 +1226,17 @@ impl ProbeSession {
                     {
                         protection_checks += 1;
                     }
-                    let value = unsafe {
-                        element.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true)
-                    }
-                    .ok()?;
-                    if value.vt() != VT_BOOL {
-                        return None;
-                    }
-                    bool::try_from(&value).ok()
+                    live_password_status(element)
                 },
                 || {
                     #[cfg(feature = "test-fixture-target")]
                     {
                         name_reads += 1;
                     }
-                    unsafe { element.CurrentName() }.ok()
+                    live_search_name(element)
                 },
             )? {
-                // The provider may have allocated the BSTR already.
-                // The supervisor's deadline still bounds that RPC.
-                if name.len() <= MAX_NAME_BYTES {
-                    let text = name.to_string();
-                    if text.len() <= MAX_NAME_BYTES {
-                        names.push((c, text));
-                    }
-                }
+                names.push((c, name));
             }
         }
         self.guard(window, started, revision)?;
@@ -1239,7 +1258,22 @@ impl ProbeSession {
         // Optional correction must not use the tail of the supervisor's
         // existing 500 ms contract when native name collection ran slow.
         let permit_offer = !generation.truncated && started.elapsed() < Duration::from_millis(350);
-        rank_or_offer(&entries, query, permit_offer).map_err(|_| "Invalid semantic search".into())
+        let answer =
+            rank_or_offer(&entries, query, permit_offer).map_err(|_| "Invalid semantic search")?;
+        if let SearchAnswer::Matches(ids) = &answer {
+            let matched: HashSet<_> = ids.iter().copied().collect();
+            let witnesses = &mut self
+                .retained
+                .as_mut()
+                .ok_or("No active discovery generation")?
+                .search_witnesses;
+            for (candidate, name) in names {
+                if matched.contains(&candidate.target.id) {
+                    witnesses.record(candidate.target.id, &name);
+                }
+            }
+        }
+        Ok(answer)
     }
 
     /// One deliberate native scroll. A scroll token cannot authorize a
@@ -1437,14 +1471,22 @@ impl ProbeSession {
     /// Consumes the generation on any verification attempt. Returns
     /// evidence only, not dispatch authority. The supervisor must also
     /// enforce a cumulative request deadline and daemon-side scope.
-    pub fn verify(&mut self, token: SelectionToken) -> Result<SelectionToken, String> {
-        self.verify_mode(token, VerifyMode::ReadOnly)
+    pub fn verify(
+        &mut self,
+        token: SelectionToken,
+        source: SelectionSource,
+    ) -> Result<SelectionToken, String> {
+        self.verify_mode(token, source, VerifyMode::ReadOnly)
     }
 
     /// First click check retains the generation only on success. The
     /// second check is the normal one-shot verify, after pointer movement.
-    pub fn prepare_click(&mut self, token: SelectionToken) -> Result<SelectionToken, String> {
-        self.verify_mode(token, VerifyMode::PrepareClick)
+    pub fn prepare_click(
+        &mut self,
+        token: SelectionToken,
+        source: SelectionSource,
+    ) -> Result<SelectionToken, String> {
+        self.verify_mode(token, source, VerifyMode::PrepareClick)
     }
 
     /// One UIA focus action on the exact visible, live target. Never type
@@ -1452,14 +1494,16 @@ impl ProbeSession {
     pub fn focus(
         &mut self,
         token: SelectionToken,
+        source: SelectionSource,
         deadline: u64,
     ) -> Result<SelectionToken, String> {
-        self.verify_mode(token, VerifyMode::Focus(deadline))
+        self.verify_mode(token, source, VerifyMode::Focus(deadline))
     }
 
     fn verify_mode(
         &mut self,
         token: SelectionToken,
+        source: SelectionSource,
         mode: VerifyMode,
     ) -> Result<SelectionToken, String> {
         use windows_sys::Win32::System::SystemInformation::GetTickCount64;
@@ -1486,8 +1530,10 @@ impl ProbeSession {
             }
         }
         if generation.scroll_mode
-            || (mode != VerifyMode::ReadOnly
-                && (generation.click_prepared || generation.saved_labels.is_some()))
+            || (mode != VerifyMode::ReadOnly && generation.saved_labels.is_some())
+            || generation
+                .click_prepared
+                .is_some_and(|prepared| mode != VerifyMode::ReadOnly || (token, source) != prepared)
             || token.worker_epoch != generation.epoch
             || token.generation != generation.generation
             || token.window != generation.snapshot_window
@@ -1500,6 +1546,15 @@ impl ProbeSession {
             .ok_or("Unknown native candidate")?;
         if retained.candidate != token.candidate {
             return Err("Candidate evidence changed".into());
+        }
+        let id = token.candidate.target.id;
+        let from_search = source == SelectionSource::Search;
+        if from_search
+            && (generation.saved_labels.is_some()
+                || !clickless_core::hints::alias_book::can_label(&retained.candidate)
+                || !generation.search_witnesses.includes(id))
+        {
+            return Err(NAME_CHANGED.into());
         }
         let started = Instant::now();
         let window = generation.window;
@@ -1530,7 +1585,7 @@ impl ProbeSession {
             y: i32::try_from(y).map_err(|_| "Invalid native point")?,
         };
         let monitors: Vec<_> = generation.displays.iter().map(|d| d.rect).collect();
-        let live = unsafe {
+        unsafe {
             if !element
                 .CurrentIsEnabled()
                 .map_err(|_| "Native state unavailable")?
@@ -1547,6 +1602,29 @@ impl ProbeSession {
             {
                 return Err("Native element changed".into());
             }
+        }
+        // Recheck type and identity before reading one result name, then
+        // perform the final geometry/point/hit checks. Click repeats it
+        // after hover. Default labels and aliases stay name-free here.
+        if from_search {
+            if live_runtime_id(element).as_ref() != Some(&retained.runtime_id) {
+                return Err(NAME_CHANGED.into());
+            }
+            check_focus_deadline()?;
+            let live_name = with_unprotected_search_name(
+                || self.guard(window, started, revision),
+                || live_password_status(element),
+                || live_search_name(element),
+            )?;
+            self.guard(window, started, revision)?;
+            if !generation
+                .search_witnesses
+                .matches(id, live_name.as_deref())
+            {
+                return Err(NAME_CHANGED.into());
+            }
+        }
+        let live = unsafe {
             element
                 .CurrentBoundingRectangle()
                 .map_err(|_| "Native bounds unavailable")?
@@ -1615,7 +1693,7 @@ impl ProbeSession {
                 match mode {
                     VerifyMode::ReadOnly => {}
                     VerifyMode::PrepareClick => {
-                        generation.click_prepared = true;
+                        generation.click_prepared = Some((token, source));
                         self.retained = Some(generation);
                     }
                     VerifyMode::Focus(_) => {

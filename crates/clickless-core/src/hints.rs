@@ -15,6 +15,7 @@ pub mod lifecycle;
 pub mod presentation;
 pub mod scroll;
 pub mod search;
+pub mod search_witness;
 pub mod snapshot;
 pub mod wire;
 

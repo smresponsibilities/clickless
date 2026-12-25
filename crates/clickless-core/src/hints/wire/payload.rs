@@ -292,6 +292,31 @@ pub fn decode_token(payload: &[u8]) -> Result<SelectionToken, FrameError> {
     Ok(token)
 }
 
+/// Verification mode is part of the request and must echo in the receipt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionSource {
+    Labels,
+    Search,
+}
+
+pub fn encode_verification(token: SelectionToken, source: SelectionSource) -> Vec<u8> {
+    let mut payload = encode_token(token);
+    if source == SelectionSource::Search {
+        payload.push(1);
+    }
+    payload
+}
+
+pub fn decode_verification(
+    payload: &[u8],
+) -> Result<(SelectionToken, SelectionSource), FrameError> {
+    match payload.split_at_checked(TOKEN_BYTES) {
+        Some((token, [])) => Ok((decode_token(token)?, SelectionSource::Labels)),
+        Some((token, [1])) => Ok((decode_token(token)?, SelectionSource::Search)),
+        _ => Err(FrameError::WrongLength),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -386,6 +411,39 @@ mod tests {
         };
         assert_eq!(decode_token(&encode_token(token)).unwrap(), token);
         assert!(!bytes.windows(13).any(|part| part == b"FakeSecret#99"));
+    }
+
+    #[test]
+    fn verification_keeps_legacy_labels_and_rejects_malformed_search_tags() {
+        let s = snapshot(1);
+        let token = SelectionToken {
+            worker_epoch: s.worker_epoch(),
+            generation: s.generation(),
+            window: s.window(),
+            candidate: s.candidates()[0],
+        };
+        let labels = encode_verification(token, SelectionSource::Labels);
+        let search = encode_verification(token, SelectionSource::Search);
+        assert_eq!(labels, encode_token(token));
+        assert_eq!(
+            decode_verification(&labels),
+            Ok((token, SelectionSource::Labels))
+        );
+        assert_eq!(
+            decode_verification(&search),
+            Ok((token, SelectionSource::Search))
+        );
+        assert!(
+            decode_token(&search).is_err(),
+            "old decoder must not drop the source"
+        );
+        for tag in 0..=u8::MAX {
+            let mut marked = labels.clone();
+            marked.push(tag);
+            assert_eq!(decode_verification(&marked).is_ok(), tag == 1);
+            marked.push(0);
+            assert!(decode_verification(&marked).is_err());
+        }
     }
 
     #[test]

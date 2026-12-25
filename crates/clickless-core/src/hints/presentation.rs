@@ -606,6 +606,7 @@ pub enum SemanticStatus {
     Scanning,
     Empty,
     Unavailable,
+    SearchChanged,
 }
 
 /// Status-only frames contain no selectable target.
@@ -618,6 +619,7 @@ pub fn status_frame(
         SemanticStatus::Scanning => "scanning / esc",
         SemanticStatus::Empty => "no targets / esc",
         SemanticStatus::Unavailable => "unavailable / esc",
+        SemanticStatus::SearchChanged => "result changed / reopen hints",
     }
     .into();
     Ok(frame)

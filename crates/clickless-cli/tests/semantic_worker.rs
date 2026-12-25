@@ -1,5 +1,7 @@
 #![cfg(all(windows, feature = "semantic-hints"))]
 
+use clickless_core::hints::wire::payload::SelectionSource;
+
 // Independent process-level test: the shipped GUI executable must enter
 // worker mode before tray/single-instance initialization.
 #[test]
@@ -197,7 +199,11 @@ fn discover_fixture(mode: &str) {
     let verify_started = Instant::now();
     assert_eq!(
         worker
-            .verify(token, verify_started + Duration::from_secs(5))
+            .verify(
+                token,
+                SelectionSource::Labels,
+                verify_started + Duration::from_secs(5)
+            )
             .unwrap(),
         token
     );
@@ -311,7 +317,11 @@ fn edge_virtual_controls_verify_and_unrelated_tie_is_rejected() {
         };
         assert_eq!(
             worker
-                .verify(token, Instant::now() + Duration::from_secs(5))
+                .verify(
+                    token,
+                    SelectionSource::Labels,
+                    Instant::now() + Duration::from_secs(5)
+                )
                 .unwrap(),
             token
         );
