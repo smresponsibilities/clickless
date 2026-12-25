@@ -284,6 +284,34 @@ try {
             finally { $image.Dispose() }
         }
         Save-Fixture 'parity-two-labels.png'
+        # A persisted route cannot grant app identity to this unpackaged WinForms
+        # process. The real hook/worker must close instead of presenting the alias.
+        $aliasPath = Join-Path $isolatedLocal 'clickless\semantic-aliases.toml'
+        [IO.File]::WriteAllText($aliasPath, @'
+version = 1
+[[labels]]
+scope = { app = "Fixture.Test_publisher!App", profile = "windows-user", build = "Fixture.Test_1.0.0.0_x64__publisher" }
+route = ["FixtureWindow", "Control"]
+role = "button"
+label = "g"
+'@)
+        [SemanticOracle]::Key($form.Handle, 0x7a, $nonce)
+        Until 'saved labels rejected for real unpackaged provider' 2000 {
+            Select-String -LiteralPath $readyLog -SimpleMatch 'semantic session cancelled: Provider unavailable' -Quiet
+        }
+        Assert-Cursor $start.X $start.Y
+        # A previously valid saved key cannot move or click after rejection.
+        [SemanticOracle]::Key($form.Handle, 0x47, $nonce)
+        Pump 120
+        Assert-Cursor $start.X $start.Y
+        [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+        Until 'regular discovery still available after saved-label rejection' 2000 {
+            if (-not (Has-Label)) { return $false }
+            $image = Capture-Fixture
+            try { return (Test-BadgePanel $image $other) }
+            finally { $image.Dispose() }
+        }
+        Remove-Item -LiteralPath $aliasPath
         # Both names contain the literal 'st' regardless of the e variants.
         foreach ($vk in @(0x76, 0x53, 0x54, 0x0d)) {
             [SemanticOracle]::Key($form.Handle, [byte]$vk, $nonce)

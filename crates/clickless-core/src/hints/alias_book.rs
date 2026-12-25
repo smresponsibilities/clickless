@@ -1,13 +1,14 @@
-//! Editable, offline semantic-label drafts. No UIA access or action authority.
-//! A later provider integration must separately attest app/build/profile
-//! scope and a complete, non-ambiguous survey of app-owned control routes.
+//! Editable semantic label rules. This module has no UIA access or action
+//! authority: providers must attest scope and a unique live control route.
 use super::snapshot::{DiscoverySnapshot, PointOrigin, SemanticRole, WindowIdentity};
 use super::{ALPHABET, MAX_TARGETS};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const MAX_ALIAS_FILE_BYTES: usize = 16_384;
-const MAX_RULES: usize = 64;
+pub const MAX_RULES: usize = 64;
+
+pub type ResolvedLabels = Vec<(u64, String)>;
 const MAX_SEGMENTS: usize = 8;
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
@@ -26,6 +27,39 @@ enum Role {
     Toggle,
     MenuItem,
     Tab,
+}
+
+/// A rule preview for a provider that already independently attested the scope.
+pub struct ScopedRule<'a> {
+    pub route: &'a [String],
+    pub label: &'a str,
+    role: Role,
+}
+
+pub fn can_label(candidate: &super::snapshot::Candidate) -> bool {
+    !candidate.prohibits_future_name_index()
+        && candidate.point_origin == PointOrigin::ProviderPoint
+        && matches!(
+            candidate.role,
+            SemanticRole::Button
+                | SemanticRole::Link
+                | SemanticRole::Toggle
+                | SemanticRole::MenuItem
+                | SemanticRole::Tab
+        )
+}
+
+impl ScopedRule<'_> {
+    pub fn matches_candidate(&self, candidate: &super::snapshot::Candidate) -> bool {
+        matches!(
+            (self.role, candidate.role),
+            (Role::Button, SemanticRole::Button)
+                | (Role::Link, SemanticRole::Link)
+                | (Role::Toggle, SemanticRole::Toggle)
+                | (Role::MenuItem, SemanticRole::MenuItem)
+                | (Role::Tab, SemanticRole::Tab)
+        ) && can_label(candidate)
+    }
 }
 
 #[derive(Deserialize)]
@@ -66,14 +100,16 @@ fn identifier(s: &str) -> bool {
 impl AppScope {
     /// Values for a provider to corroborate, not proof of native identity.
     pub fn new(app: &str, profile: &str, build: &str) -> Option<Self> {
-        [app, profile, build]
-            .into_iter()
-            .all(identifier)
-            .then(|| Self {
-                app: app.to_owned(),
-                profile: profile.to_owned(),
-                build: build.to_owned(),
-            })
+        let app_valid = identifier(app)
+            || (app.len() <= 128
+                && app
+                    .split_once('!')
+                    .is_some_and(|(family, id)| identifier(family) && identifier(id)));
+        (app_valid && identifier(profile) && identifier(build)).then(|| Self {
+            app: app.to_owned(),
+            profile: profile.to_owned(),
+            build: build.to_owned(),
+        })
     }
 }
 
@@ -165,6 +201,17 @@ impl AliasBook {
         self.labels.len()
     }
 
+    pub fn scoped_rules<'a>(&'a self, scope: &'a AppScope) -> impl Iterator<Item = ScopedRule<'a>> {
+        self.labels
+            .iter()
+            .filter(move |rule| &rule.scope == scope)
+            .map(|rule| ScopedRule {
+                route: &rule.route,
+                label: &rule.label,
+                role: rule.role,
+            })
+    }
+
     pub fn suggest<'a>(
         &'a self,
         expected: FreshGeneration,
@@ -217,19 +264,12 @@ impl AliasBook {
                 continue;
             }
             let candidate = by_id[&row.target_id];
-            let role_ok = matches!(
-                (rule.role, candidate.role),
-                (Role::Button, SemanticRole::Button)
-                    | (Role::Link, SemanticRole::Link)
-                    | (Role::Toggle, SemanticRole::Toggle)
-                    | (Role::MenuItem, SemanticRole::MenuItem)
-                    | (Role::Tab, SemanticRole::Tab)
-            );
-            if role_ok
-                && row.explicitly_unprotected
-                && !candidate.prohibits_future_name_index()
-                && candidate.point_origin == PointOrigin::ProviderPoint
-            {
+            let scoped = ScopedRule {
+                route: &rule.route,
+                label: &rule.label,
+                role: rule.role,
+            };
+            if row.explicitly_unprotected && scoped.matches_candidate(candidate) {
                 resolved.labels.push((row.target_id, &rule.label));
             }
         }
@@ -256,6 +296,32 @@ route = ["PreferencesWindow", "GeneralGroup", "SaveButton"]
 role = "button"
 label = "asd"
 "#;
+
+    #[test]
+    fn packaged_rules_require_the_exact_os_scope_and_build() {
+        let draft = RULE
+            .replace("org.example.editor", "Example.Editor_publisher!App")
+            .replace("\"lab\"", "\"windows-user\"")
+            .replace("v2.1", "Example.Editor_2.1.0.0_x64__publisher");
+        let book = AliasBook::parse(&draft).unwrap();
+        let scope = |app, profile, build| AppScope::new(app, profile, build).unwrap();
+        let app = "Example.Editor_publisher!App";
+        let build = "Example.Editor_2.1.0.0_x64__publisher";
+        assert_eq!(
+            book.scoped_rules(&scope(app, "windows-user", build))
+                .count(),
+            1
+        );
+        for wrong in [
+            scope("Example.Editor_publisher!Other", "windows-user", build),
+            scope(app, "another-user", build),
+            scope(app, "windows-user", "Example.Editor_2.2.0.0_x64__publisher"),
+        ] {
+            assert_eq!(book.scoped_rules(&wrong).count(), 0);
+        }
+        assert!(AppScope::new("Example.Editor!App!Other", "windows-user", build).is_none());
+        assert!(AppScope::new("Example.Editor!App/Other", "windows-user", build).is_none());
+    }
 
     fn scope(profile: &str, build: &str) -> AppScope {
         AppScope::new("org.example.editor", profile, build).unwrap()

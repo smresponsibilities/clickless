@@ -41,6 +41,7 @@ pub enum BuildError {
     TooMany,
     InvalidBounds,
     DuplicateId,
+    InvalidAlias,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +124,26 @@ impl HintSession {
         let labels = allocator::labels(session.hints.len())?;
         for (hint, label) in session.hints.iter_mut().zip(labels) {
             hint.label = label;
+        }
+        Ok(session)
+    }
+
+    /// An explicitly opened saved-label board contains only independently
+    /// resolved candidates; never transfer a typed prefix from another board.
+    pub(crate) fn saved_labels(
+        generation: u64,
+        targets: Vec<Target>,
+        reservations: &[(u64, &str)],
+    ) -> Result<Self, BuildError> {
+        if targets.len() != reservations.len() {
+            return Err(BuildError::InvalidAlias);
+        }
+        let mut session = Self::new(generation, targets)?;
+        let ids: Vec<_> = session.hints.iter().map(|hint| hint.target.id).collect();
+        let assigned =
+            aliases::allocate(&ids, reservations).map_err(|_| BuildError::InvalidAlias)?;
+        for hint in &mut session.hints {
+            hint.label.clone_from(&assigned[&hint.target.id]);
         }
         Ok(session)
     }

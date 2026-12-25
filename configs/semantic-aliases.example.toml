@@ -1,8 +1,10 @@
-# Offline editable alias draft. The validator never applies it.
+# Editable local Windows saved labels (hypothetical packaged app).
+# Validate with clicklessctl --check-semantic-aliases FILE.
+# Replace the scope and route with the values from your exact installed app.
 version = 1
 
 [[labels]]
-scope = { app = "org.example.editor", profile = "personal", build = "v2.1" }
+scope = { app = "Example.Editor_publisher!App", profile = "windows-user", build = "Example.Editor_2.1.0.0_x64__publisher" }
 route = ["PreferencesWindow", "GeneralGroup", "SaveButton"]
 role = "button"
 label = "asd"

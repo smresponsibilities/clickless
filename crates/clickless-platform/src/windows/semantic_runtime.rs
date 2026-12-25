@@ -6,6 +6,7 @@ use super::overlay::WindowsOverlay;
 use clickless_core::backend::{Button, OutputBackend};
 use clickless_core::config::SemanticHotkey;
 use clickless_core::hints::Outcome;
+use clickless_core::hints::alias_book::ResolvedLabels;
 use clickless_core::hints::key_ownership::{KeyOwnership, Owner, PhysicalKeyId};
 use clickless_core::hints::lifecycle::{Controller, Request, Scope};
 use clickless_core::hints::presentation::{
@@ -38,6 +39,7 @@ const BACKSPACE: u32 = 0x08;
 const ENTER: u32 = 0x0d;
 const TAB: u32 = 0x09;
 const FOCUS: u32 = 0x79; // F10, visible hints only.
+const SAVED: u32 = 0x7a; // F11, explicitly open Windows saved labels.
 const UP: u32 = 0x26;
 const DOWN: u32 = 0x28;
 const LEFT: u32 = 0x25;
@@ -73,6 +75,7 @@ enum Intent {
     ToggleClick(Button),
     ToggleFocus,
     StartSearch,
+    OpenSavedLabels,
     QueryChar(char),
     EditQuery(QueryEdit),
     UnicodeEntry,
@@ -266,7 +269,7 @@ impl Capture {
                 || matches!(key.vk, ESC | BACKSPACE | ENTER | SEARCH | SCROLL)
                 || direction.is_some()
                 || alternate_button.is_some()
-                || (!self.query_mode && !self.scroll_mode && key.vk == FOCUS)
+                || (!self.query_mode && !self.scroll_mode && matches!(key.vk, FOCUS | SAVED))
                 || result_navigation
                 || edit_query.is_some()
                 || (self.query_mode && matches!(key.vk, UNICODE | ERASE_WORD))
@@ -312,6 +315,8 @@ impl Capture {
                 Intent::ScrollDirection(direction)
             } else if key.vk == SEARCH {
                 Intent::StartSearch
+            } else if !self.query_mode && !self.scroll_mode && key.vk == SAVED {
+                Intent::OpenSavedLabels
             } else if !self.query_mode && !self.scroll_mode && key.vk == FOCUS {
                 Intent::ToggleFocus
             } else if let Some(button) = alternate_button {
@@ -374,6 +379,10 @@ enum Command {
         direction: ScrollDirection,
         until: Instant,
     },
+    SavedLabels {
+        generation: u64,
+        until: Instant,
+    },
     Search {
         generation: u64,
         query: String,
@@ -386,6 +395,7 @@ enum Reply {
     Verified(Result<SelectionToken, String>),
     ClickPrepared(Result<SelectionToken, String>),
     Searched(Result<Vec<u64>, String>),
+    SavedLabels(Result<ResolvedLabels, String>),
     Scrolled(Result<SelectionToken, String>),
     Focused(Result<SelectionToken, String>),
 }
@@ -557,6 +567,8 @@ struct Session {
     ranked_matches: Vec<u64>,
     focused_match: Option<u64>,
     search_until: Option<Instant>,
+    saved_until: Option<Instant>,
+    saved_board: bool,
     scroll_mode: bool,
     scroll_direction: Option<ScrollDirection>,
     completed_scroll_steps: u8,
@@ -884,6 +896,13 @@ impl Runtime {
                             // consumed native generation. Its only next
                             // action can follow an explicit fresh scan.
                         }
+                        Command::SavedLabels { generation, until } => {
+                            let result = worker.saved_labels(generation, until);
+                            let failed = result.is_err();
+                            if reply_tx.send(Reply::SavedLabels(result)).is_err() || failed {
+                                break;
+                            }
+                        }
                         Command::Search {
                             generation,
                             query,
@@ -997,6 +1016,8 @@ impl Runtime {
             ranked_matches: Vec::new(),
             focused_match: None,
             search_until: None,
+            saved_until: None,
+            saved_board: false,
             scroll_mode: false,
             scroll_direction: None,
             completed_scroll_steps: 0,
@@ -1016,7 +1037,14 @@ impl Runtime {
             .ok_or("No active semantic snapshot")?;
         let monitors: Vec<_> = snapshot.monitors().iter().map(|m| m.bounds).collect();
         let session = self.session.as_ref().ok_or("No semantic session")?;
-        let mut frame = if session.scroll_mode {
+        let mut frame = if session.saved_board {
+            semantic_frame_with_status(
+                self.controller.visible(),
+                &monitors,
+                false,
+                Some("saved labels / move only / esc"),
+            )?
+        } else if session.scroll_mode {
             let direction = session.scroll_direction.map_or(
                 "arrows pgup pgdn home end / f4 f5 half",
                 ScrollDirection::status,
@@ -1083,6 +1111,35 @@ impl Runtime {
         let scope = session.scope.ok_or("Semantic labels are not ready")?;
         self.watch.still_current(&session.local)?;
         let now = millis(clock);
+        if session.saved_board && !matches!(intent, Intent::Letter(_) | Intent::Backspace) {
+            return Err("Saved labels move only; reopen standard hints for actions".into());
+        }
+        if intent == Intent::OpenSavedLabels {
+            if session.query.is_some() || session.scroll_mode || !self.controller.touch(scope, now)
+            {
+                return Err("Saved labels unavailable for this window".into());
+            }
+            let until = Instant::now() + IPC_BUDGET;
+            session.saved_until = Some(until);
+            session.presentation = None;
+            session.action = Action::Move;
+            session.selected_action = None;
+            session.submitted_query = None;
+            session.ranked_matches.clear();
+            session.focused_match = None;
+            self.capture.clear_results();
+            self.capture.ready = false;
+            session
+                .commands
+                .try_send(Command::SavedLabels {
+                    generation: session.request.generation(),
+                    until,
+                })
+                .map_err(|_| "Saved labels unavailable for this window")?;
+            let frame = status_frame(&session.local.monitor_rects(), SemanticStatus::Scanning)?;
+            self.show(&frame)?;
+            return Ok(());
+        }
         if intent == Intent::StartScroll {
             if session.query.is_some() {
                 return Err("Finish search before scrolling".into());
@@ -1315,6 +1372,7 @@ impl Runtime {
                 return self.redraw();
             }
             Intent::StartSearch
+            | Intent::OpenSavedLabels
             | Intent::QueryChar(_)
             | Intent::EditQuery(_)
             | Intent::UnicodeEntry
@@ -1404,6 +1462,38 @@ impl Runtime {
         out: &mut impl OutputBackend,
     ) -> Result<(), String> {
         let session = self.session.as_mut().ok_or("No semantic session")?;
+        if let Reply::SavedLabels(result) = reply {
+            let until = session
+                .saved_until
+                .take()
+                .ok_or("Unexpected saved label reply")?;
+            if !self.capture.active
+                || self.capture.cancelled
+                || self.capture.ready
+                || !self.capture.queue.is_empty()
+                || session.presentation.is_some()
+                || session.query.is_some()
+                || session.verify_until.is_some()
+                || session.scroll_mode
+                || session.saved_board
+                || Instant::now() >= until
+                || Instant::now() >= session.expires
+            {
+                return Err("Expired saved label reply".into());
+            }
+            self.watch.still_current(&session.local)?;
+            let scope = session.scope.ok_or("Semantic scope missing")?;
+            let labels = result?;
+            let labels: Vec<_> = labels
+                .iter()
+                .map(|(id, label)| (*id, label.as_str()))
+                .collect();
+            self.controller
+                .open_saved_labels(scope, millis(clock), &labels)
+                .map_err(|_| "Saved label reply does not match the live window")?;
+            session.saved_board = true;
+            return self.redraw();
+        }
         if let Reply::Searched(result) = reply {
             let until = session
                 .search_until
@@ -1471,7 +1561,7 @@ impl Runtime {
             | Reply::Scrolled(_)
             | Reply::ClickPrepared(_)
             | Reply::Focused(_) => ReplyPhase::Verification,
-            Reply::Searched(_) => unreachable!(),
+            Reply::Searched(_) | Reply::SavedLabels(_) => unreachable!(),
         };
         let boundary = ReplyBoundary {
             active: self.capture.active,
@@ -1562,7 +1652,7 @@ impl Runtime {
                 }
                 Ok(())
             }
-            Reply::Searched(_) => unreachable!(),
+            Reply::Searched(_) | Reply::SavedLabels(_) => unreachable!(),
             Reply::Scrolled(result) => {
                 if !session.scroll_mode {
                     return Err("Unexpected native scroll receipt".into());
@@ -1792,6 +1882,9 @@ impl Runtime {
             if session.verify_until.is_some_and(|until| now >= until) {
                 return Err("Semantic verification deadline expired".into());
             }
+            if session.saved_until.is_some_and(|until| now >= until) {
+                return Err("Saved label deadline expired".into());
+            }
             if session.search_until.is_some_and(|until| now >= until) {
                 return Err("Semantic search deadline expired".into());
             }
@@ -1917,6 +2010,43 @@ mod tests {
             discovery_until: now + IPC_BUDGET,
             session_until: now + SESSION_BUDGET,
         }
+    }
+
+    #[test]
+    fn saved_board_key_needs_an_acknowledged_normal_hint_frame() {
+        let key = HookKey {
+            id: PhysicalKeyId::from_windows(0x57, false, SAVED),
+            vk: SAVED,
+            down: true,
+            injected: false,
+        };
+        let mut outside = Capture::new(ACTIVATION);
+        assert_eq!(outside.key(key, true, true, false), None);
+        assert!(outside.queue.is_empty());
+
+        let mut pending = Capture::new(ACTIVATION);
+        pending.active = true;
+        let key = HookKey {
+            id: PhysicalKeyId::from_windows(0x57, false, SAVED),
+            vk: SAVED,
+            down: true,
+            injected: false,
+        };
+        assert_eq!(pending.key(key, true, true, false), Some(true));
+        assert!(pending.cancelled && pending.queue.is_empty());
+
+        let mut visible = Capture::new(ACTIVATION);
+        visible.active = true;
+        visible.ready = true;
+        let key = HookKey {
+            id: PhysicalKeyId::from_windows(0x57, false, SAVED),
+            vk: SAVED,
+            down: true,
+            injected: false,
+        };
+        assert_eq!(visible.key(key, true, true, false), Some(true));
+        assert_eq!(visible.queue.pop_front(), Some(Intent::OpenSavedLabels));
+        assert!(visible.queue.is_empty());
     }
 
     #[test]

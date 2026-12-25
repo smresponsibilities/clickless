@@ -43,6 +43,7 @@ pub mod fixture_validation;
 mod foreground;
 mod integrity;
 mod occlusion;
+mod saved_labels;
 pub mod transport;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, RECT};
@@ -443,6 +444,8 @@ struct RetainedGeneration {
     displays: Vec<super::display::Display>,
     candidates: HashMap<u64, RetainedCandidate>,
     scroll_mode: bool,
+    truncated: bool,
+    saved_labels: Option<saved_labels::ActiveLabels>,
     click_prepared: bool,
 }
 
@@ -894,9 +897,56 @@ impl ProbeSession {
             displays,
             candidates: retained,
             scroll_mode,
+            truncated,
+            saved_labels: None,
             click_prepared: false,
         });
         Ok((snapshot, visited))
+    }
+
+    pub fn open_saved_labels(&mut self, epoch: u64, id: u64) -> Result<Vec<(u64, String)>, String> {
+        let mut generation = self
+            .retained
+            .take()
+            .ok_or("No active discovery generation")?;
+        if generation.scroll_mode
+            || generation.click_prepared
+            || generation.truncated
+            || generation.saved_labels.is_some()
+            || generation.epoch != epoch
+            || generation.generation != id
+            || self.fixture.is_some()
+        {
+            return Err("Provider unavailable".into());
+        }
+        let started = Instant::now();
+        let guard = || -> Result<(), String> {
+            self.guard(
+                generation.window,
+                started,
+                generation.snapshot_window.revision,
+            )?;
+            if WindowIdentity::capture(generation.window)? != generation.identity {
+                return Err("Stale native selection".into());
+            }
+            Ok(())
+        };
+        integrity::check_window(generation.window.0).map_err(|error| error.to_string())?;
+        guard()?;
+        // Tight inner guard during route scanning; identity is checked again
+        // around the complete resolution, not through a process open per row.
+        let (board, labels) =
+            saved_labels::ActiveLabels::open(&self.automation, &generation, &|| {
+                self.guard(
+                    generation.window,
+                    started,
+                    generation.snapshot_window.revision,
+                )
+            })?;
+        guard()?;
+        generation.saved_labels = Some(board);
+        self.retained = Some(generation);
+        Ok(labels)
     }
 
     /// Explicit query only: names stay inside the authenticated worker.
@@ -913,6 +963,7 @@ impl ProbeSession {
             .as_ref()
             .ok_or("No active discovery generation")?;
         if generation.scroll_mode
+            || generation.saved_labels.is_some()
             || generation.epoch != epoch
             || generation.generation != generation_id
         {
@@ -1229,7 +1280,8 @@ impl ProbeSession {
             }
         }
         if generation.scroll_mode
-            || (mode != VerifyMode::ReadOnly && generation.click_prepared)
+            || (mode != VerifyMode::ReadOnly
+                && (generation.click_prepared || generation.saved_labels.is_some()))
             || token.worker_epoch != generation.epoch
             || token.generation != generation.generation
             || token.window != generation.snapshot_window
@@ -1254,6 +1306,11 @@ impl ProbeSession {
             || super::display::displays() != generation.displays
         {
             return Err("Native window or display identity changed".into());
+        }
+        if let Some(board) = &generation.saved_labels {
+            board.verify(&self.automation, &generation, retained, &|| {
+                self.guard(window, started, revision)
+            })?;
         }
         let element = &retained.element;
         if let VerifyMode::Focus(_) = mode
@@ -1340,6 +1397,15 @@ impl ProbeSession {
             {
                 self.guard(window, started, revision)?;
                 self.check_fixture_scope(window)?;
+                if generation.saved_labels.is_some()
+                    && !unsafe { element.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true) }
+                        .is_ok_and(|value| {
+                            value.vt() == VT_BOOL && bool::try_from(&value).ok() == Some(false)
+                        })
+                {
+                    return Err("Stale native selection".into());
+                }
+                self.guard(window, started, revision)?;
                 match mode {
                     VerifyMode::ReadOnly => {}
                     VerifyMode::PrepareClick => {

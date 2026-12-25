@@ -140,6 +140,8 @@ Owner role: Provider/QA engineer. 19 cases.
 | D-19 | Browser split pane | Edge actual DOM counters | Only selected pane scrolls |
 
 ## P2 alias persistence
+
+Windows packaged-app saved-label board: [scope, setup and remaining positive native controls](semantic-alias-draft.md).
 Owner role: Config engineer. 12 cases.
 
 | ID | Scenario | Procedure | Expected result |

@@ -1,0 +1,372 @@
+//! Explicit Windows saved-label board. Routes are local metadata, not action permits.
+use super::{
+    IUIAutomationElement, RetainedCandidate, RetainedGeneration, WindowIdentity, live_runtime_id,
+    password_status, semantic_role,
+};
+use ::windows::Win32::UI::Accessibility::{
+    IUIAutomation2, IUIAutomationCacheRequest, TreeScope_Children, UIA_AutomationIdPropertyId,
+    UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId,
+    UIA_EditControlTypeId, UIA_IsPasswordPropertyId, UIA_ProcessIdPropertyId,
+    UIA_WindowControlTypeId,
+};
+use clickless_core::hints::alias_book::{
+    AliasBook, AppScope, MAX_ALIAS_FILE_BYTES, ResolvedLabels,
+};
+use std::fs::{self, OpenOptions};
+use std::io::Read;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Component, Path, PathBuf, Prefix};
+use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+use windows_sys::Win32::Security::{
+    EqualSid, GetTokenInformation, IsValidSid, TOKEN_QUERY, TOKEN_USER, TokenUser,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, GetDriveTypeW,
+};
+use windows_sys::Win32::Storage::Packaging::Appx::{
+    GetApplicationUserModelId, GetPackageFamilyName, GetPackageFullName,
+};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
+
+const UNAVAILABLE: &str = "Provider unavailable";
+const CHANGED: &str = "Stale native selection";
+const MAX_SIBLINGS: usize = 128;
+const MAX_UIA_ROWS: usize = 384;
+
+struct Handle(HANDLE);
+impl Drop for Handle {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+fn current_user(process: HANDLE) -> Option<Vec<usize>> {
+    let mut token = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
+        return None;
+    }
+    let token = Handle(token);
+    let mut bytes = 0;
+    unsafe { GetTokenInformation(token.0, TokenUser, std::ptr::null_mut(), 0, &mut bytes) };
+    if !(size_of::<TOKEN_USER>() as u32..=4096).contains(&bytes) {
+        return None;
+    }
+    let mut buffer = vec![0_usize; (bytes as usize).div_ceil(size_of::<usize>())];
+    let limit = bytes;
+    let ok = unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            limit,
+            &mut bytes,
+        )
+    };
+    (ok != 0 && (size_of::<TOKEN_USER>() as u32..=limit).contains(&bytes)).then_some(buffer)
+}
+
+fn sid(buffer: &[usize]) -> Option<*mut core::ffi::c_void> {
+    let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
+    let address = user.User.Sid as usize;
+    let start = buffer.as_ptr() as usize;
+    let end = start.checked_add(std::mem::size_of_val(buffer))?;
+    if address < start || address.checked_add(8)? > end {
+        return None;
+    }
+    let authorities = unsafe { *user.User.Sid.cast::<u8>().add(1) };
+    if authorities > 15 || address.checked_add(8 + 4 * usize::from(authorities))? > end {
+        return None;
+    }
+    (unsafe { IsValidSid(user.User.Sid) } != 0).then_some(user.User.Sid)
+}
+
+fn property(
+    process: HANDLE,
+    get: unsafe extern "system" fn(HANDLE, *mut u32, *mut u16) -> u32,
+) -> Option<String> {
+    let mut storage = [0_u16; 256];
+    let mut size = storage.len() as u32;
+    if unsafe { get(process, &mut size, storage.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let value = storage.get(..size as usize)?.strip_suffix(&[0])?;
+    String::from_utf16(value).ok()
+}
+
+fn attested_scope(identity: WindowIdentity) -> Option<AppScope> {
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, identity.pid) };
+    if process.is_null() {
+        return None;
+    }
+    let process = Handle(process);
+    let mut creation = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    if unsafe { GetProcessTimes(process.0, &mut creation, &mut exit, &mut kernel, &mut user) } == 0
+        || ((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
+            != identity.creation
+    {
+        return None;
+    }
+    let own_user = current_user(unsafe { GetCurrentProcess() })?;
+    let target_user = current_user(process.0)?;
+    if unsafe { EqualSid(sid(&own_user)?, sid(&target_user)?) } == 0 {
+        return None;
+    }
+    let app = property(process.0, GetApplicationUserModelId)?;
+    let build = property(process.0, GetPackageFullName)?;
+    // Do not fall back to process names, window properties, AUMID-only apps,
+    // or same-named packages from other Windows users.
+    let (family, _) = app.split_once('!')?;
+    if property(process.0, GetPackageFamilyName).as_deref() != Some(family) {
+        return None;
+    }
+    AppScope::new(&app, "windows-user", &build)
+}
+
+fn local_path() -> Option<PathBuf> {
+    let base = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+    let mut components = base.components();
+    let Component::Prefix(prefix) = components.next()? else {
+        return None;
+    };
+    let Prefix::Disk(drive) = prefix.kind() else {
+        return None;
+    };
+    if !matches!(components.next(), Some(Component::RootDir))
+        || !components.all(|part| matches!(part, Component::Normal(_)))
+    {
+        return None;
+    }
+    let drive = format!("{}:\\", char::from(drive));
+    let drive: Vec<_> = std::ffi::OsStr::new(&drive)
+        .encode_wide()
+        .chain([0])
+        .collect();
+    // DRIVE_FIXED. No network share, redirected store, removable disk or
+    // special device endpoints are accepted by this optional reader.
+    if unsafe { GetDriveTypeW(drive.as_ptr()) } != 3 {
+        return None;
+    }
+    Some(base.join("clickless").join("semantic-aliases.toml"))
+}
+
+fn read_rules(path: &Path) -> Option<Vec<u8>> {
+    for parent in path.ancestors().skip(1).filter(|part| part.has_root()) {
+        let meta = fs::symlink_metadata(parent).ok()?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_dir() {
+            return None;
+        }
+    }
+    let handle = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    let meta = handle.metadata().ok()?;
+    if !meta.is_file()
+        || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || meta.len() > MAX_ALIAS_FILE_BYTES as u64
+    {
+        return None;
+    }
+    let mut content = Vec::new();
+    handle
+        .take(MAX_ALIAS_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut content)
+        .ok()?;
+    (content.len() <= MAX_ALIAS_FILE_BYTES).then_some(content)
+}
+
+struct RouteWalker<'a> {
+    automation: &'a IUIAutomation2,
+    root: IUIAutomationElement,
+    cache: IUIAutomationCacheRequest,
+    pid: i32,
+    remaining: usize,
+}
+
+impl<'a> RouteWalker<'a> {
+    fn new(automation: &'a IUIAutomation2, generation: &RetainedGeneration) -> Option<Self> {
+        let pid = i32::try_from(generation.identity.pid).ok()?;
+        if generation.identity.root != generation.window.0 as usize {
+            return None;
+        }
+        unsafe {
+            let root = automation.ElementFromHandle(generation.window).ok()?;
+            if root.CurrentProcessId().ok()? != pid
+                || root.CurrentControlType().ok()? != UIA_WindowControlTypeId
+            {
+                return None;
+            }
+            let cache = automation.CreateCacheRequest().ok()?;
+            cache.SetTreeScope(TreeScope_Children).ok()?;
+            cache
+                .SetTreeFilter(&automation.ControlViewCondition().ok()?)
+                .ok()?;
+            for property in [
+                UIA_AutomationIdPropertyId,
+                UIA_ControlTypePropertyId,
+                UIA_ProcessIdPropertyId,
+                UIA_IsPasswordPropertyId,
+            ] {
+                cache.AddProperty(property).ok()?;
+            }
+            Some(Self {
+                automation,
+                root,
+                cache,
+                pid,
+                remaining: MAX_UIA_ROWS,
+            })
+        }
+    }
+
+    // Scan *all* direct control-view siblings before claiming uniqueness.
+    // Never compress a missing ancestor and never match a provider behind a
+    // document/edit subtree, different process, or unknown password status.
+    fn resolve(
+        &mut self,
+        route: &[String],
+        guard: &impl Fn() -> Result<(), String>,
+    ) -> Option<IUIAutomationElement> {
+        let (root_id, children) = route.split_first()?;
+        guard().ok()?;
+        let actual_root = unsafe { self.root.CurrentAutomationId() }.ok()?;
+        let expected: Vec<_> = root_id.encode_utf16().collect();
+        if &*actual_root != expected.as_slice() {
+            return None;
+        }
+        let mut parent = self.root.clone();
+        for id in children {
+            guard().ok()?;
+            let cached = unsafe { parent.BuildUpdatedCache(&self.cache) }.ok()?;
+            let children = unsafe { cached.GetCachedChildren() }.ok()?;
+            let count = usize::try_from(unsafe { children.Length() }.ok()?).ok()?;
+            if count > MAX_SIBLINGS || count > self.remaining {
+                return None;
+            }
+            self.remaining -= count;
+            let mut matching = None;
+            let expected: Vec<_> = id.encode_utf16().collect();
+            for index in 0..count {
+                guard().ok()?;
+                let child = unsafe { children.GetElement(index as i32) }.ok()?;
+                let actual = unsafe { child.CachedAutomationId() }.ok()?;
+                if &*actual == expected.as_slice() && matching.replace(child).is_some() {
+                    return None;
+                }
+            }
+            parent = matching?;
+            let role = unsafe { parent.CachedControlType() }.ok()?;
+            if unsafe { parent.CachedProcessId() }.ok()? != self.pid
+                || password_status(&parent) != Some(false)
+                || [
+                    UIA_DocumentControlTypeId,
+                    UIA_EditControlTypeId,
+                    UIA_ComboBoxControlTypeId,
+                ]
+                .contains(&role)
+            {
+                return None;
+            }
+        }
+        Some(parent)
+    }
+
+    fn same_target(&self, resolved: &IUIAutomationElement, retained: &RetainedCandidate) -> bool {
+        unsafe { self.automation.CompareElements(&retained.element, resolved) }
+            .is_ok_and(|same| same.as_bool())
+            && live_runtime_id(resolved).as_ref() == Some(&retained.runtime_id)
+            && unsafe { resolved.CachedControlType() }
+                .ok()
+                .and_then(semantic_role)
+                == Some(retained.candidate.role)
+    }
+}
+
+pub(super) struct ActiveLabels {
+    path: PathBuf,
+    rules: Vec<u8>,
+    scope: AppScope,
+    routes: Vec<(u64, Vec<String>)>,
+}
+
+impl ActiveLabels {
+    pub(super) fn open(
+        automation: &IUIAutomation2,
+        generation: &RetainedGeneration,
+        guard: &impl Fn() -> Result<(), String>,
+    ) -> Result<(Self, ResolvedLabels), String> {
+        let scope = attested_scope(generation.identity).ok_or(UNAVAILABLE)?;
+        let path = local_path().ok_or(UNAVAILABLE)?;
+        let rules = read_rules(&path).ok_or(UNAVAILABLE)?;
+        let book = AliasBook::parse(std::str::from_utf8(&rules).map_err(|_| UNAVAILABLE)?)
+            .map_err(|_| UNAVAILABLE)?;
+        let mut walker = RouteWalker::new(automation, generation).ok_or(UNAVAILABLE)?;
+        let mut resolved = Vec::new();
+        let mut routes = Vec::new();
+        for rule in book.scoped_rules(&scope) {
+            if let Some(element) = walker.resolve(rule.route, guard) {
+                // Only a unique exact candidate from this existing generation.
+                // No geometry or provider evidence is created by reading TOML.
+                let runtime_id = live_runtime_id(&element).ok_or(UNAVAILABLE)?;
+                let mut matches = generation.candidates.values().filter(|row| {
+                    row.runtime_id == runtime_id && rule.matches_candidate(&row.candidate)
+                });
+                if let Some(retained) = matches.next()
+                    && matches.next().is_none()
+                    && walker.same_target(&element, retained)
+                {
+                    let id = retained.candidate.target.id;
+                    resolved.push((id, rule.label.to_owned()));
+                    routes.push((id, rule.route.to_vec()));
+                }
+            }
+            guard()?;
+        }
+        if resolved.is_empty() {
+            return Err(UNAVAILABLE.into());
+        }
+        Ok((
+            Self {
+                path,
+                rules,
+                scope,
+                routes,
+            },
+            resolved,
+        ))
+    }
+
+    pub(super) fn verify(
+        &self,
+        automation: &IUIAutomation2,
+        generation: &RetainedGeneration,
+        retained: &RetainedCandidate,
+        guard: &impl Fn() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let route = self
+            .routes
+            .iter()
+            .find(|(id, _)| *id == retained.candidate.target.id)
+            .map(|(_, route)| route)
+            .ok_or(CHANGED)?;
+        if attested_scope(generation.identity).as_ref() != Some(&self.scope)
+            || read_rules(&self.path).as_deref() != Some(self.rules.as_slice())
+        {
+            return Err(CHANGED.into());
+        }
+        let mut walker = RouteWalker::new(automation, generation).ok_or(CHANGED)?;
+        let element = walker.resolve(route, guard).ok_or(CHANGED)?;
+        if !walker.same_target(&element, retained) {
+            return Err(CHANGED.into());
+        }
+        guard()
+    }
+}

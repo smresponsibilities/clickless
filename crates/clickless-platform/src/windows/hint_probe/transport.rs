@@ -4,6 +4,7 @@ mod failure;
 mod job;
 mod pipe;
 
+use clickless_core::hints::alias_book::{MAX_RULES, ResolvedLabels};
 use clickless_core::hints::snapshot::{DiscoverySnapshot, SelectionToken};
 use clickless_core::hints::wire::payload::{
     decode_snapshot, decode_token, encode_snapshot, encode_token,
@@ -34,6 +35,70 @@ fn decode_search_ids(bytes: &[u8]) -> Result<Vec<u64>, String> {
         return Err("Invalid semantic search reply".into());
     }
     Ok(ids)
+}
+
+// Fixed-width rows transfer only ephemeral IDs and user-defined ASCII
+// labels. Native package names, control paths and input files stay in worker.
+fn encode_saved_labels(labels: ResolvedLabels) -> Vec<u8> {
+    labels
+        .into_iter()
+        .flat_map(|(id, label)| {
+            let mut row = [0_u8; 12];
+            row[..8].copy_from_slice(&id.to_le_bytes());
+            row[8] = label.len() as u8;
+            row[9..9 + label.len()].copy_from_slice(label.as_bytes());
+            row
+        })
+        .collect()
+}
+
+fn decode_saved_labels(bytes: &[u8]) -> Result<ResolvedLabels, String> {
+    let count = bytes.len() / 12;
+    if count * 12 != bytes.len() || !(1..=MAX_RULES).contains(&count) {
+        return Err("Invalid saved label reply".into());
+    }
+    let mut labels = Vec::with_capacity(count);
+    let mut seen = std::collections::HashSet::with_capacity(count);
+    let mut remaining = bytes;
+    while let Some((row, rest)) = remaining.split_first_chunk::<12>() {
+        let id = u64::from_le_bytes(row[..8].try_into().unwrap());
+        let len = usize::from(row[8]);
+        if id == 0
+            || !seen.insert(id)
+            || !(1..=3).contains(&len)
+            || !row[9..9 + len].iter().all(|key| b"asdfghjkl".contains(key))
+            || row[9 + len..].iter().any(|&byte| byte != 0)
+        {
+            return Err("Invalid saved label reply".into());
+        }
+        labels.push((
+            id,
+            std::str::from_utf8(&row[9..9 + len]).unwrap().to_owned(),
+        ));
+        remaining = rest;
+    }
+    Ok(labels)
+}
+
+#[cfg(test)]
+mod saved_label_wire_tests {
+    use super::*;
+
+    #[test]
+    fn saved_labels_export_only_well_formed_ephemeral_ids_and_short_labels() {
+        let labels = vec![(7, "a".into()), (8, "ssd".into())];
+        let bytes = encode_saved_labels(labels.clone());
+        assert_eq!(bytes.len(), 24);
+        assert_eq!(decode_saved_labels(&bytes).unwrap(), labels);
+        assert!(decode_saved_labels(&[]).is_err());
+        assert!(decode_saved_labels(&bytes[..23]).is_err());
+        for (i, byte) in [(0, 0), (8, 0), (8, 4), (9, b'X'), (10, b'd'), (12, 7)] {
+            let mut bad = bytes.clone();
+            bad[i] = byte;
+            assert!(decode_saved_labels(&bad).is_err(), "byte {i}");
+        }
+        assert!(decode_saved_labels(&bytes.repeat(MAX_RULES)).is_err());
+    }
 }
 
 fn deadline() -> Instant {
@@ -114,6 +179,18 @@ pub fn worker_entry() -> Option<Result<(), String>> {
                         session.discover(request.epoch, generation)?
                     };
                     Ok(encode_snapshot(&snapshot))
+                })(),
+                Kind::SavedLabels => (|| {
+                    let generation = u64::from_le_bytes(
+                        payload
+                            .as_slice()
+                            .try_into()
+                            .map_err(|_| "Invalid discovery request")?,
+                    );
+                    let provider = provider.as_mut().ok_or("Provider unavailable")?;
+                    Ok(encode_saved_labels(
+                        provider.open_saved_labels(request.epoch, generation)?,
+                    ))
                 })(),
                 Kind::Search => (|| {
                     let (generation, query) = payload
@@ -430,6 +507,19 @@ impl Worker {
             }
             Ok(receipt)
         })
+    }
+
+    pub fn saved_labels(
+        &mut self,
+        generation: u64,
+        until: Instant,
+    ) -> Result<ResolvedLabels, String> {
+        self.transact(
+            Kind::SavedLabels,
+            &generation.to_le_bytes(),
+            until,
+            decode_saved_labels,
+        )
     }
 
     pub fn search(
