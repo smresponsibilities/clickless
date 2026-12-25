@@ -95,6 +95,21 @@ pub fn place_badge(
     size: (i64, i64),
     occupied: &[Rect],
 ) -> Option<Rect> {
+    place_badge_with(target, monitor, size, |badge| {
+        occupied
+            .iter()
+            .any(|other| intersection(badge, *other).is_some())
+    })
+}
+
+// Keep the same candidate order and exact geometry when an index is used
+// to narrow the rectangles that could overlap.
+pub(super) fn place_badge_with(
+    target: Rect,
+    monitor: Rect,
+    size: (i64, i64),
+    mut collides: impl FnMut(Rect) -> bool,
+) -> Option<Rect> {
     let clipped = intersection(target, monitor)?;
     let (right, bottom) = edges(clipped)?;
     let (mr, mb) = edges(monitor)?;
@@ -118,10 +133,7 @@ pub fn place_badge(
     ];
     for (x, y) in anchors {
         let badge = Rect::new(x.clamp(monitor.x, max_x), y.clamp(monitor.y, max_y), w, h);
-        if occupied
-            .iter()
-            .all(|other| intersection(badge, *other).is_none())
-        {
+        if !collides(badge) {
             return Some(badge);
         }
     }

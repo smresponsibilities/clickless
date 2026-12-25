@@ -1163,6 +1163,8 @@ impl Runtime {
     }
 
     fn redraw(&mut self) -> Result<(), String> {
+        #[cfg(feature = "test-fixture-target")]
+        let layout_started = Instant::now();
         let snapshot = self
             .controller
             .snapshot()
@@ -1239,6 +1241,15 @@ impl Runtime {
             && session.submitted_query.is_some()
             && frame.step_ranked(&session.ranked_matches, false).is_some();
         let result_focused = frame.focused_target().is_some();
+        #[cfg(feature = "test-fixture-target")]
+        if self.fixture_input.is_some() {
+            crate::gui_error::log_event(&format!(
+                "semantic presentation stage: badge_layout_us={} frame_cells={} overflow={}",
+                layout_started.elapsed().as_micros(),
+                frame.frame().cells.len(),
+                frame.overflow().len(),
+            ));
+        }
         // Until the new focus has actually painted, an action belongs to no
         // current results frame. Keep the hook's one-event boundary intact.
         self.capture.ready = false;

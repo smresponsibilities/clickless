@@ -1,5 +1,5 @@
 //! Semantic badge presentation. Geometry only: never a pointer destination.
-use super::geometry::{intersection, place_badge};
+use super::geometry::{intersection, place_badge_with};
 use super::search::{MAX_TYPED_QUERY, QueryDraft, UnicodeEntry, is_query_character};
 use super::{Hint, MAX_TARGETS};
 use crate::backend::overlay::frame_bounds;
@@ -88,12 +88,173 @@ fn valid_monitor(rect: Rect) -> bool {
             .is_some_and(|y| i32::try_from(y).is_ok())
 }
 
+const INDEXED_LAYOUT_MIN_TARGETS: usize = 150;
+const MAX_BADGE_TILE_SLOTS: usize = 32_768;
+
+enum OccupiedBadges {
+    Linear(Vec<Rect>),
+    Tiled(BadgeTiles),
+}
+
+struct TileEntry {
+    rectangle: usize,
+    next: usize,
+}
+
+struct BadgeTiles {
+    left: i64,
+    top: i64,
+    columns: usize,
+    heads: Vec<usize>,
+    entries: Vec<TileEntry>,
+    rectangles: Vec<Rect>,
+    complete: bool,
+}
+
+// Match the fixed badge size. Each placed badge touches at most four
+// tiles, including at negative desktop origins. A tile hit is only a
+// broad-phase test; always check real geometric overlap.
+fn badge_tiles(badge: Rect) -> impl Iterator<Item = (i64, i64)> {
+    let (w, h) = BADGE_SIZE;
+    let left = badge.x.div_euclid(w);
+    let right = badge.x.saturating_add(w - 1).div_euclid(w);
+    let top = badge.y.div_euclid(h);
+    let bottom = badge.y.saturating_add(h - 1).div_euclid(h);
+    (top..=bottom).flat_map(move |y| (left..=right).map(move |x| (x, y)))
+}
+
+impl BadgeTiles {
+    fn new(monitors: &[Rect], expected: usize) -> Option<Self> {
+        let (w, h) = BADGE_SIZE;
+        let left = monitors.iter().map(|r| r.x.div_euclid(w)).min()?;
+        let top = monitors.iter().map(|r| r.y.div_euclid(h)).min()?;
+        let right = monitors
+            .iter()
+            .map(|r| r.x.saturating_add(r.width - 1).div_euclid(w))
+            .max()?;
+        let bottom = monitors
+            .iter()
+            .map(|r| r.y.saturating_add(r.height - 1).div_euclid(h))
+            .max()?;
+        let columns = usize::try_from(right.checked_sub(left)?.checked_add(1)?).ok()?;
+        let rows = usize::try_from(bottom.checked_sub(top)?.checked_add(1)?).ok()?;
+        let slots = columns.checked_mul(rows)?;
+        if !(1..=MAX_BADGE_TILE_SLOTS).contains(&slots) {
+            return None; // Unusually wide or gapped desktops stay linear.
+        }
+        Some(Self {
+            left,
+            top,
+            columns,
+            // Entry zero is the end of a bin. The pool avoids allocating a
+            // Vec per tile while keeping the exact original rectangles.
+            heads: vec![0; slots],
+            entries: vec![TileEntry {
+                rectangle: 0,
+                next: 0,
+            }],
+            rectangles: Vec::with_capacity(expected),
+            complete: true,
+        })
+    }
+
+    fn slot(&self, x: i64, y: i64) -> Option<usize> {
+        let dx = usize::try_from(x.checked_sub(self.left)?).ok()?;
+        let dy = usize::try_from(y.checked_sub(self.top)?).ok()?;
+        if dx >= self.columns {
+            return None;
+        }
+        let slot = dy.checked_mul(self.columns)?.checked_add(dx)?;
+        (slot < self.heads.len()).then_some(slot)
+    }
+
+    fn overlaps(&self, badge: Rect) -> bool {
+        let overlaps = |other: &Rect| intersection(badge, *other).is_some();
+        if !self.complete {
+            return self.rectangles.iter().any(overlaps);
+        }
+        for (x, y) in badge_tiles(badge) {
+            let Some(slot) = self.slot(x, y) else {
+                return self.rectangles.iter().any(overlaps);
+            };
+            let mut id = self.heads[slot];
+            while id != 0 {
+                let entry = &self.entries[id];
+                if overlaps(&self.rectangles[entry.rectangle]) {
+                    return true;
+                }
+                id = entry.next;
+            }
+        }
+        false
+    }
+
+    fn add(&mut self, badge: Rect) {
+        let index = self.rectangles.len();
+        self.rectangles.push(badge);
+        if self.complete {
+            for (x, y) in badge_tiles(badge) {
+                let Some(slot) = self.slot(x, y) else {
+                    self.complete = false;
+                    return;
+                };
+                self.entries.push(TileEntry {
+                    rectangle: index,
+                    next: self.heads[slot],
+                });
+                self.heads[slot] = self.entries.len() - 1;
+            }
+        }
+    }
+}
+
+impl OccupiedBadges {
+    fn new(indexed: bool, expected: usize, monitors: &[Rect]) -> Self {
+        if indexed && let Some(tiles) = BadgeTiles::new(monitors, expected) {
+            Self::Tiled(tiles)
+        } else {
+            Self::Linear(Vec::with_capacity(expected))
+        }
+    }
+
+    fn overlaps(&self, badge: Rect) -> bool {
+        match self {
+            Self::Linear(rects) => rects
+                .iter()
+                .any(|other| intersection(badge, *other).is_some()),
+            Self::Tiled(tiles) => tiles.overlaps(badge),
+        }
+    }
+
+    fn add(&mut self, badge: Rect) {
+        debug_assert_eq!((badge.width, badge.height), BADGE_SIZE);
+        match self {
+            Self::Linear(rects) => rects.push(badge),
+            Self::Tiled(tiles) => tiles.add(badge),
+        }
+    }
+}
+
 fn badges(
     hints: &[&Hint],
     monitors: &[Rect],
     reserved: &[Rect],
 ) -> (Vec<OverlayCell>, Vec<u64>, Vec<String>) {
-    let mut occupied = reserved.to_vec();
+    badges_with_strategy(
+        hints,
+        monitors,
+        reserved,
+        hints.len() >= INDEXED_LAYOUT_MIN_TARGETS,
+    )
+}
+
+fn badges_with_strategy(
+    hints: &[&Hint],
+    monitors: &[Rect],
+    reserved: &[Rect],
+    indexed: bool,
+) -> (Vec<OverlayCell>, Vec<u64>, Vec<String>) {
+    let mut occupied = OccupiedBadges::new(indexed, hints.len(), monitors);
     let mut cells = Vec::new();
     let mut direct = Vec::new();
     let mut overflow = Vec::new();
@@ -103,9 +264,16 @@ fn badges(
             .filter(|monitor| {
                 intersection(hint.target.bounds, **monitor) == Some(hint.target.bounds)
             })
-            .find_map(|monitor| place_badge(hint.target.bounds, *monitor, BADGE_SIZE, &occupied));
+            .find_map(|monitor| {
+                place_badge_with(hint.target.bounds, *monitor, BADGE_SIZE, |test| {
+                    reserved
+                        .iter()
+                        .any(|panel| intersection(test, *panel).is_some())
+                        || occupied.overlaps(test)
+                })
+            });
         if let Some(rect) = badge {
-            occupied.push(rect);
+            occupied.add(rect);
             cells.push(OverlayCell {
                 rect,
                 label: hint.label.clone(),
@@ -449,6 +617,125 @@ pub fn status_frame(
 mod tests {
     use super::*;
     use crate::hints::{HintSession, Target};
+
+    fn fixture_targets(monitors: &[Rect], count: usize, seed: u64, crowded: bool) -> Vec<Hint> {
+        let mut random = seed;
+        (0..count)
+            .map(|id| {
+                random = random
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                let monitor = monitors[id % monitors.len()];
+                let spread = if crowded {
+                    (monitor.width.min(720), monitor.height.min(280))
+                } else {
+                    (monitor.width, monitor.height)
+                };
+                let x = monitor.x + ((random >> 32) as i64).rem_euclid(spread.0 - 42);
+                let y = monitor.y + ((random >> 9) as i64).rem_euclid(spread.1 - 23);
+                let mut label = [b'a'; 3];
+                let mut n = id;
+                for digit in label.iter_mut().rev() {
+                    *digit = super::super::ALPHABET[n % 9];
+                    n /= 9;
+                }
+                Hint {
+                    target: super::super::Target {
+                        id: id as u64 + 1,
+                        bounds: Rect::new(x, y, 42, 23),
+                    },
+                    label: String::from_utf8(label.to_vec()).unwrap(),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn tiled_badges_match_linear_at_negative_origins_and_next_to_status_panels() {
+        let monitors = [
+            Rect::new(-1920, -200, 1920, 1080),
+            Rect::new(100, 40, 1600, 900),
+        ];
+        for n in [50, 95, 96, 150, 340, 729] {
+            for seed in 1..=6 {
+                let hints = fixture_targets(&monitors, n, seed, seed % 2 == 0);
+                let refs: Vec<_> = hints.iter().collect();
+                for panel in [Vec::new(), vec![Rect::new(-1920, -200, 768, 36 * 7)]] {
+                    let (flat, flat_direct, flat_overflow) =
+                        badges_with_strategy(&refs, &monitors, &panel, false);
+                    let (bins, bins_direct, bins_overflow) =
+                        badges_with_strategy(&refs, &monitors, &panel, true);
+                    assert_eq!(flat_direct, bins_direct);
+                    assert_eq!(flat_overflow, bins_overflow);
+                    assert!(
+                        flat.iter()
+                            .map(|r| (r.rect, &r.label))
+                            .eq(bins.iter().map(|r| (r.rect, &r.label)))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tile_space_is_bounded_and_outside_insert_falls_back_to_exact_scan() {
+        let monitors = [
+            Rect::new(-600_000, 0, 1920, 1080),
+            Rect::new(0, 0, 1920, 1080),
+        ];
+        assert!(matches!(
+            OccupiedBadges::new(true, 600, &monitors),
+            OccupiedBadges::Linear(_)
+        ));
+        let mut tiles = BadgeTiles::new(&[Rect::new(-100, -70, 200, 150)], 10).unwrap();
+        let outside = Rect::new(150, 40, 64, 36);
+        tiles.add(outside);
+        assert!(!tiles.complete);
+        assert!(tiles.overlaps(Rect::new(151, 49, 64, 36)));
+        assert!(!tiles.overlaps(Rect::new(-60, -30, 64, 36)));
+    }
+
+    #[test]
+    #[ignore = "opt-in microbenchmark; reports paired measurements without a timing assertion"]
+    fn compare_badge_layout_strategies() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let monitors = [
+            Rect::new(-1920, -200, 1920, 1080),
+            Rect::new(100, 40, 1600, 900),
+        ];
+        let panel = [Rect::new(-1920, -200, 768, 36 * 4)];
+        for crowded in [false, true] {
+            for n in [50, 96, 150, 340, 729] {
+                let hints = fixture_targets(&monitors, n, 2718, crowded);
+                let refs: Vec<_> = hints.iter().collect();
+                let mut samples = [Vec::new(), Vec::new()];
+                for batched in 0..21 {
+                    for indexed in [batched % 2 == 1, batched % 2 == 0] {
+                        let start = Instant::now();
+                        for _ in 0..20 {
+                            black_box(badges_with_strategy(
+                                black_box(&refs),
+                                &monitors,
+                                &panel,
+                                indexed,
+                            ));
+                        }
+                        samples[usize::from(indexed)]
+                            .push(start.elapsed().as_secs_f64() * 1e6 / 20.0);
+                    }
+                }
+                for series in &mut samples {
+                    series.sort_by(f64::total_cmp);
+                }
+                println!(
+                    "badge layout crowded={crowded} targets={n}: linear p50={:.2}us p95={:.2}us tiled p50={:.2}us p95={:.2}us",
+                    samples[0][10], samples[0][19], samples[1][10], samples[1][19]
+                );
+            }
+        }
+    }
 
     #[test]
     fn unsupported_native_key_keeps_the_draft_visible_and_has_no_selectable_target() {
