@@ -67,7 +67,7 @@ Owner role: Input reviewer. 16 cases.
 | I-16 | Legacy modes | Grid/free before and after semantic | Unchanged existing behavior |
 
 ## P1 direct click
-Owner role: Windows input engineer. 16 cases.
+Owner role: Windows input engineer. 18 cases.
 
 | ID | Scenario | Procedure | Expected result |
 |---|---|---|---|
@@ -87,6 +87,8 @@ Owner role: Windows input engineer. 16 cases.
 | C-14 | Double prepare | Replay PrepareClick | Second refused |
 | C-15 | Unseen badge | Select occluded/unrendered label | No output |
 | C-16 | Right/middle | Arm with F4/F5, then select a visible native label | Exactly one matching down/up on the target, zero events on the decoy; double remains out of scope |
+| C-17 | Focus and type | Arm F10, choose a visible text-field hint | Native focus readback matches the exact field; no pointer movement, click or label leakage; next ordinary key reaches the field |
+| C-18 | Stale/unavailable focus | Refuse stale deadline, changed target, or unfocusable control | No fallback, refocus, click or typing. An already-dispatched provider operation cannot be recalled. |
 
 ## P1 name search
 Owner role: Text/privacy engineer. 18 cases.

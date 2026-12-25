@@ -1,5 +1,5 @@
 //! UI Automation discovery and verification. Diagnostic discovery remains read-only.
-//! Explicit search reads bounded transient names; scoped scroll is the only provider action.
+//! Explicit search reads bounded transient names; only scoped scroll and focus may call native provider actions.
 use ::windows::Win32::Foundation::{HWND, POINT};
 use ::windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
@@ -33,6 +33,7 @@ use clickless_core::hints::snapshot::{
     Candidate, CoordinateSpace, DiscoverySnapshot, Monitor, PointOrigin, SelectionToken,
     SemanticRole, WindowIdentity as SnapshotWindow,
 };
+use clickless_core::hints::wire::action_tick_is_current;
 use clickless_core::hints::{MAX_TARGETS, Target};
 use std::collections::{HashMap, HashSet};
 pub mod daemon_scope;
@@ -445,8 +446,15 @@ struct RetainedGeneration {
     click_prepared: bool,
 }
 
-/// Thread-affine, read-only provider session. COM references are dropped
-/// before the apartment. No method can inject input.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VerifyMode {
+    ReadOnly,
+    PrepareClick,
+    Focus(u64),
+}
+
+/// Thread-affine provider session. COM references are dropped before the
+/// apartment. No method can inject pointer or keyboard input.
 pub struct ProbeSession {
     retained: Option<RetainedGeneration>,
     fixture: Option<(HWND, WindowIdentity)>,
@@ -1173,26 +1181,55 @@ impl ProbeSession {
     /// evidence only, not dispatch authority. The supervisor must also
     /// enforce a cumulative request deadline and daemon-side scope.
     pub fn verify(&mut self, token: SelectionToken) -> Result<SelectionToken, String> {
-        self.verify_mode(token, false)
+        self.verify_mode(token, VerifyMode::ReadOnly)
     }
 
     /// First click check retains the generation only on success. The
     /// second check is the normal one-shot verify, after pointer movement.
     pub fn prepare_click(&mut self, token: SelectionToken) -> Result<SelectionToken, String> {
-        self.verify_mode(token, true)
+        self.verify_mode(token, VerifyMode::PrepareClick)
+    }
+
+    /// One UIA focus action on the exact visible, live target. Never type
+    /// for the user, click, retry, or substitute a neighboring control.
+    pub fn focus(
+        &mut self,
+        token: SelectionToken,
+        deadline: u64,
+    ) -> Result<SelectionToken, String> {
+        self.verify_mode(token, VerifyMode::Focus(deadline))
     }
 
     fn verify_mode(
         &mut self,
         token: SelectionToken,
-        prepare_click: bool,
+        mode: VerifyMode,
     ) -> Result<SelectionToken, String> {
+        use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        let check_focus_deadline = || {
+            if let VerifyMode::Focus(deadline) = mode
+                && !action_tick_is_current(unsafe { GetTickCount64() }, deadline)
+            {
+                return Err("Semantic focus deadline expired");
+            }
+            Ok(())
+        };
         let mut generation = self
             .retained
             .take()
             .ok_or("No active discovery generation")?;
+        check_focus_deadline()?;
+        if let VerifyMode::Focus(_) = mode {
+            if self.fixture.is_some() {
+                return Err("Read-only fixture scope cannot focus".into());
+            }
+            if token.candidate.point_origin != PointOrigin::ProviderPoint {
+                return Err("Native focus requires a provider point".into());
+            }
+        }
         if generation.scroll_mode
-            || (prepare_click && generation.click_prepared)
+            || (mode != VerifyMode::ReadOnly && generation.click_prepared)
             || token.worker_epoch != generation.epoch
             || token.generation != generation.generation
             || token.window != generation.snapshot_window
@@ -1219,6 +1256,11 @@ impl ProbeSession {
             return Err("Native window or display identity changed".into());
         }
         let element = &retained.element;
+        if let VerifyMode::Focus(_) = mode
+            && !unsafe { element.CurrentIsKeyboardFocusable() }.is_ok_and(|v| v.as_bool())
+        {
+            return Err("Selected control is not keyboard focusable".into());
+        }
         let (x, y) = token.candidate.point;
         let point = POINT {
             x: i32::try_from(x).map_err(|_| "Invalid native point")?,
@@ -1290,6 +1332,7 @@ impl ProbeSession {
         let walker =
             unsafe { self.automation.RawViewWalker() }.map_err(|_| "Raw UIA view unavailable")?;
         for hop in 0..=8 {
+            check_focus_deadline()?;
             self.guard(window, started, revision)?;
             if unsafe { self.automation.CompareElements(element, &hit) }
                 .map_err(|_| "Native identity comparison failed")?
@@ -1297,9 +1340,40 @@ impl ProbeSession {
             {
                 self.guard(window, started, revision)?;
                 self.check_fixture_scope(window)?;
-                if prepare_click {
-                    generation.click_prepared = true;
-                    self.retained = Some(generation);
+                match mode {
+                    VerifyMode::ReadOnly => {}
+                    VerifyMode::PrepareClick => {
+                        generation.click_prepared = true;
+                        self.retained = Some(generation);
+                    }
+                    VerifyMode::Focus(_) => {
+                        check_focus_deadline()?;
+                        if [1, 2, 4, 5, 6, 0x10, 0x11, 0x12, 0x5b, 0x5c]
+                            .iter()
+                            .any(|&vk| unsafe { GetAsyncKeyState(vk) } < 0)
+                        {
+                            return Err("Held button or modifier prevents semantic focus".into());
+                        }
+                        self.guard(window, started, revision)?;
+                        check_focus_deadline()?;
+                        // An in-flight UIA call cannot be recalled. No
+                        // retries, and an unmatched receipt fails closed.
+                        unsafe { element.SetFocus() }
+                            .map_err(|_| "Native focus delivery uncertain")?;
+                        let focused = unsafe { self.automation.GetFocusedElement() }
+                            .map_err(|_| "Native focus readback unavailable")?;
+                        if !unsafe { self.automation.CompareElements(element, &focused) }
+                            .is_ok_and(|v| v.as_bool())
+                            || live_runtime_id(&focused).as_ref() != Some(&retained.runtime_id)
+                        {
+                            return Err("Native focus did not resolve to selected control".into());
+                        }
+                        check_focus_deadline()?;
+                        self.guard(window, started, revision)?;
+                        if WindowIdentity::capture(window)? != generation.identity {
+                            return Err("Native window or display identity changed".into());
+                        }
+                    }
                 }
                 return Ok(token);
             }

@@ -141,6 +141,17 @@ pub fn worker_entry() -> Option<Result<(), String>> {
                     let session = provider.as_mut().ok_or("Provider unavailable")?;
                     Ok(encode_token(session.scroll(token, direction, deadline)?))
                 })(),
+                Kind::Focus => (|| {
+                    let (tick, token_bytes) =
+                        payload.split_at_checked(8).ok_or("Invalid focus request")?;
+                    let deadline = u64::from_le_bytes(tick.try_into().unwrap());
+                    let token = decode_token(token_bytes).map_err(|_| "Invalid focus token")?;
+                    if token.worker_epoch != request.epoch {
+                        return Err("Stale worker epoch".into());
+                    }
+                    let session = provider.as_mut().ok_or("Provider unavailable")?;
+                    Ok(encode_token(session.focus(token, deadline)?))
+                })(),
                 Kind::Verify | Kind::PrepareClick => (|| {
                     let token = decode_token(&payload).map_err(|_| "Invalid verification token")?;
                     if token.worker_epoch != request.epoch {
@@ -391,6 +402,31 @@ impl Worker {
             let receipt = decode_token(bytes).map_err(|_| "Invalid scroll receipt")?;
             if receipt != token {
                 return Err("Stale scroll receipt".into());
+            }
+            Ok(receipt)
+        })
+    }
+
+    pub fn focus(
+        &mut self,
+        token: SelectionToken,
+        until: Instant,
+    ) -> Result<SelectionToken, String> {
+        use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+        let remaining = until
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .min(500) as u64;
+        if remaining == 0 {
+            return Err("Semantic focus deadline expired".into());
+        }
+        let deadline = unsafe { GetTickCount64() }.saturating_add(remaining);
+        let mut payload = deadline.to_le_bytes().to_vec();
+        payload.extend_from_slice(&encode_token(token));
+        self.transact(Kind::Focus, &payload, until, |bytes| {
+            let receipt = decode_token(bytes).map_err(|_| "Invalid native focus receipt")?;
+            if receipt != token {
+                return Err("Stale native focus receipt".into());
             }
             Ok(receipt)
         })

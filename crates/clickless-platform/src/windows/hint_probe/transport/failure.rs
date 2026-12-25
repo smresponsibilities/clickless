@@ -248,7 +248,21 @@ const REASONS: &[&str] = &[
     "Worker server identity mismatch",
     "Worker unavailable",
     "Wrong dense fixture window",
+    "Invalid focus request",
+    "Invalid focus token",
+    "Semantic focus deadline expired",
+    "Read-only fixture scope cannot focus",
+    "Native focus requires a provider point",
+    "Selected control is not keyboard focusable",
+    "Held button or modifier prevents semantic focus",
+    "Native focus delivery uncertain",
+    "Native focus readback unavailable",
+    "Native focus did not resolve to selected control",
 ];
+
+// Code zero is the unknown failure; 255 stays invalid. Prevent wraparound
+// at compile time if another worker failure is added.
+const _: () = assert!(REASONS.len() < u8::MAX as usize);
 
 pub(super) fn encode(reason: &str) -> [u8; 1] {
     let code = REASONS.iter().position(|value| *value == reason);

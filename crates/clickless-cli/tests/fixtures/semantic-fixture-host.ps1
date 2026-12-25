@@ -107,6 +107,47 @@ public sealed class SemanticFixtureHost : IDisposable {
         });
         return result;
     }
+    public Field AddField(int x, int y, int width) {
+        Field result = null;
+        OnUi(delegate {
+            TextBox input = new TextBox();
+            input.AccessibleName = "Synthetic fixture field";
+            input.SetBounds(x, y, width, 24);
+            form.Controls.Add(input);
+            result = new Field(this, input);
+        });
+        return result;
+    }
+
+    public sealed class Field {
+        private readonly SemanticFixtureHost owner;
+        private readonly TextBox input;
+        private readonly Rectangle bounds;
+        private int mouseDown;
+        internal Field(SemanticFixtureHost owner, TextBox input) {
+            this.owner = owner;
+            this.input = input;
+            this.bounds = input.Bounds;
+            input.MouseDown += delegate { Interlocked.Increment(ref mouseDown); };
+        }
+        public int Left { get { return bounds.Left; } }
+        public int Top { get { return bounds.Top; } }
+        public int MouseDownCount { get { return Volatile.Read(ref mouseDown); } }
+        public bool Focused {
+            get {
+                bool focused = false;
+                owner.OnUi(delegate { focused = input.Focused; });
+                return focused;
+            }
+        }
+        public string Text {
+            get {
+                string text = null;
+                owner.OnUi(delegate { text = input.Text; });
+                return text;
+            }
+        }
+    }
     public void RemoveButton(Target target) {
         if (target.owner != this) throw new InvalidOperationException("Foreign fixture target");
         OnUi(delegate {
@@ -153,6 +194,9 @@ public sealed class SemanticFixtureHost : IDisposable {
         public int Top { get { return bounds.Top; } }
         public int Width { get { return bounds.Width; } }
         public int Height { get { return bounds.Height; } }
+        public void FocusControl() {
+            owner.OnUi(delegate { if (!button.Focus()) throw new InvalidOperationException("Cannot focus the fixture decoy"); });
+        }
         public Point PointToScreen(Point point) { return ToScreen(handle, point); }
         public void SetBounds(int x, int y, int width, int height) {
             owner.OnUi(delegate {

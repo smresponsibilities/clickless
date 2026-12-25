@@ -495,7 +495,66 @@ try {
             $rightBefore = $trial.Right
             $middleBefore = $trial.Middle
         }
+        Until 'fresh worker before focus fixture' 3500 {
+            (Worker-PreparedCount) -gt $previousPrepared
+        }
+        $form.ClientSize = New-Object Drawing.Size(440, 340)
+        $field = $form.AddField(120, 265, 200)
+        $other.FocusControl()
+        if ($field.Focused -or $field.Text -ne '') { throw 'Focus fixture did not start on the decoy' }
+        $startFocus = $form.PointToScreen((New-Object Drawing.Point(30, 35)))
+        if (-not [SemanticOracle]::SetCursorPos($startFocus.X, $startFocus.Y)) { throw 'Cannot reset focus cursor' }
+        [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+        Until 'visible original and text-field labels' 2000 {
+            if (-not (Has-Label)) { return $false }
+            $image = Capture-Fixture
+            try { return (Test-BadgePanel $image $field) }
+            finally { $image.Dispose() }
+        }
+        [SemanticOracle]::Key($form.Handle, 0x79, $nonce)
+        Pump 150
+        $armedCursor = [SemanticOracle]::Cursor()
+        if ($field.Focused -or $field.Text -ne '' -or -not (Has-Label) -or
+            $armedCursor.X -ne $startFocus.X -or $armedCursor.Y -ne $startFocus.Y) {
+            throw 'Arming focus changed the field, moved the pointer, or lost the visible labels'
+        }
+        $image = Capture-Fixture
+        try {
+            if (-not (Test-BadgePanel $image $field)) { throw 'Focus fixture has no visible field badge' }
+            # The field is third in spatial order. Verify the actual visible
+            # rendered 'd' rather than inferring from the worker's candidate IDs.
+            $rows = @(1, 1, 13, 19, 17, 15, 0)
+            for ($row = 0; $row -lt 7; $row++) {
+                for ($col = 0; $col -lt 5; $col++) {
+                    $pixel = $image.GetPixel($field.Left + 26 + 3 * $col, $field.Top + 9 + 3 * $row)
+                    $lit = $pixel.R -gt 220 -and $pixel.G -gt 220 -and $pixel.B -gt 220
+                    $dark = $pixel.R -lt 65 -and $pixel.G -lt 65 -and $pixel.B -lt 65
+                    $expected = ($rows[$row] -band (1 -shl (4 - $col))) -ne 0
+                    if (($expected -and -not $lit) -or (-not $expected -and -not $dark)) {
+                        throw 'Focus fixture badge is not the visible field label d'
+                    }
+                }
+            }
+        } finally { $image.Dispose() }
+        [SemanticOracle]::Key($form.Handle, 0x44, $nonce)
+        Until 'exact keyboard focus confirmed and session closed' 2000 {
+            $field.Focused -and
+                -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id) -and
+                (Select-String -LiteralPath $readyLog -SimpleMatch 'semantic fixture: exact focus receipt accepted' -Quiet)
+        }
+        if ($field.Text -ne '') { throw 'The semantic label leaked into the field' }
+        $afterFocus = [SemanticOracle]::Cursor()
+        if ($afterFocus.X -ne $startFocus.X -or $afterFocus.Y -ne $startFocus.Y -or $field.MouseDownCount -ne 0) {
+            throw 'Focus selection moved or clicked the physical pointer'
+        }
+        Assert-ButtonReceipts 1 1
+        [SemanticOracle]::Key($form.Handle, 0x37, $nonce)
+        Until 'ordinary OS key typed into the field after focus' 1500 { $field.Text -eq '7' }
+        Save-Fixture 'parity-focus-and-type.png'
         @{
+            focus_armed_without_output = $true
+            exact_focus_without_move_or_click = $true
+            ordinary_key_typed_after_focus = $true
             typo_corrected_without_reactivation = $true
             rapid_edits_remained_non_invoking_before_submit = $true
             no_match_had_no_actionable_badges_or_clicks = $true

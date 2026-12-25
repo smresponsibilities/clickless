@@ -37,6 +37,7 @@ const ESC: u32 = 0x1b;
 const BACKSPACE: u32 = 0x08;
 const ENTER: u32 = 0x0d;
 const TAB: u32 = 0x09;
+const FOCUS: u32 = 0x79; // F10, visible hints only.
 const UP: u32 = 0x26;
 const DOWN: u32 = 0x28;
 const ERASE_WORD: u32 = 0x71; // F2, scoped to the active search editor.
@@ -55,6 +56,7 @@ enum Intent {
     Letter(char),
     Backspace,
     ToggleClick(Button),
+    ToggleFocus,
     StartSearch,
     QueryChar(char),
     UnicodeEntry,
@@ -233,6 +235,7 @@ impl Capture {
                 || matches!(key.vk, ESC | BACKSPACE | ENTER | SEARCH | SCROLL)
                 || direction.is_some()
                 || alternate_button.is_some()
+                || (!self.query_mode && !self.scroll_mode && key.vk == FOCUS)
                 || result_navigation
                 || (self.query_mode && matches!(key.vk, UNICODE | ERASE_WORD))
                 || if self.query_mode {
@@ -277,6 +280,8 @@ impl Capture {
                 Intent::ScrollDirection(direction)
             } else if key.vk == SEARCH {
                 Intent::StartSearch
+            } else if !self.query_mode && !self.scroll_mode && key.vk == FOCUS {
+                Intent::ToggleFocus
             } else if let Some(button) = alternate_button {
                 Intent::ToggleClick(button)
             } else if result_navigation {
@@ -325,6 +330,7 @@ struct Verify {
 enum Command {
     Verify(Verify),
     PrepareClick(Verify),
+    Focus(Verify),
     DiscoverScroll {
         generation: u64,
         until: Instant,
@@ -347,6 +353,7 @@ enum Reply {
     ClickPrepared(Result<SelectionToken, String>),
     Searched(Result<Vec<u64>, String>),
     Scrolled(Result<SelectionToken, String>),
+    Focused(Result<SelectionToken, String>),
 }
 
 // Check the exact boundary between UI presentation and worker replies.
@@ -426,6 +433,7 @@ fn take_fixture_fault() -> Result<Option<FixtureFault>, String> {
 enum Action {
     Move,
     Click(Button),
+    Focus,
 }
 
 impl Action {
@@ -438,8 +446,17 @@ impl Action {
         }
     }
 
+    fn toggle_focus(self) -> Self {
+        if self == Self::Focus {
+            Self::Move
+        } else {
+            Self::Focus
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
+            Self::Focus => "focus",
             Self::Move => "move",
             Self::Click(Button::Left) => "left click",
             Self::Click(Button::Right) => "right click",
@@ -451,9 +468,11 @@ impl Action {
         let qualifier = if partial { " / partial" } else { "" };
         let help = match (self, filtered, focused) {
             (_, true, true) => " / enter acts / tab / f7",
-            (Self::Move, true, false) => " / tab / enter left / f4 right/f5 mid",
-            (Self::Move, false, _) if partial => " / enter left / f4 right / f5 mid",
-            (Self::Move, false, _) => " / enter left / f4 right / f5 mid / f6 f7",
+            (Self::Move, true, false) => " / tab / enter left / f10 focus",
+            (Self::Move, false, _) if partial => " / enter / f4 f5 / f10 focus",
+            (Self::Move, false, _) => " / enter left / f4 f5 / f10 focus / f7",
+            (Self::Focus, true, false) => " / tab or label / f10 move",
+            (Self::Focus, false, _) => " / label / f10 move / f7",
             (Self::Click(Button::Left), true, false) => " / tab or label / enter move",
             (Self::Click(Button::Right), true, false) => " / tab or label / f4 move",
             (Self::Click(Button::Middle), true, false) => " / tab or label / f5 move",
@@ -465,11 +484,18 @@ impl Action {
     }
 
     fn verified(self, selected: Option<Self>, post_hover: bool) -> Result<Self, &'static str> {
-        if selected == Some(self) && post_hover == matches!(self, Self::Click(_)) {
+        if self != Self::Focus
+            && selected == Some(self)
+            && post_hover == matches!(self, Self::Click(_))
+        {
             Ok(self)
         } else {
             Err("Semantic action did not match its verified phase")
         }
+    }
+
+    fn accepts_focus_receipt(self, selected: Option<Self>, post_hover: bool) -> bool {
+        self == Self::Focus && selected == Some(Self::Focus) && !post_hover
     }
 }
 
@@ -836,6 +862,11 @@ impl Runtime {
                                 break;
                             }
                         }
+                        Command::Focus(verify) => {
+                            let result = worker.focus(verify.token, verify.until);
+                            let _ = reply_tx.send(Reply::Focused(result));
+                            break;
+                        }
                         Command::Verify(verify) => {
                             let result = worker.verify(verify.token, verify.until);
                             let _ = reply_tx.send(Reply::Verified(result));
@@ -1046,8 +1077,13 @@ impl Runtime {
             session.scroll_direction = Some(direction);
             return self.redraw();
         }
-        if session.scroll_mode && matches!(intent, Intent::StartSearch | Intent::ToggleClick(_)) {
-            return Err("Scroll mode cannot search or click".into());
+        if session.scroll_mode
+            && matches!(
+                intent,
+                Intent::StartSearch | Intent::ToggleClick(_) | Intent::ToggleFocus
+            )
+        {
+            return Err("Scroll mode cannot search, focus or click".into());
         }
         if session.scroll_mode
             && session.scroll_direction.is_none()
@@ -1216,6 +1252,10 @@ impl Runtime {
                 self.controller.backspace(scope, now)
             }
             Intent::Activate => return Err("Unexpected semantic activation".into()),
+            Intent::ToggleFocus => {
+                session.action = session.action.toggle_focus();
+                return self.redraw();
+            }
             Intent::ToggleClick(button) => {
                 session.action = session.action.toggle(button);
                 return self.redraw();
@@ -1270,6 +1310,20 @@ impl Runtime {
                     match session.action {
                         Action::Click(_) => Command::PrepareClick(Verify { token, until }),
                         Action::Move => Command::Verify(Verify { token, until }),
+                        Action::Focus => {
+                            // An action runs in a worker only after the
+                            // independent daemon-side hit check, with the
+                            // overlay hidden and this exact label frozen.
+                            self.watch.checked_point(&session.local, token)?;
+                            if Instant::now() >= until
+                                || !self.capture.active
+                                || self.capture.cancelled
+                                || !self.capture.queue.is_empty()
+                            {
+                                return Err("Semantic focus interrupted before dispatch".into());
+                            }
+                            Command::Focus(Verify { token, until })
+                        }
                     }
                 };
                 session
@@ -1358,9 +1412,10 @@ impl Runtime {
         }
         let phase = match &reply {
             Reply::Discovered(_) => ReplyPhase::Discovery,
-            Reply::Verified(_) | Reply::Scrolled(_) | Reply::ClickPrepared(_) => {
-                ReplyPhase::Verification
-            }
+            Reply::Verified(_)
+            | Reply::Scrolled(_)
+            | Reply::ClickPrepared(_)
+            | Reply::Focused(_) => ReplyPhase::Verification,
             Reply::Searched(_) => unreachable!(),
         };
         let boundary = ReplyBoundary {
@@ -1459,6 +1514,34 @@ impl Runtime {
                 self.stop();
                 Ok(())
             }
+            Reply::Focused(result) => {
+                if session.scroll_mode
+                    || !session.action.accepts_focus_receipt(
+                        session.selected_action.take(),
+                        session.click_positioned,
+                    )
+                {
+                    return Err("Unexpected native focus receipt".into());
+                }
+                let observed = result?;
+                let scope = session.scope.ok_or("Semantic scope missing")?;
+                let requested = self
+                    .controller
+                    .selection()
+                    .ok_or("Selection token missing")?;
+                self.watch.still_current(&session.local)?;
+                self.controller
+                    .take_verified(requested, scope, millis(clock), Some(observed))
+                    .ok_or("Native focus receipt did not match")?;
+                // No adapter output: UIA performed only the exact focus
+                // above. Closing the modal owns no subsequent text.
+                self.stop();
+                #[cfg(feature = "test-fixture-target")]
+                if self.fixture_input.is_some() {
+                    crate::gui_error::log_event("semantic fixture: exact focus receipt accepted");
+                }
+                Ok(())
+            }
             Reply::ClickPrepared(result) => {
                 if session.scroll_mode
                     || !matches!(session.selected_action, Some(Action::Click(_)))
@@ -1532,6 +1615,7 @@ impl Runtime {
                         out.click_verified_physical_button(point.0, point.1, button)?
                     }
                     Action::Move => out.move_abs_physical(point.0, point.1)?,
+                    Action::Focus => return Err("Native focus needs an independent receipt".into()),
                 }
                 self.stop();
                 Ok(())
@@ -2002,9 +2086,38 @@ mod tests {
     }
 
     #[test]
+    fn focus_arm_is_visible_hint_only_and_does_not_create_selection() {
+        for (active, query, scroll, expected) in [
+            (false, false, false, None),
+            (true, true, false, None),
+            (true, false, true, None),
+            (true, false, false, Some(Intent::ToggleFocus)),
+        ] {
+            let mut capture = Capture::new(ACTIVATION);
+            capture.active = active;
+            capture.ready = true;
+            capture.query_mode = query;
+            capture.scroll_mode = scroll;
+            for down in [true, true, false] {
+                assert_eq!(
+                    capture.key(key(FOCUS, down, false), true, false, false),
+                    expected.map(|_| true)
+                );
+            }
+            assert_eq!(capture.queue.pop_front(), expected);
+            assert!(capture.queue.is_empty());
+            assert!(capture.owners.is_empty());
+        }
+        assert_eq!(Action::Move.toggle_focus(), Action::Focus);
+        assert_eq!(Action::Focus.toggle_focus(), Action::Move);
+        assert_eq!(Action::Click(Button::Left).toggle_focus(), Action::Focus);
+    }
+
+    #[test]
     fn only_the_armed_post_hover_button_may_dispatch_and_each_badge_banner_fits() {
         let actions = [
             Action::Move,
+            Action::Focus,
             Action::Click(Button::Left),
             Action::Click(Button::Right),
             Action::Click(Button::Middle),
@@ -2023,8 +2136,13 @@ mod tests {
             }
             for selected in [None].into_iter().chain(actions.into_iter().map(Some)) {
                 for hovered in [false, true] {
-                    let correct =
-                        selected == Some(action) && hovered == matches!(action, Action::Click(_));
+                    let correct = action != Action::Focus
+                        && selected == Some(action)
+                        && hovered == matches!(action, Action::Click(_));
+                    assert_eq!(
+                        action.accepts_focus_receipt(selected, hovered),
+                        action == Action::Focus && selected == Some(Action::Focus) && !hovered
+                    );
                     assert_eq!(
                         action.verified(selected, hovered).ok(),
                         correct.then_some(action)

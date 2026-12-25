@@ -90,7 +90,7 @@ pub fn semantic_activation_access(
 
 pub fn semantic_mode_guide(windows: bool, feature: bool) -> Option<&'static str> {
     (windows && feature).then_some(
-        "Hints: Enter arms left click, F4 right, F5 middle. F7 searches; F6 scrolls; Esc closes.",
+        "Hints: Enter left, F4 right, F5 middle, F10 Focus. F6 scrolls; F7 searches; Esc closes.",
     )
 }
 
@@ -104,7 +104,7 @@ pub fn semantic_quick_start(
         ("1. Turn on hints", "Quit Clickless. In standalone Settings, choose F8 or F9, save, then restart. Off stays off."),
         ("2. Find a control", "Press your chosen key. Type a visible label to move only, or press F7, type a name, then Enter. Try “wor set” or “ws” for Workspace Settings. After searching, Tab or Up/Down highlights a visible match; Enter acts only on that highlight."),
         ("3. Correct or stop", "No matches? Backspace edits a letter, F2 erases a word, and F7 clears the query. Enter on an empty search shows all labels. Esc closes without acting."),
-        ("4. Click or scroll", "When labels are visible, Enter arms left click, F4 right click, and F5 middle click. Press the same key again to return to Move. For scroll, press F6, choose a direction, then type the region label. F4/F5 choose half-pages there."),
+        ("4. Act on a label", "Enter arms left click, F4 right click, F5 middle click. F10 arms Focus: select a label, then type normally. For scroll, press F6, choose a direction, then type the region label. F4/F5 choose half-pages there."),
     ])
 }
 
@@ -364,6 +364,7 @@ mod tests {
             "Enter arms left click",
             "F4 right click",
             "F5 middle click",
+            "F10 arms Focus",
             "region label",
         ] {
             assert!(steps[3].1.contains(detail), "{detail}");
@@ -375,7 +376,7 @@ mod tests {
         assert_eq!(semantic_mode_guide(false, true), None);
         assert_eq!(semantic_mode_guide(true, false), None);
         let guide = semantic_mode_guide(true, true).unwrap();
-        for key in ["Enter", "F6", "F7", "Esc"] {
+        for key in ["Enter", "F6", "F7", "F10", "Esc"] {
             assert!(guide.contains(key));
         }
         assert!(
