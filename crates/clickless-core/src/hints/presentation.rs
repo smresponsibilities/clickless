@@ -48,6 +48,33 @@ impl SemanticFrame {
             .find_map(|(id, cell)| (cell.rect == highlighted).then_some(*id))
     }
 
+    /// Traverse scroll badges in painted top-to-bottom, left-to-right
+    /// order. Status, overflow cells and unpainted targets are not stops.
+    pub fn step_spatial(&self, backward: bool) -> Option<u64> {
+        let stops = self
+            .direct
+            .iter()
+            .zip(&self.frame.cells)
+            .map(|(&id, cell)| (cell.rect.y, cell.rect.x, id));
+        let focused = self.focused_target();
+        let here = stops.clone().find(|&(_, _, id)| Some(id) == focused);
+        if backward {
+            stops
+                .clone()
+                .filter(|stop| here.is_none_or(|here| *stop < here))
+                .max()
+                .or_else(|| stops.max())
+                .map(|(_, _, id)| id)
+        } else {
+            stops
+                .clone()
+                .filter(|stop| here.is_none_or(|here| *stop > here))
+                .min()
+                .or_else(|| stops.min())
+                .map(|(_, _, id)| id)
+        }
+    }
+
     /// Step through only directly rendered, ranked matches, wrapping in either
     /// direction. An overflow label, stale ID, or previous prefix is not a focus.
     pub fn step_ranked(&self, ranked: &[u64], backward: bool) -> Option<u64> {
@@ -630,6 +657,38 @@ mod tests {
     use super::*;
     use crate::hints::{HintSession, Target};
 
+    #[test]
+    fn scroll_tab_orders_painted_cells_and_never_visits_overflow() {
+        let bounds = |x, y| Rect::new(x, y, 64, 36);
+        let cell = |x, y, label: &str| OverlayCell {
+            rect: bounds(x, y),
+            label: label.into(),
+        };
+        let mut frame =
+            status_frame(&[Rect::new(-320, -100, 640, 360)], SemanticStatus::Empty).unwrap();
+        frame.frame.cells = vec![
+            cell(-75, 90, "a"),
+            cell(10, 30, "s"),
+            cell(-150, 30, "d"),
+            cell(-320, -100, "scroll"),
+            cell(-320, -64, "f"),
+        ];
+        frame.direct = vec![9, 4, 7];
+        frame.overflow = vec!["f".into()];
+        assert_eq!(frame.step_spatial(false), Some(7));
+        assert_eq!(frame.step_spatial(true), Some(9));
+        assert!(frame.focus(7));
+        assert_eq!(frame.step_spatial(false), Some(4));
+        assert_eq!(frame.step_spatial(true), Some(9));
+        assert!(frame.focus(9));
+        assert_eq!(frame.step_spatial(false), Some(7));
+        assert_eq!(frame.step_spatial(true), Some(4));
+        assert!(!frame.focus(6));
+        frame.direct.clear();
+        assert_eq!(frame.step_spatial(false), None);
+        assert_eq!(frame.step_spatial(true), None);
+    }
+
     fn fixture_targets(monitors: &[Rect], count: usize, seed: u64, crowded: bool) -> Vec<Hint> {
         let mut random = seed;
         (0..count)
@@ -660,6 +719,47 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn scroll_keyboard_tour_matches_independent_visual_order_on_dense_frames() {
+        let monitors = [
+            Rect::new(-1920, -170, 1920, 1080),
+            Rect::new(50, 90, 1600, 900),
+        ];
+        for seed in 1..=4 {
+            let crowded = seed % 2 == 0;
+            // Still test crowded overlap, but leave room for the status
+            // panel. Pathological crowd refusal has its own tests.
+            let candidates =
+                fixture_targets(&monitors, if crowded { 88 } else { 250 }, seed, crowded);
+            for backward in [false, true] {
+                let mut frame = semantic_frame_with_status(
+                    candidates.iter(),
+                    &monitors,
+                    false,
+                    Some("scroll down / tab"),
+                )
+                .unwrap();
+                let mut ordered: Vec<_> = frame
+                    .direct
+                    .iter()
+                    .copied()
+                    .zip(&frame.frame.cells)
+                    .map(|(id, cell)| (cell.rect.y, cell.rect.x, id))
+                    .collect();
+                ordered.sort_unstable();
+                if backward {
+                    ordered.reverse();
+                }
+                assert!(ordered.len() > 8);
+                for &(_, _, expected) in ordered.iter().chain(&ordered[..1]) {
+                    assert_eq!(frame.step_spatial(backward), Some(expected));
+                    assert!(frame.focus(expected));
+                    assert_eq!(frame.focused_target(), Some(expected));
+                }
+            }
+        }
     }
 
     #[test]

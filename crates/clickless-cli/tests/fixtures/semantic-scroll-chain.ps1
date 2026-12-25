@@ -79,6 +79,35 @@ function Badge-Painted([int]$x, [int]$y, [int[]]$rows, [string]$screenshot = '')
         $bitmap.Dispose()
     }
 }
+function Inner-Focused {
+    Assert-Foreground
+    if (-not (Overlay-Visible)) { return $false }
+    $bitmap = New-Object Drawing.Bitmap(1, 1)
+    $graphics = [Drawing.Graphics]::FromImage($bitmap)
+    try {
+        $dc = $graphics.GetHdc()
+        try { [SemanticOracle]::Capture($dc, ($before[0]+2), ($before[1]+2), 1, 1) }
+        finally { $graphics.ReleaseHdc($dc) }
+        Assert-Foreground
+        $pixel = $bitmap.GetPixel(0, 0)
+        return ($pixel.R -ge 252 -and [Math]::Abs([int]$pixel.G - 196) -le 3 -and
+                [Math]::Abs([int]$pixel.B - 64) -le 3)
+    } finally {
+        $graphics.Dispose()
+        $bitmap.Dispose()
+    }
+}
+function Paint-Count {
+    @(Select-String -LiteralPath $log -SimpleMatch 'semantic fixture: labels presented').Count
+}
+function Focus-InnerByTab {
+    for ($step=0; $step -lt 6 -and -not (Inner-Focused); $step++) {
+        $paint = Paint-Count
+        Send-Key 0x09
+        Wait-For 'fresh presentation after region Tab' 1500 { (Paint-Count) -gt $paint }
+    }
+    if (-not (Inner-Focused)) { throw 'Tab could not reach the independently positioned inner scroll badge' }
+}
 function Assert-Offsets([int]$inner) {
     $now = @(Read-Numbers 'scroll-oracle' 8)
     if ($now.Count -ne 8 -or $now[4] -ne $inner -or $now[5] -ne $before[5] -or $now[6] -ne $before[6]) {
@@ -134,10 +163,21 @@ try {
         (Has-Marker 'semantic fixture: new scroll labels presented step=0') -and
             (Badge-Painted $before[0] $before[1] $d)
     }
+    Focus-InnerByTab
+    Send-Key 0x0d
+    Start-Sleep -Milliseconds 125
+    Assert-Offsets 0
+    if (-not (Inner-Focused)) { throw 'Enter without direction discarded the visible selection' }
+    [SemanticOracle]::ShiftTab($hwnd, $nonce)
+    Wait-For 'Shift+Tab left the inner region without invoking it' 1500 { -not (Inner-Focused) }
+    Assert-Offsets 0
+    Send-Key 0x09
+    Wait-For 'forward Tab returns to the same visibly painted inner region' 1500 { Inner-Focused }
     Send-Key 0x28
     Start-Sleep -Milliseconds 125
     Assert-Offsets 0
-    Send-Key 0x44
+    if (-not (Inner-Focused)) { throw 'Direction choice lost the same focused inner badge' }
+    Send-Key 0x0d
     Wait-For 'one real inner scroll and a fresh second-generation badge' 2000 {
         $now = @(Read-Numbers 'scroll-oracle' 8)
         $now.Count -eq 8 -and $now[4] -gt 0 -and
@@ -147,12 +187,17 @@ try {
     $first = @(Read-Numbers 'scroll-oracle' 8)
     Start-Sleep -Milliseconds 250
     Assert-Offsets $first[4]
-    # No second F8 or F6. Deliberately choose a different direction
-    # magnitude, wait for presentation, and explicitly select again.
+    # A successful scroll invalidates the preceding paint and focus.
+    # A new direction by itself still cannot target the previous region.
     Send-Key 0x74
     Start-Sleep -Milliseconds 125
+    if (Inner-Focused) { throw 'Inner region carried focus across native discovery' }
+    Send-Key 0x0d
+    Start-Sleep -Milliseconds 125
     Assert-Offsets $first[4]
-    Send-Key 0x44
+    Focus-InnerByTab
+    Assert-Offsets $first[4]
+    Send-Key 0x0d
     Wait-For 'explicit second effect and another fresh badge' 2000 {
         $now = @(Read-Numbers 'scroll-oracle' 8)
         $now.Count -eq 8 -and $now[4] -gt $first[4] -and
@@ -176,7 +221,9 @@ try {
         independent_viewport = $before[7]
         outer_offset = $second[5]
         sibling_offset = $second[6]
-        no_output_without_next_label = $true
+        keyboard_forward_and_reverse_focus_without_output = $true
+        enter_before_direction_and_after_rediscovery_had_no_effect = $true
+        two_separate_enters_verified_on_fresh_painted_inner_badges = $true
         escape_closed_chain = $true
         unchanged_cursor_and_zero_clicks = $true
     } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'scroll-chain-result.json')

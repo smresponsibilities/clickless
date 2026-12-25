@@ -77,18 +77,31 @@ impl ScrollDirection {
         }
     }
 
+    pub fn name(self) -> &'static str {
+        self.captions().0
+    }
+
     pub fn status(self) -> &'static str {
+        self.captions().1
+    }
+
+    fn captions(self) -> (&'static str, &'static str) {
+        macro_rules! caption {
+            ($label:literal) => {
+                ($label, concat!($label, " / label / esc"))
+            };
+        }
         match self {
-            Self::Up => "scroll up / label / esc",
-            Self::Down => "scroll down / label / esc",
-            Self::Left => "scroll left / label / esc",
-            Self::Right => "scroll right / label / esc",
-            Self::PageUp => "page up / label / esc",
-            Self::PageDown => "page down / label / esc",
-            Self::Top => "top / label / esc",
-            Self::Bottom => "bottom / label / esc",
-            Self::HalfPageUp => "half page up / label / esc",
-            Self::HalfPageDown => "half page down / label / esc",
+            Self::Up => caption!("scroll up"),
+            Self::Down => caption!("scroll down"),
+            Self::Left => caption!("scroll left"),
+            Self::Right => caption!("scroll right"),
+            Self::PageUp => caption!("page up"),
+            Self::PageDown => caption!("page down"),
+            Self::Top => caption!("top"),
+            Self::Bottom => caption!("bottom"),
+            Self::HalfPageUp => caption!("half page up"),
+            Self::HalfPageDown => caption!("half page down"),
         }
     }
 
