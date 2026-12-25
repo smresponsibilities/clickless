@@ -18,7 +18,9 @@ use clickless_core::hints::presentation::{
     semantic_frame_with_status, status_frame, unicode_entry_frame,
 };
 use clickless_core::hints::scroll::ScrollDirection;
-use clickless_core::hints::search::{PageTurn, QueryDraft, QueryEdit, SearchPage, UnicodeEntry};
+use clickless_core::hints::search::{
+    PageTurn, QueryDraft, QueryEdit, SearchPage, SearchStep, UnicodeEntry,
+};
 use clickless_core::hints::snapshot::{
     DiscoverySnapshot, PointOrigin, SelectionToken, SemanticRole,
 };
@@ -1173,6 +1175,10 @@ impl Runtime {
     }
 
     fn redraw(&mut self) -> Result<(), String> {
+        self.redraw_with_edge_focus(None)
+    }
+
+    fn redraw_with_edge_focus(&mut self, backward_edge: Option<bool>) -> Result<(), String> {
         #[cfg(feature = "test-fixture-target")]
         let layout_started = Instant::now();
         let snapshot = self
@@ -1186,6 +1192,21 @@ impl Runtime {
                 .then(|| session.search_page.position(session.ranked_matches.len()))
                 .flatten()
                 .filter(|&(_, pages)| pages > 1);
+        // Requesting the edge is not selecting a target: the renderer
+        // establishes visibility for this new page before focus is chosen.
+        let show_focus_action = session.focused_match.is_some() || backward_edge.is_some();
+        let paged_status = |(page, total), focused| {
+            format!(
+                "{} / {page} of {total} / pgup pgdn{}{}",
+                session.action.label(),
+                if focused { " / enter" } else { " / tab" },
+                if snapshot.truncated() {
+                    " / partial"
+                } else {
+                    ""
+                }
+            )
+        };
         let mut frame = if session.saved_board {
             semantic_frame_with_status(
                 self.controller.visible(),
@@ -1213,25 +1234,12 @@ impl Runtime {
                 Some(&status),
             )?
         } else {
-            let text = if let Some((page, total)) = page_position {
-                format!(
-                    "{} / {page} of {total} / pgup pgdn{}{}",
-                    session.action.label(),
-                    if session.focused_match.is_some() {
-                        " / enter"
-                    } else {
-                        " / tab"
-                    },
-                    if snapshot.truncated() {
-                        " / partial"
-                    } else {
-                        ""
-                    },
-                )
+            let text = if let Some(position) = page_position {
+                paged_status(position, show_focus_action)
             } else {
                 session.action.banner(
                     session.submitted_query.is_some(),
-                    session.focused_match.is_some(),
+                    show_focus_action,
                     snapshot.truncated(),
                 )
             };
@@ -1242,14 +1250,30 @@ impl Runtime {
                 Some(&text),
             )?
         };
-        if let Some(focused) = session.focused_match
+        let wanted_focus = match backward_edge {
+            Some(backward) => frame.step_ranked(&session.ranked_matches, backward),
+            None => session.focused_match,
+        };
+        if backward_edge.is_some() && wanted_focus.is_none() {
+            // No focus means the crowd cannot advertise Enter. Its existing
+            // paging/navigation keys still let the user reach another page.
+            let position = page_position.ok_or("Search edge requested outside ranked pages")?;
+            frame = semantic_frame_with_status(
+                self.controller.visible(),
+                &monitors,
+                snapshot.truncated(),
+                Some(&paged_status(position, false)),
+            )?;
+        }
+        if let Some(focused) = wanted_focus
             && (!session.ranked_matches.contains(&focused) || !frame.focus(focused))
         {
             return Err("Focused semantic result is no longer directly visible".into());
         }
         let search_results = !session.scroll_mode
             && session.submitted_query.is_some()
-            && frame.step_ranked(&session.ranked_matches, false).is_some();
+            && (page_position.is_some()
+                || frame.step_ranked(&session.ranked_matches, false).is_some());
         let result_focused = frame.focused_target().is_some();
         #[cfg(feature = "test-fixture-target")]
         if self.fixture_input.is_some() {
@@ -1267,10 +1291,12 @@ impl Runtime {
         if !self.capture.active || self.capture.cancelled {
             return Err("Semantic presentation interrupted".into());
         }
-        self.session
-            .as_mut()
-            .ok_or("No semantic session")?
-            .presentation = Some(frame);
+        let session = self.session.as_mut().ok_or("No semantic session")?;
+        if backward_edge.is_some() {
+            self.watch.still_current(&session.local)?;
+        }
+        session.focused_match = wanted_focus;
+        session.presentation = Some(frame);
         self.capture.search_results = search_results;
         self.capture.search_paged = page_position.is_some();
         self.capture.result_focused = result_focused;
@@ -1509,14 +1535,48 @@ impl Runtime {
             return Ok(());
         }
         let outcome = match intent {
-            Intent::ChangeSearchPage(turn) => {
-                if !self.capture.search_paged || session.presentation.is_none() {
-                    return Err("Search pages unavailable".into());
-                }
-                let next = session
-                    .search_page
-                    .turn(session.ranked_matches.len(), turn)
-                    .ok_or("Search page missing")?;
+            Intent::ChangeSearchPage(_) | Intent::NavigateResults { .. } => {
+                let frame = session
+                    .presentation
+                    .as_ref()
+                    .ok_or("Results not presented")?;
+                let (next, edge_focus) = match intent {
+                    Intent::ChangeSearchPage(turn) => {
+                        if !self.capture.search_paged {
+                            return Err("Search pages unavailable".into());
+                        }
+                        let next = session
+                            .search_page
+                            .turn(session.ranked_matches.len(), turn)
+                            .ok_or("Search page missing")?;
+                        (next, None)
+                    }
+                    Intent::NavigateResults { backward } => {
+                        if !self.capture.search_results
+                            || !self.controller.touch(scope, now)
+                            || frame.focused_target() != session.focused_match
+                        {
+                            return Err("Search results unavailable".into());
+                        }
+                        let step = session
+                            .search_page
+                            .navigate(
+                                &session.ranked_matches,
+                                frame.focused_target(),
+                                backward,
+                                |id| frame.directly_visible(id),
+                            )
+                            .ok_or("No directly visible search results")?;
+                        match step {
+                            SearchStep::Focus(id) => {
+                                session.focused_match = Some(id);
+                                return self.redraw();
+                            }
+                            SearchStep::Page(next) => (next, Some(backward)),
+                        }
+                    }
+                    _ => unreachable!(),
+                };
                 if next == session.search_page {
                     return Ok(());
                 }
@@ -1527,28 +1587,13 @@ impl Runtime {
                     return Err("Semantic search scope changed".into());
                 }
                 session.search_page = next;
-                // A different set of visible targets must start move-only,
-                // with no label prefix or ranked focus carried forward.
+                // A different page starts move-only with no previous prefix,
+                // focus or action authority, whether reached by edge or jump.
                 session.action = Action::Move;
                 session.selected_action = None;
                 session.focused_match = None;
                 self.capture.clear_results();
-                return self.redraw();
-            }
-            Intent::NavigateResults { backward } => {
-                if !self.capture.search_results || !self.controller.touch(scope, now) {
-                    return Err("Search results unavailable".into());
-                }
-                let frame = session
-                    .presentation
-                    .as_ref()
-                    .ok_or("Results not presented")?;
-                session.focused_match = Some(
-                    frame
-                        .step_ranked(&session.ranked_matches, backward)
-                        .ok_or("No directly visible search results")?,
-                );
-                return self.redraw();
+                return self.redraw_with_edge_focus(edge_focus);
             }
             Intent::ActivateResult => {
                 let focused = session
@@ -2614,6 +2659,30 @@ mod tests {
         c.key(key(0x22, true, false), true, false, false);
         c.key(key(ENTER, true, false), true, false, false);
         assert!(!c.pending_matches_presentation(false));
+    }
+
+    #[test]
+    fn enter_queued_with_navigation_cannot_confirm_unacknowledged_focus() {
+        let mut capture = Capture::new(ACTIVATION);
+        capture.active = true;
+        capture.ready = true;
+        capture.search_results = true;
+        capture.search_paged = true;
+        capture.result_focused = true;
+        assert_eq!(
+            capture.key(key(DOWN, true, false), true, false, false),
+            Some(true)
+        );
+        assert_eq!(
+            capture.key(key(ENTER, true, false), true, false, false),
+            Some(true)
+        );
+        assert!(matches!(
+            capture.queue[0],
+            Intent::NavigateResults { backward: false }
+        ));
+        assert_eq!(capture.queue[1], Intent::ActivateResult);
+        assert!(!capture.pending_matches_presentation(false));
     }
 
     #[test]

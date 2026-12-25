@@ -153,6 +153,15 @@ function Get-VisibleSearchPage($controls) {
         }
     } finally { $image.Dispose() }
 }
+function Get-VisibleSearchFocus($controls, $indices) {
+    if (-not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) { return }
+    $image = Capture-Fixture
+    try {
+        $focused = @($indices | Where-Object { Test-FocusedBadge $image $controls[$_] })
+        if ($focused.Count -gt 1) { throw 'Search painted more than one focus badge' }
+        if ($focused.Count -eq 1) { return $focused[0] }
+    } finally { $image.Dispose() }
+}
 function Test-DoubleGlyph($bitmap, $control, [string]$code) {
     $glyphs = @{
         l = @(12, 4, 4, 4, 4, 14, 0)
@@ -767,6 +776,29 @@ label = "g"
             $next.Count -eq 2 -and @($next | Where-Object { $firstPage -contains $_ }).Count -eq 0
         }
         $lastPage = @(Get-VisibleSearchPage $paging)
+        $script:initialEdge = $null
+        [SemanticOracle]::Key($form.Handle, 0x09, $nonce)
+        Until 'first result on the last page is independently highlighted' 1500 {
+            $script:initialEdge = Get-VisibleSearchFocus $paging $lastPage
+            $null -ne $script:initialEdge
+        }
+        [SemanticOracle]::ShiftTab($form.Handle, $nonce)
+        Until 'reverse tab crosses back to a visible result on the first page' 1500 {
+            ((@(Get-VisibleSearchPage $paging) -join ',') -eq ($firstPage -join ',')) -and
+                ($null -ne (Get-VisibleSearchFocus $paging $firstPage))
+        }
+        Save-Fixture 'parity-ranked-edge-backward.png'
+        [SemanticOracle]::Key($form.Handle, 0x28, $nonce)
+        Until 'Down crosses forward to the same first visible last-page result' 1500 {
+            ((@(Get-VisibleSearchPage $paging) -join ',') -eq ($lastPage -join ',')) -and
+                ((Get-VisibleSearchFocus $paging $lastPage) -eq $script:initialEdge)
+        }
+        Save-Fixture 'parity-ranked-edge-forward.png'
+        $afterEdge = [SemanticOracle]::Cursor()
+        if ($afterEdge.X -ne $pageStartPoint.X -or $afterEdge.Y -ne $pageStartPoint.Y -or
+            $form.ClickCount -ne $pageStartClicks) {
+            throw 'Cross-page keyboard navigation moved or clicked'
+        }
         [SemanticOracle]::Key($form.Handle, 0x24, $nonce)
         Until 'Home restores precisely the first set without choosing' 1500 {
             (@(Get-VisibleSearchPage $paging) -join ',') -eq ($firstPage -join ',')
@@ -822,6 +854,7 @@ label = "g"
             french_direct_accent_after_rejected_dead_key = $true
             layout_change_before_selection_caused_zero_output = $true
             ranked_search_pages_showed_disjoint_results = $true
+            ranked_keyboard_edges_crossed_both_directions_without_output = $true
             page_change_cleared_previously_armed_click = $true
             initials_filtered_without_moving_or_clicking = $true
             ranked_focus_cycled_with_no_cursor_or_click = $true

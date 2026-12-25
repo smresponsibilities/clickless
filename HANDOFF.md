@@ -28,3 +28,7 @@ Baseline ce8e7c08 failed the new “wor set” regression: no IDs instead of two
 ## Native Discover timing evidence (#43)
 
 Red: the existing 50-control artifact dropped the first failed sample; success-only provider metrics could not distinguish a cold request, blocked/aborted UIA work, or a correlated reply with no visible frame. Keep the original timing and failure semantics. Green locally: the receipt classifier checks complete, interrupted, stale, ambiguous, missing, incomplete-presentation, impossible-timeline, and over-budget evidence. The fixture records actual independent pixel and movement stages plus bounded, generation-correlated provider/daemon checkpoints, with no product diagnostics or authorization change. Next: run the exact Windows fixture on an authorized isolated desktop and retain the first failure receipt; do not claim native Windows acceptance from cross-checks.
+
+## Continuous F7 ranked navigation (#43)
+
+Red: Tab/arrow traversal wrapped inside the current page, requiring a separate paging chord to reach lower results. The new dense navigation regressions failed against the prior head before implementation. One navigation step now focuses a currently visible badge or crosses to a new Move-only page, and the new visible edge gets focus only after the frame succeeds. Overflow-only pages have no action target; queued Enter before paint is rejected. The WinForms oracle now checks real focus pixels for backward and forward traversal across pages, without moving or clicking. Native exact-head execution remains open.

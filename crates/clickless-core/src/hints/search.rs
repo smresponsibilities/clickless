@@ -27,6 +27,14 @@ pub enum PageTurn {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SearchPage(usize);
 
+/// Navigation either highlights a currently painted target or requests a
+/// new page. A page request includes no target or activation authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchStep {
+    Focus(u64),
+    Page(SearchPage),
+}
+
 impl SearchPage {
     pub fn position(self, count: usize) -> Option<(usize, usize)> {
         let pages = count.div_ceil(SEARCH_PAGE_SIZE);
@@ -40,6 +48,50 @@ impl SearchPage {
         self.position(ranked.len())?;
         let start = self.0 * SEARCH_PAGE_SIZE;
         Some(&ranked[start..(start + SEARCH_PAGE_SIZE).min(ranked.len())])
+    }
+
+    /// Walk the full ranked list while considering only the active page's
+    /// painted badges. The next page must render before selecting its edge.
+    pub fn navigate(
+        self,
+        ranked: &[u64],
+        focused: Option<u64>,
+        backward: bool,
+        is_visible: impl Fn(u64) -> bool,
+    ) -> Option<SearchStep> {
+        let (_, pages) = self.position(ranked.len())?;
+        let page = self.visible(ranked)?;
+        let edge = || {
+            if backward {
+                page.iter().copied().rev().find(|&id| is_visible(id))
+            } else {
+                page.iter().copied().find(|&id| is_visible(id))
+            }
+        };
+        let next = if let Some(focused) = focused {
+            let pos = page
+                .iter()
+                .position(|&id| id == focused && is_visible(id))?;
+            if backward {
+                page[..pos].iter().copied().rev().find(|&id| is_visible(id))
+            } else {
+                page[pos + 1..].iter().copied().find(|&id| is_visible(id))
+            }
+        } else {
+            edge()
+        };
+        if let Some(id) = next {
+            return Some(SearchStep::Focus(id));
+        }
+        if pages == 1 {
+            return edge().map(SearchStep::Focus);
+        }
+        let index = if backward {
+            self.0.checked_sub(1).unwrap_or(pages - 1)
+        } else {
+            (self.0 + 1) % pages
+        };
+        Some(SearchStep::Page(Self(index)))
     }
 
     pub fn turn(self, count: usize, direction: PageTurn) -> Option<Self> {
@@ -414,6 +466,111 @@ mod tests {
             assert!(draft.insert(ch));
         }
         draft
+    }
+
+    #[test]
+    fn ranked_navigation_walks_visible_edges_of_the_whole_query() {
+        let ranked: Vec<_> = (1..=27).collect();
+        let first = SearchPage::default();
+        let middle = first.turn(ranked.len(), PageTurn::Next).unwrap();
+        let last = first.turn(ranked.len(), PageTurn::Last).unwrap();
+        let visible = |id| [2, 7, 10, 13, 19, 24, 26].contains(&id);
+        assert_eq!(
+            first.navigate(&ranked, None, false, visible),
+            Some(SearchStep::Focus(2))
+        );
+        assert_eq!(
+            first.navigate(&ranked, None, true, visible),
+            Some(SearchStep::Focus(10))
+        );
+        assert_eq!(
+            first.navigate(&ranked, Some(2), false, visible),
+            Some(SearchStep::Focus(7))
+        );
+        assert_eq!(
+            first.navigate(&ranked, Some(10), false, visible),
+            Some(SearchStep::Page(middle))
+        );
+        assert_eq!(
+            middle.navigate(&ranked, Some(13), true, visible),
+            Some(SearchStep::Page(first))
+        );
+        assert_eq!(
+            middle.navigate(&ranked, Some(24), false, visible),
+            Some(SearchStep::Page(last))
+        );
+        assert_eq!(
+            first.navigate(&ranked, Some(2), true, visible),
+            Some(SearchStep::Page(last))
+        );
+        assert_eq!(
+            last.navigate(&ranked, Some(26), false, visible),
+            Some(SearchStep::Page(first))
+        );
+    }
+
+    #[test]
+    fn navigation_never_focuses_unpainted_or_cross_page_ids() {
+        let ranked: Vec<_> = (1..=14).collect();
+        let first = SearchPage::default();
+        let last = first.turn(ranked.len(), PageTurn::Last).unwrap();
+        assert_eq!(
+            first.navigate(&ranked, None, false, |id| id > 12),
+            Some(SearchStep::Page(last))
+        );
+        assert_eq!(first.navigate(&ranked, Some(1), false, |id| id == 3), None);
+        assert_eq!(first.navigate(&ranked, Some(13), true, |_| true), None);
+        assert_eq!(
+            first.navigate(&ranked[..12], Some(3), false, |id| [2, 3].contains(&id)),
+            Some(SearchStep::Focus(2))
+        );
+        assert_eq!(first.navigate(&ranked[..12], None, false, |_| false), None);
+        assert_eq!(first.navigate(&[], None, false, |_| true), None);
+    }
+
+    #[test]
+    fn full_capacity_stepping_remains_ranked_across_empty_and_crowded_pages() {
+        let ranked: Vec<_> = (1..=MAX_TARGETS as u64).rev().collect();
+        let visible = |id: u64| {
+            let position = MAX_TARGETS - id as usize;
+            (position / SEARCH_PAGE_SIZE) % 5 != 2 && position % 7 != 3
+        };
+        let forward: Vec<_> = ranked.iter().copied().filter(|&id| visible(id)).collect();
+        for backward in [false, true] {
+            let mut expected = forward.clone();
+            if backward {
+                expected.reverse();
+            }
+            expected.push(expected[0]);
+            let mut page = SearchPage::default();
+            if backward {
+                page = page.turn(MAX_TARGETS, PageTurn::Last).unwrap();
+            }
+            let mut focus = None;
+            let mut actual = Vec::new();
+            for _ in 0..MAX_TARGETS * 2 {
+                match page.navigate(&ranked, focus, backward, visible).unwrap() {
+                    SearchStep::Focus(id) => focus = Some(id),
+                    SearchStep::Page(next) => {
+                        page = next;
+                        let mut painted = page.visible(&ranked).unwrap().iter().copied();
+                        focus = if backward {
+                            painted.rev().find(|&id| visible(id))
+                        } else {
+                            painted.find(|&id| visible(id))
+                        };
+                    }
+                }
+                if let Some(id) = focus {
+                    assert!(visible(id) && page.visible(&ranked).unwrap().contains(&id));
+                    actual.push(id);
+                    if actual.len() == expected.len() {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(actual, expected);
+        }
     }
 
     #[test]
