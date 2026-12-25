@@ -60,7 +60,7 @@ fn identifier(s: &str) -> bool {
     s.len() <= 96
         && s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
         && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || [b'-', b'_', b'.'].contains(&b))
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 
 impl AppScope {
