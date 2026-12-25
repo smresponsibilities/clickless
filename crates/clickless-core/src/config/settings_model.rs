@@ -103,7 +103,7 @@ pub fn semantic_quick_start(
     (windows && feature).then_some(&[
         ("1. Turn on hints", "Quit Clickless. In standalone Settings, choose F8 or F9, save, then restart. Off stays off."),
         ("2. Find a control", "Press your chosen key. Type a visible label to move only, or press F7, type a name, then Enter. Try “wor set” or “ws” for Workspace Settings. After searching, Tab or Up/Down highlights a visible match; Enter acts only on that highlight."),
-        ("3. Correct or stop", "No matches? Backspace edits a letter, F2 erases a word, and F7 clears the query. Enter on an empty search shows all labels. Esc closes without acting."),
+        ("3. Correct or stop", "Left/Right and Home/End move the caret. Backspace/Delete edit a character, F2 erases a word, and F7 clears. Enter on an empty search shows all labels. Esc closes without acting."),
         ("4. Act on a label", "Enter arms left click, F4 right click, F5 middle click. F10 arms Focus: select a label, then type normally. For scroll, press F6, choose a direction, then type a region label. Wait for fresh labels before another step. F4/F5 choose half-pages."),
     ])
 }

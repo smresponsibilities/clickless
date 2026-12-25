@@ -1,6 +1,6 @@
 //! Semantic badge presentation. Geometry only: never a pointer destination.
 use super::geometry::{intersection, place_badge};
-use super::search::{MAX_TYPED_QUERY, UnicodeEntry, is_query_character};
+use super::search::{MAX_TYPED_QUERY, QueryDraft, UnicodeEntry, is_query_character};
 use super::{Hint, MAX_TARGETS};
 use crate::backend::overlay::frame_bounds;
 use crate::grid::{OverlayCell, OverlayFrame, Rect};
@@ -257,16 +257,7 @@ fn query_preview(query: &str) -> String {
     // Status text uses the existing deterministic ASCII bitmap renderer.
     // Represent each non-ASCII scalar faithfully as a complete U+ token;
     // keep the most recent text visible on even the smallest allowed width.
-    let tokens: Vec<_> = query
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii() {
-                ch.to_string()
-            } else {
-                format!(" u+{:04x} ", ch as u32)
-            }
-        })
-        .collect();
+    let tokens: Vec<_> = query.chars().map(query_token).collect();
     let total: usize = tokens.iter().map(String::len).sum();
     if total <= QUERY_PREVIEW_WIDTH {
         return tokens.concat();
@@ -280,6 +271,48 @@ fn query_preview(query: &str) -> String {
         })
         .map_or(0, |i| i + 1);
     format!("... {}", tokens[start..].concat())
+}
+
+fn query_token(ch: char) -> String {
+    if ch.is_ascii() {
+        ch.to_string()
+    } else {
+        format!(" u+{:04x} ", ch as u32)
+    }
+}
+
+/// Crop from both ends rather than hiding the caret; within the compact
+/// renderer, every visible code-point token stays intact.
+fn query_at_caret(draft: &QueryDraft) -> String {
+    let (before, after) = draft.around_caret();
+    let left: Vec<_> = before.chars().map(query_token).collect();
+    let right: Vec<_> = after.chars().map(query_token).collect();
+    if left.iter().chain(&right).map(String::len).sum::<usize>() < QUERY_PREVIEW_WIDTH {
+        return format!("{}|{}", left.concat(), right.concat());
+    }
+    let (mut first, mut last) = (left.len(), 0);
+    let mut space = QUERY_PREVIEW_WIDTH - 9; // caret and up to two ellipses
+    loop {
+        let (old_first, old_last) = (first, last);
+        if first > 0 && left[first - 1].len() <= space {
+            first -= 1;
+            space -= left[first].len();
+        }
+        if last < right.len() && right[last].len() <= space {
+            space -= right[last].len();
+            last += 1;
+        }
+        if (first, last) == (old_first, old_last) {
+            break;
+        }
+    }
+    format!(
+        "{}{}|{}{}",
+        if first > 0 { "... " } else { "" },
+        left[first..].concat(),
+        right[..last].concat(),
+        if last < right.len() { " ..." } else { "" },
+    )
 }
 
 fn search_rows(
@@ -334,6 +367,33 @@ pub fn search_frame(
         "type a name, e.g. open tab or ot".into()
     } else {
         query_preview(query)
+    };
+    search_rows(monitors, title, Some((&preview, help)))
+}
+
+/// The edit and retry frames are text-only, even when a caret is shown.
+pub fn search_edit_frame(
+    monitors: &[Rect],
+    draft: &QueryDraft,
+    panel: SearchPanel,
+) -> Result<SemanticFrame, &'static str> {
+    if panel == SearchPanel::Pending {
+        return search_rows(monitors, "searching / esc", None);
+    }
+    let title = if panel == SearchPanel::NoMatches {
+        "no matches"
+    } else {
+        "search / left right home end del"
+    };
+    let help = if draft.as_str().trim().is_empty() {
+        "enter shows all / f3 unicode / esc"
+    } else {
+        "enter finds / f2 undo word / f3 unicode / esc"
+    };
+    let preview = if draft.as_str().is_empty() {
+        "| try open tab or ot".into()
+    } else {
+        query_at_caret(draft)
     };
     search_rows(monitors, title, Some((&preview, help)))
 }
@@ -421,6 +481,41 @@ mod tests {
         assert_eq!(pending.frame().cells[0].label, "searching / esc");
         assert!(search_frame(&[monitor], "\u{202e}", SearchPanel::Edit).is_err());
         assert!(search_frame(&[monitor], &"x".repeat(25), SearchPanel::Edit).is_err());
+    }
+
+    #[test]
+    fn search_caret_is_visible_in_a_narrow_text_only_editor() {
+        use crate::hints::search::QueryEdit::*;
+        let monitor = Rect::new(-320, 0, 320, 108);
+        let mut draft = QueryDraft::default();
+        for ch in "test target".chars() {
+            draft.insert(ch);
+        }
+        draft.edit(Start);
+        draft.edit(Right);
+        let frame = search_edit_frame(&[monitor], &draft, SearchPanel::Edit).unwrap();
+        assert_eq!(frame.frame().cells[1].label, "t|est target");
+        assert!(!frame.directly_visible(1));
+        assert!(crate::backend::overlay::glyph_rows('|').is_some());
+        crate::backend::overlay::render_frame(frame.frame()).unwrap();
+
+        let mut long = QueryDraft::default();
+        for _ in 0..MAX_TYPED_QUERY {
+            long.insert('\u{20000}');
+        }
+        for _ in 0..12 {
+            long.edit(Left);
+        }
+        let cropped = search_edit_frame(&[monitor], &long, SearchPanel::NoMatches).unwrap();
+        let label = &cropped.frame().cells[1].label;
+        assert!(label.starts_with("... ") && label.ends_with(" ..."));
+        assert_eq!(label.matches('|').count(), 1);
+        assert_eq!(
+            label.matches("u+").count(),
+            label.matches("u+20000").count()
+        );
+        assert!(label.len() * 6 + 4 <= 320);
+        assert!(!cropped.directly_visible(1));
     }
 
     #[test]

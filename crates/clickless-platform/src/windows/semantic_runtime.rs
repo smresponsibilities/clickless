@@ -9,11 +9,11 @@ use clickless_core::hints::Outcome;
 use clickless_core::hints::key_ownership::{KeyOwnership, Owner, PhysicalKeyId};
 use clickless_core::hints::lifecycle::{Controller, Request, Scope};
 use clickless_core::hints::presentation::{
-    SearchPanel, SemanticFrame, SemanticStatus, search_frame, semantic_frame_with_status,
-    status_frame, unicode_entry_frame,
+    SearchPanel, SemanticFrame, SemanticStatus, search_edit_frame, search_frame,
+    semantic_frame_with_status, status_frame, unicode_entry_frame,
 };
 use clickless_core::hints::scroll::ScrollDirection;
-use clickless_core::hints::search::{MAX_TYPED_QUERY, UnicodeEntry, erase_query_word};
+use clickless_core::hints::search::{QueryDraft, QueryEdit, UnicodeEntry};
 use clickless_core::hints::snapshot::{
     DiscoverySnapshot, PointOrigin, SelectionToken, SemanticRole,
 };
@@ -40,6 +40,11 @@ const TAB: u32 = 0x09;
 const FOCUS: u32 = 0x79; // F10, visible hints only.
 const UP: u32 = 0x26;
 const DOWN: u32 = 0x28;
+const LEFT: u32 = 0x25;
+const RIGHT: u32 = 0x27;
+const HOME: u32 = 0x24;
+const END: u32 = 0x23;
+const DELETE: u32 = 0x2e;
 const ERASE_WORD: u32 = 0x71; // F2, scoped to the active search editor.
 const UNICODE: u32 = 0x72; // F3, only inside the search editor.
 const F4: u32 = 0x73; // Right click in hints; half page up in Scroll.
@@ -69,6 +74,7 @@ enum Intent {
     ToggleFocus,
     StartSearch,
     QueryChar(char),
+    EditQuery(QueryEdit),
     UnicodeEntry,
     EraseWord,
     SubmitSearch,
@@ -150,7 +156,10 @@ impl Capture {
                 && self.queue.iter().all(|intent| {
                     matches!(
                         intent,
-                        Intent::QueryChar(_) | Intent::Backspace | Intent::EraseWord
+                        Intent::QueryChar(_)
+                            | Intent::EditQuery(_)
+                            | Intent::Backspace
+                            | Intent::EraseWord
                     )
                 }))
     }
@@ -227,6 +236,18 @@ impl Capture {
         } else {
             None
         };
+        let edit_query = if self.query_mode && !self.scroll_mode {
+            match key.vk {
+                LEFT => Some(QueryEdit::Left),
+                RIGHT => Some(QueryEdit::Right),
+                HOME => Some(QueryEdit::Start),
+                END => Some(QueryEdit::End),
+                DELETE => Some(QueryEdit::Delete),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let alternate_button = if !self.query_mode && !self.scroll_mode {
             match key.vk {
                 F4 => Some(Button::Right),
@@ -247,6 +268,7 @@ impl Capture {
                 || alternate_button.is_some()
                 || (!self.query_mode && !self.scroll_mode && key.vk == FOCUS)
                 || result_navigation
+                || edit_query.is_some()
                 || (self.query_mode && matches!(key.vk, UNICODE | ERASE_WORD))
                 || if self.query_mode {
                     query_char.is_some()
@@ -306,6 +328,8 @@ impl Capture {
                 } else {
                     Intent::ToggleClick(Button::Left)
                 }
+            } else if let Some(edit) = edit_query {
+                Intent::EditQuery(edit)
             } else if let Some(ch) = query_char {
                 Intent::QueryChar(ch)
             } else if let Some(letter) = label(key.vk) {
@@ -527,9 +551,9 @@ struct Session {
     // Frozen at selection, never inferred from a late worker reply.
     selected_action: Option<Action>,
     click_positioned: bool,
-    query: Option<String>,
+    query: Option<QueryDraft>,
     unicode_entry: Option<UnicodeEntry>,
-    submitted_query: Option<String>,
+    submitted_query: Option<QueryDraft>,
     ranked_matches: Vec<u64>,
     focused_match: Option<u64>,
     search_until: Option<Instant>,
@@ -1130,11 +1154,12 @@ impl Runtime {
             // F7 opens the most recent query from results. In the editor,
             // F7 clears it without requiring repeated backspace presses.
             let query = if session.query.is_some() {
-                String::new()
+                QueryDraft::default()
             } else {
                 session.submitted_query.take().unwrap_or_default()
             };
-            let frame = search_frame(&session.local.monitor_rects(), &query, SearchPanel::Edit)?;
+            let frame =
+                search_edit_frame(&session.local.monitor_rects(), &query, SearchPanel::Edit)?;
             session.query = Some(query);
             session.unicode_entry = None;
             self.capture.query_mode = true;
@@ -1172,30 +1197,33 @@ impl Runtime {
                             .unicode_entry
                             .as_mut()
                             .ok_or("Unicode editor unavailable")?
-                            .insert_once(query)
+                            .insert_at_caret(query)
                         {
                             session.unicode_entry = None;
                         }
                     }
+                    Intent::EditQuery(_) => {} // The hex composer edits digits at its end only.
                     _ => return Err("Unexpected Unicode editor intent".into()),
                 }
                 let frame = if let Some(entry) = session.unicode_entry.as_ref() {
                     unicode_entry_frame(&session.local.monitor_rects(), entry)?
                 } else {
-                    search_frame(&session.local.monitor_rects(), query, SearchPanel::Edit)?
+                    search_edit_frame(&session.local.monitor_rects(), query, SearchPanel::Edit)?
                 };
                 self.show(&frame)?;
                 return Ok(());
             }
             match intent {
-                Intent::QueryChar(ch) if query.chars().count() < MAX_TYPED_QUERY => query.push(ch),
-                Intent::EraseWord => erase_query_word(query),
-                Intent::Backspace => {
-                    query.pop();
+                Intent::QueryChar(ch) => {
+                    query.insert(ch);
                 }
-                Intent::SubmitSearch if !query.trim().is_empty() => {
-                    let query = session.query.take().ok_or("Search unavailable")?;
-                    session.submitted_query = Some(query.clone());
+                Intent::EditQuery(edit) => query.edit(edit),
+                Intent::EraseWord => query.erase_word(),
+                Intent::Backspace => query.backspace(),
+                Intent::SubmitSearch if !query.as_str().trim().is_empty() => {
+                    let draft = session.query.take().ok_or("Search unavailable")?;
+                    let query = draft.as_str().to_owned();
+                    session.submitted_query = Some(draft);
                     self.capture.query_mode = false;
                     self.capture.ready = false;
                     session.presentation = None;
@@ -1233,10 +1261,10 @@ impl Runtime {
                     self.capture.query_mode = false;
                     return self.redraw();
                 }
-                Intent::QueryChar(_) => return Ok(()),
                 _ => return Err("Unexpected semantic search intent".into()),
             }
-            let frame = search_frame(&session.local.monitor_rects(), query, SearchPanel::Edit)?;
+            let frame =
+                search_edit_frame(&session.local.monitor_rects(), query, SearchPanel::Edit)?;
             self.show(&frame)?;
             return Ok(());
         }
@@ -1288,6 +1316,7 @@ impl Runtime {
             }
             Intent::StartSearch
             | Intent::QueryChar(_)
+            | Intent::EditQuery(_)
             | Intent::UnicodeEntry
             | Intent::SubmitSearch
             | Intent::EraseWord
@@ -1419,7 +1448,7 @@ impl Runtime {
                     .submitted_query
                     .take()
                     .ok_or("Semantic query missing")?;
-                let frame = search_frame(
+                let frame = search_edit_frame(
                     &session.local.monitor_rects(),
                     &query,
                     SearchPanel::NoMatches,
@@ -2258,6 +2287,59 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn caret_keys_are_balanced_only_in_search_and_never_submit() {
+        let mut editor = Capture::new(ACTIVATION);
+        editor.active = true;
+        editor.ready = true;
+        editor.query_mode = true;
+        for (vk, expected) in [
+            (LEFT, QueryEdit::Left),
+            (RIGHT, QueryEdit::Right),
+            (HOME, QueryEdit::Start),
+            (END, QueryEdit::End),
+            (DELETE, QueryEdit::Delete),
+        ] {
+            for down in [true, true, false] {
+                assert_eq!(
+                    editor.key(key(vk, down, false), true, false, false),
+                    Some(true)
+                );
+            }
+            assert_eq!(editor.queue.back(), Some(&Intent::EditQuery(expected)));
+        }
+        assert_eq!(editor.queue.len(), 5);
+        assert!(editor.owners.is_empty());
+        assert!(editor.pending_matches_presentation(true));
+        editor.queue.push_back(Intent::SubmitSearch);
+        assert!(!editor.pending_matches_presentation(true));
+
+        // In Scroll mode Home/End and horizontal arrows keep their old
+        // meanings. Delete cannot become a search operation there.
+        for (vk, direction) in [
+            (HOME, ScrollDirection::Top),
+            (END, ScrollDirection::Bottom),
+            (LEFT, ScrollDirection::Left),
+            (RIGHT, ScrollDirection::Right),
+        ] {
+            let mut scroll = Capture::new(ACTIVATION);
+            scroll.active = true;
+            scroll.ready = true;
+            scroll.scroll_mode = true;
+            scroll.key(key(vk, true, false), true, false, false);
+            assert_eq!(
+                scroll.queue.pop_front(),
+                Some(Intent::ScrollDirection(direction))
+            );
+        }
+        let mut passive = Capture::new(ACTIVATION);
+        assert_eq!(
+            passive.key(key(DELETE, true, false), true, true, false),
+            None
+        );
+        assert!(passive.queue.is_empty());
     }
 
     #[test]

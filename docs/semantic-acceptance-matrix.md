@@ -103,7 +103,7 @@ Owner role: Text/privacy engineer. 18 cases.
 | S-06 | Text-bearing | Document/Edit/Combo | Excluded; no Value read |
 | S-07 | No query | Normal discovery | No name collection |
 | S-08 | Unicode NFC | Composed/decomposed accents | Specified equivalence |
-| S-09 | Devanagari | Combining marks | Grapheme-safe editing |
+| S-09 | Combining sequences | Move, insert or delete around a composed character | The caret and both delete directions stay on complete graphemes; unsafe input is still rejected |
 | S-10 | Japanese IME | Composition then commit | No premature submit |
 | S-11 | Dead key/AltGr | International layout | Correct text; no stuck keys |
 | S-12 | RTL/emoji | Arabic and emoji sequence | Legible UI; correct deletion |

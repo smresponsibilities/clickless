@@ -362,6 +362,30 @@ try {
         Assert-Cursor $start.X $start.Y
         Save-Fixture 'parity-filtered-label.png'
 
+        # Reopen, clear, then mistype 'texst'. Home, Right, Right and
+        # Delete fix the middle without replacing the suffix or activating a badge.
+        foreach ($vk in @(0x76, 0x76, 0x54, 0x45, 0x58, 0x53, 0x54)) {
+            [SemanticOracle]::Key($form.Handle, [byte]$vk, $nonce)
+            Pump 65
+        }
+        foreach ($vk in @(0x24, 0x27, 0x27, 0x2e)) {
+            [SemanticOracle]::Key($form.Handle, [byte]$vk, $nonce)
+        }
+        Pump 150
+        if (-not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id) -or (Has-Label)) {
+            throw 'Middle edit submitted the query or lost the visible search editor'
+        }
+        Assert-Cursor $start.X $start.Y
+        Save-Fixture 'parity-middle-edit.png'
+        [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
+        Until 'middle edit retained suffix and matched the exact target' 2000 {
+            if (-not (Has-Label)) { return $false }
+            $image = Capture-Fixture
+            try { return (-not (Test-BadgePanel $image $other)) }
+            finally { $image.Dispose() }
+        }
+        Assert-Cursor $start.X $start.Y
+
         # Re-enter and clear the draft, then explicitly insert U+00E9.
         # This Enter must insert only: it must not submit, move, or click.
         foreach ($vk in @(0x76, 0x76, 0x54, 0x72, 0x30, 0x30, 0x45, 0x39, 0x0d)) {
@@ -564,6 +588,7 @@ try {
             search_omitted_cross_script_lookalike = $true
             search_filtered_native_name = $true
             ordered_word_search_corrected_with_f2 = $true
+            corrected_middle_with_caret_without_dispatch = $true
             initials_filtered_without_moving_or_clicking = $true
             ranked_focus_cycled_with_no_cursor_or_click = $true
             query_editor_cleared_result_focus = $true

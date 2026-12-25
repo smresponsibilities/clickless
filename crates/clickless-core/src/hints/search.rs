@@ -5,6 +5,7 @@ use super::MAX_TARGETS;
 use super::snapshot::Candidate;
 use std::collections::HashSet;
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+use unicode_segmentation::UnicodeSegmentation;
 
 pub const MAX_NAME_BYTES: usize = 256;
 pub const MAX_QUERY_BYTES: usize = 128;
@@ -16,6 +17,99 @@ pub fn is_query_character(ch: char) -> bool {
     ch == ' '
         || ch.is_alphanumeric()
         || unicode_normalization::char::canonical_combining_class(ch) > 0
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueryEdit {
+    Left,
+    Right,
+    Start,
+    End,
+    Delete,
+}
+
+/// Ephemeral, bounded query text. The byte caret is always on a whole
+/// extended grapheme boundary, including after an edit that joins clusters.
+#[derive(Default)]
+pub struct QueryDraft {
+    text: String,
+    caret: usize,
+}
+
+impl QueryDraft {
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    pub fn around_caret(&self) -> (&str, &str) {
+        self.text.split_at(self.caret)
+    }
+
+    fn positions(&self) -> impl Iterator<Item = usize> + '_ {
+        self.text
+            .grapheme_indices(true)
+            .map(|(i, _)| i)
+            .chain(std::iter::once(self.text.len()))
+    }
+
+    fn left(&self) -> usize {
+        self.positions()
+            .take_while(|&i| i < self.caret)
+            .last()
+            .unwrap_or(0)
+    }
+
+    fn right(&self) -> usize {
+        self.positions()
+            .find(|&i| i > self.caret)
+            .unwrap_or(self.text.len())
+    }
+
+    pub fn insert(&mut self, ch: char) -> bool {
+        if !is_query_character(ch) || self.text.chars().count() >= MAX_TYPED_QUERY {
+            return false;
+        }
+        self.text.insert(self.caret, ch);
+        let next = self.caret + ch.len_utf8();
+        let caret = self
+            .positions()
+            .find(|&i| i >= next)
+            .unwrap_or(self.text.len());
+        self.caret = caret;
+        true
+    }
+
+    fn erase_range(&mut self, start: usize, end: usize) {
+        self.text.replace_range(start..end, "");
+        let caret = self
+            .positions()
+            .take_while(|&i| i <= start)
+            .last()
+            .unwrap_or(0);
+        self.caret = caret;
+    }
+
+    pub fn backspace(&mut self) {
+        self.erase_range(self.left(), self.caret);
+    }
+
+    pub fn erase_word(&mut self) {
+        let left = &self.text[..self.caret];
+        self.erase_range(previous_word_boundary(left), self.caret);
+    }
+
+    pub fn edit(&mut self, op: QueryEdit) {
+        self.caret = match op {
+            QueryEdit::Left => self.left(),
+            QueryEdit::Right => self.right(),
+            QueryEdit::Start => 0,
+            QueryEdit::End => self.text.len(),
+            QueryEdit::Delete => {
+                self.erase_range(self.caret, self.right());
+                self.caret
+            }
+        };
+    }
 }
 
 /// Explicit keyboard fallback. It cannot select a control or submit a
@@ -52,13 +146,26 @@ impl UnicodeEntry {
     /// A malformed/unsafe scalar or overlong draft must leave the user's
     /// existing text intact. Appends one scalar at most, never a surrogate.
     pub fn insert_once(&mut self, draft: &mut String) -> bool {
+        self.insert_validated(|ch| {
+            if draft.chars().count() >= MAX_TYPED_QUERY {
+                return false;
+            }
+            draft.push(ch);
+            true
+        })
+    }
+
+    pub fn insert_at_caret(&mut self, draft: &mut QueryDraft) -> bool {
+        self.insert_validated(|ch| draft.insert(ch))
+    }
+
+    fn insert_validated(&mut self, insert: impl FnOnce(char) -> bool) -> bool {
         let scalar = u32::from_str_radix(&self.digits, 16)
             .ok()
             .and_then(char::from_u32)
             .filter(|ch| is_query_character(*ch))
-            .filter(|_| !self.invalid && draft.chars().count() < MAX_TYPED_QUERY);
-        if let Some(ch) = scalar {
-            draft.push(ch);
+            .filter(|_| !self.invalid);
+        if scalar.is_some_and(insert) {
             self.digits.clear();
             true
         } else {
@@ -162,9 +269,11 @@ fn initials(name: &str, query: &str) -> bool {
 /// Remove the last query term (and trailing spaces), preserving the space
 /// after any preceding term so the next keystroke starts its replacement.
 pub fn erase_query_word(query: &mut String) {
-    let without_padding = query.trim_end_matches(' ');
-    let new_len = without_padding.rfind(' ').map_or(0, |i| i + 1);
-    query.truncate(new_len);
+    query.truncate(previous_word_boundary(query));
+}
+
+fn previous_word_boundary(text: &str) -> usize {
+    text.trim_end_matches(' ').rfind(' ').map_or(0, |i| i + 1)
 }
 
 fn match_quality(name: &str, query: &str) -> Option<MatchQuality> {
@@ -257,6 +366,79 @@ mod tests {
     use crate::grid::Rect;
     use crate::hints::Target;
     use crate::hints::snapshot::{PointOrigin, SemanticRole};
+
+    fn draft(s: &str) -> QueryDraft {
+        let mut draft = QueryDraft::default();
+        for ch in s.chars() {
+            assert!(draft.insert(ch));
+        }
+        draft
+    }
+
+    #[test]
+    fn caret_edits_inside_a_query_and_keeps_the_untouched_suffix() {
+        use QueryEdit::*;
+        let mut input = draft("texst target");
+        input.edit(Start);
+        input.edit(Right);
+        input.edit(Right);
+        input.edit(Delete);
+        assert_eq!(input.around_caret(), ("te", "st target"));
+        input.edit(End);
+        for _ in 0..7 {
+            input.edit(Left);
+        }
+        input.erase_word();
+        assert_eq!(input.around_caret(), ("", " target"));
+        for ch in "draft".chars() {
+            input.insert(ch);
+        }
+        assert_eq!(input.as_str(), "draft target");
+    }
+
+    #[test]
+    fn joining_or_removing_clusters_keeps_caret_on_a_valid_boundary() {
+        use QueryEdit::*;
+        let mut accented = draft("ce\u{0301}d");
+        accented.edit(Left);
+        assert_eq!(accented.around_caret(), ("ce\u{0301}", "d"));
+        accented.edit(Left);
+        assert_eq!(accented.around_caret(), ("c", "e\u{0301}d"));
+        accented.edit(Delete);
+        assert_eq!(accented.around_caret(), ("c", "d"));
+        accented.backspace();
+        assert_eq!(accented.around_caret(), ("", "d"));
+
+        let mut hangul = draft("\u{1100}x\u{1161}");
+        hangul.edit(Start);
+        hangul.edit(Right);
+        hangul.edit(Delete);
+        assert_eq!(hangul.around_caret(), ("", "\u{1100}\u{1161}"));
+        hangul.edit(Right);
+        hangul.backspace();
+        assert!(hangul.as_str().is_empty());
+    }
+
+    #[test]
+    fn scalar_insertion_at_caret_cannot_exceed_bounds_or_admit_controls() {
+        use QueryEdit::*;
+        let mut draft = draft("caf menu");
+        for _ in 0..5 {
+            draft.edit(Left);
+        }
+        let mut entry = UnicodeEntry::default();
+        for digit in "00e9".chars() {
+            entry.push(digit);
+        }
+        assert!(entry.insert_at_caret(&mut draft));
+        assert_eq!(draft.around_caret(), ("café", " menu"));
+        assert!(!draft.insert('\u{202e}'));
+        while draft.as_str().chars().count() < MAX_TYPED_QUERY {
+            assert!(draft.insert('z'));
+        }
+        assert!(!draft.insert('q'));
+        assert_eq!(draft.as_str().chars().count(), MAX_TYPED_QUERY);
+    }
 
     fn candidate(id: u64, role: SemanticRole, protected: bool) -> Candidate {
         Candidate {
