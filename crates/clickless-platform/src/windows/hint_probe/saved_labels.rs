@@ -10,7 +10,7 @@ use ::windows::Win32::UI::Accessibility::{
     UIA_WindowControlTypeId,
 };
 use clickless_core::hints::alias_book::{
-    AliasBook, AppScope, MAX_ALIAS_FILE_BYTES, ResolvedLabels,
+    AliasBook, AliasPreview, AppScope, MAX_ALIAS_FILE_BYTES, ResolvedLabels,
 };
 use std::fs::{self, OpenOptions};
 use std::io::Read;
@@ -32,7 +32,6 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
-const UNAVAILABLE: &str = "Provider unavailable";
 const CHANGED: &str = "Stale native selection";
 const MAX_SIBLINGS: usize = 128;
 const MAX_UIA_ROWS: usize = 384;
@@ -186,6 +185,7 @@ fn read_rules(path: &Path) -> Option<Vec<u8>> {
 struct RouteWalker<'a> {
     automation: &'a IUIAutomation2,
     root: IUIAutomationElement,
+    root_id: Vec<u16>,
     cache: IUIAutomationCacheRequest,
     pid: i32,
     remaining: usize,
@@ -204,6 +204,13 @@ impl<'a> RouteWalker<'a> {
             {
                 return None;
             }
+            // A number of standard top-level windows expose no
+            // AutomationId. Do not silently anchor to a title or child.
+            let root_id = root.CurrentAutomationId().ok()?;
+            if root_id.is_empty() || root_id.len() > 96 {
+                return None;
+            }
+            let root_id = root_id.to_vec();
             let cache = automation.CreateCacheRequest().ok()?;
             cache.SetTreeScope(TreeScope_Children).ok()?;
             cache
@@ -220,6 +227,7 @@ impl<'a> RouteWalker<'a> {
             Some(Self {
                 automation,
                 root,
+                root_id,
                 cache,
                 pid,
                 remaining: MAX_UIA_ROWS,
@@ -237,9 +245,7 @@ impl<'a> RouteWalker<'a> {
     ) -> Option<IUIAutomationElement> {
         let (root_id, children) = route.split_first()?;
         guard().ok()?;
-        let actual_root = unsafe { self.root.CurrentAutomationId() }.ok()?;
-        let expected: Vec<_> = root_id.encode_utf16().collect();
-        if &*actual_root != expected.as_slice() {
+        if !self.root_id.iter().copied().eq(root_id.encode_utf16()) {
             return None;
         }
         let mut parent = self.root.clone();
@@ -279,6 +285,10 @@ impl<'a> RouteWalker<'a> {
         Some(parent)
     }
 
+    fn root_still_current(&self) -> bool {
+        unsafe { self.root.CurrentAutomationId() }.is_ok_and(|id| &*id == self.root_id.as_slice())
+    }
+
     fn same_target(&self, resolved: &IUIAutomationElement, retained: &RetainedCandidate) -> bool {
         unsafe { self.automation.CompareElements(&retained.element, resolved) }
             .is_ok_and(|same| same.as_bool())
@@ -297,25 +307,53 @@ pub(super) struct ActiveLabels {
     routes: Vec<(u64, Vec<String>)>,
 }
 
+pub(super) enum Resolution {
+    Rejected(AliasPreview),
+    Resolved {
+        board: ActiveLabels,
+        labels: ResolvedLabels,
+        configured: u8,
+    },
+}
+
 impl ActiveLabels {
-    pub(super) fn open(
+    pub(super) fn resolve(
         automation: &IUIAutomation2,
         generation: &RetainedGeneration,
         guard: &impl Fn() -> Result<(), String>,
-    ) -> Result<(Self, ResolvedLabels), String> {
-        let scope = attested_scope(generation.identity).ok_or(UNAVAILABLE)?;
-        let path = local_path().ok_or(UNAVAILABLE)?;
-        let rules = read_rules(&path).ok_or(UNAVAILABLE)?;
-        let book = AliasBook::parse(std::str::from_utf8(&rules).map_err(|_| UNAVAILABLE)?)
-            .map_err(|_| UNAVAILABLE)?;
-        let mut walker = RouteWalker::new(automation, generation).ok_or(UNAVAILABLE)?;
+    ) -> Result<Resolution, String> {
+        let Some(scope) = attested_scope(generation.identity) else {
+            return Ok(Resolution::Rejected(AliasPreview::UnattestedApp));
+        };
+        let Some(path) = local_path() else {
+            return Ok(Resolution::Rejected(AliasPreview::FileUnavailable));
+        };
+        let Some(rules) = read_rules(&path) else {
+            return Ok(Resolution::Rejected(AliasPreview::FileUnavailable));
+        };
+        let Some(book) = std::str::from_utf8(&rules)
+            .ok()
+            .and_then(|text| AliasBook::parse(text).ok())
+        else {
+            return Ok(Resolution::Rejected(AliasPreview::InvalidRules));
+        };
+        let configured = book.scoped_rules(&scope).count() as u8;
+        if configured == 0 {
+            return Ok(Resolution::Rejected(AliasPreview::NoRulesForAppBuild));
+        }
+        let Some(mut walker) = RouteWalker::new(automation, generation) else {
+            return Ok(Resolution::Rejected(AliasPreview::UnattestedRoot));
+        };
         let mut resolved = Vec::new();
         let mut routes = Vec::new();
+        let mut seen = std::collections::HashSet::with_capacity(usize::from(configured));
         for rule in book.scoped_rules(&scope) {
             if let Some(element) = walker.resolve(rule.route, guard) {
-                // Only a unique exact candidate from this existing generation.
-                // No geometry or provider evidence is created by reading TOML.
-                let runtime_id = live_runtime_id(&element).ok_or(UNAVAILABLE)?;
+                let Some(runtime_id) = live_runtime_id(&element) else {
+                    return Ok(Resolution::Rejected(AliasPreview::IncompleteDiscovery));
+                };
+                // This exact native candidate preexists in the snapshot.
+                // No geometry, consent, or authority comes from the file.
                 let mut matches = generation.candidates.values().filter(|row| {
                     row.runtime_id == runtime_id && rule.matches_candidate(&row.candidate)
                 });
@@ -324,24 +362,29 @@ impl ActiveLabels {
                     && walker.same_target(&element, retained)
                 {
                     let id = retained.candidate.target.id;
+                    if !seen.insert(id) {
+                        // Match the transport's duplicate-target check early.
+                        return Ok(Resolution::Rejected(AliasPreview::AmbiguousTarget));
+                    }
                     resolved.push((id, rule.label.to_owned()));
                     routes.push((id, rule.route.to_vec()));
                 }
             }
             guard()?;
         }
-        if resolved.is_empty() {
-            return Err(UNAVAILABLE.into());
+        if !walker.root_still_current() {
+            return Err(CHANGED.into());
         }
-        Ok((
-            Self {
+        Ok(Resolution::Resolved {
+            board: Self {
                 path,
                 rules,
                 scope,
                 routes,
             },
-            resolved,
-        ))
+            labels: resolved,
+            configured,
+        })
     }
 
     pub(super) fn verify(
@@ -364,7 +407,7 @@ impl ActiveLabels {
         }
         let mut walker = RouteWalker::new(automation, generation).ok_or(CHANGED)?;
         let element = walker.resolve(route, guard).ok_or(CHANGED)?;
-        if !walker.same_target(&element, retained) {
+        if !walker.same_target(&element, retained) || !walker.root_still_current() {
             return Err(CHANGED.into());
         }
         guard()

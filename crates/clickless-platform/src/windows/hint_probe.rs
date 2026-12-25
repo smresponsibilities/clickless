@@ -27,6 +27,7 @@ use ::windows::Win32::UI::Accessibility::{
 };
 use ::windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use clickless_core::grid::Rect;
+use clickless_core::hints::alias_book::{AliasPreview, ResolvedLabels};
 use clickless_core::hints::geometry::{provisional_center, visible_bounds};
 use clickless_core::hints::scroll::ScrollDirection;
 use clickless_core::hints::snapshot::{
@@ -928,14 +929,13 @@ impl ProbeSession {
         Ok((snapshot, visited))
     }
 
-    pub fn open_saved_labels(&mut self, epoch: u64, id: u64) -> Result<Vec<(u64, String)>, String> {
-        let mut generation = self
+    fn take_label_generation(&mut self, epoch: u64, id: u64) -> Result<RetainedGeneration, String> {
+        let generation = self
             .retained
             .take()
             .ok_or("No active discovery generation")?;
         if generation.scroll_mode
             || generation.click_prepared
-            || generation.truncated
             || generation.saved_labels.is_some()
             || generation.epoch != epoch
             || generation.generation != id
@@ -943,34 +943,64 @@ impl ProbeSession {
         {
             return Err("Provider unavailable".into());
         }
+        Ok(generation)
+    }
+
+    fn resolve_saved_labels(
+        &self,
+        generation: &RetainedGeneration,
+    ) -> Result<saved_labels::Resolution, String> {
         let started = Instant::now();
-        let guard = || -> Result<(), String> {
+        let current = || {
             self.guard(
                 generation.window,
                 started,
                 generation.snapshot_window.revision,
-            )?;
+            )
+        };
+        let scope = || -> Result<(), String> {
+            current()?;
             if WindowIdentity::capture(generation.window)? != generation.identity {
                 return Err("Stale native selection".into());
             }
             Ok(())
         };
         integrity::check_window(generation.window.0).map_err(|error| error.to_string())?;
-        guard()?;
-        // Tight inner guard during route scanning; identity is checked again
-        // around the complete resolution, not through a process open per row.
-        let (board, labels) =
-            saved_labels::ActiveLabels::open(&self.automation, &generation, &|| {
-                self.guard(
-                    generation.window,
-                    started,
-                    generation.snapshot_window.revision,
-                )
-            })?;
-        guard()?;
-        generation.saved_labels = Some(board);
-        self.retained = Some(generation);
-        Ok(labels)
+        scope()?;
+        let result = if generation.truncated {
+            saved_labels::Resolution::Rejected(AliasPreview::IncompleteDiscovery)
+        } else {
+            saved_labels::ActiveLabels::resolve(&self.automation, generation, &current)?
+        };
+        scope()?;
+        Ok(result)
+    }
+
+    pub fn open_saved_labels(&mut self, epoch: u64, id: u64) -> Result<ResolvedLabels, String> {
+        let mut generation = self.take_label_generation(epoch, id)?;
+        match self.resolve_saved_labels(&generation)? {
+            saved_labels::Resolution::Resolved { board, labels, .. } if !labels.is_empty() => {
+                generation.saved_labels = Some(board);
+                self.retained = Some(generation);
+                Ok(labels)
+            }
+            _ => Err("Provider unavailable".into()),
+        }
+    }
+
+    /// The dedicated preview permanently consumes its native generation.
+    /// A query reply never retains an action or the resolved control IDs.
+    pub fn preview_saved_labels(&mut self, epoch: u64, id: u64) -> Result<AliasPreview, String> {
+        let generation = self.take_label_generation(epoch, id)?;
+        Ok(match self.resolve_saved_labels(&generation)? {
+            saved_labels::Resolution::Rejected(reason) => reason,
+            saved_labels::Resolution::Resolved {
+                configured, labels, ..
+            } => AliasPreview::Routes {
+                configured,
+                eligible: labels.len() as u8,
+            },
+        })
     }
 
     /// Explicit query only: names stay inside the authenticated worker.

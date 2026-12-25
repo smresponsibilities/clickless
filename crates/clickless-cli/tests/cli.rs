@@ -289,3 +289,17 @@ fn checks_editable_semantic_alias_file_without_starting_input_or_echoing_selecto
     assert!(String::from_utf8_lossy(&conflicting.stderr).contains("Usage:"));
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn refuses_mixed_alias_preview_without_reading_the_native_desktop() {
+    let bad = Command::new(ctl())
+        .args(["--preview-semantic-aliases", "--settings"])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad.stderr)
+            .contains("Usage: clicklessctl --preview-semantic-aliases")
+    );
+    assert!(bad.stdout.is_empty());
+}

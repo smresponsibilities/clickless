@@ -304,6 +304,43 @@ label = "g"
         [SemanticOracle]::Key($form.Handle, 0x47, $nonce)
         Pump 120
         Assert-Cursor $start.X $start.Y
+        if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) {
+            throw 'Do not begin a read-only preview over a previous hint surface'
+        }
+        # Preview uses its own contained authenticated worker and emits
+        # only a sanitized denial for our real but unpackaged app.
+        $cli = Join-Path (Split-Path $Executable -Parent) 'clicklessctl.exe'
+        if (-not (Test-Path -LiteralPath $cli -PathType Leaf)) { throw 'Packaged console fixture unavailable' }
+        $probeInfo = New-Object Diagnostics.ProcessStartInfo
+        $probeInfo.FileName = $cli
+        $probeInfo.Arguments = '--preview-semantic-aliases'
+        $probeInfo.CreateNoWindow = $true
+        $probeInfo.UseShellExecute = $false
+        $probeInfo.RedirectStandardOutput = $true
+        $probeInfo.RedirectStandardError = $true
+        $previewBefore = [IO.File]::ReadAllText($aliasPath)
+        $probe = [Diagnostics.Process]::Start($probeInfo)
+        try {
+            if (-not $probe.WaitForExit(9500)) {
+                $probe.Kill()
+                throw 'Alias console preview exceeded its native fixture deadline'
+            }
+            $probeOut = $probe.StandardOutput.ReadToEnd()
+            $probeErr = $probe.StandardError.ReadToEnd()
+            if ($probe.ExitCode -ne 1 -or
+                $probeOut -notmatch 'not an attested same-user packaged app.*No labels activated' -or
+                ("$probeOut $probeErr") -match 'Fixture.Test|FixtureWindow|LocalAppData|runtime.?id') {
+                throw 'Alias console preview did not supply a redacted unpackaged-app denial'
+            }
+        } finally {
+            if (-not $probe.HasExited) { $probe.Kill() }
+            $probe.Dispose()
+        }
+        Assert-Foreground
+        Assert-Cursor $start.X $start.Y
+        if ([IO.File]::ReadAllText($aliasPath) -cne $previewBefore) {
+            throw 'Read-only alias console preview modified the saved rules'
+        }
         [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
         Until 'regular discovery still available after saved-label rejection' 2000 {
             if (-not (Has-Label)) { return $false }
@@ -701,6 +738,7 @@ label = "g"
             search_filtered_native_name = $true
             ordered_word_search_corrected_with_f2 = $true
             corrected_middle_with_caret_without_dispatch = $true
+            read_only_alias_preview_denied_unattested_process = $true
             french_direct_accent_after_rejected_dead_key = $true
             layout_change_before_selection_caused_zero_output = $true
             initials_filtered_without_moving_or_clicking = $true

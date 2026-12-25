@@ -4,7 +4,7 @@ mod failure;
 mod job;
 mod pipe;
 
-use clickless_core::hints::alias_book::{MAX_RULES, ResolvedLabels};
+use clickless_core::hints::alias_book::{AliasPreview, MAX_RULES, ResolvedLabels};
 use clickless_core::hints::snapshot::{DiscoverySnapshot, SelectionToken};
 use clickless_core::hints::wire::payload::{
     decode_snapshot, decode_token, encode_snapshot, encode_token,
@@ -179,6 +179,19 @@ pub fn worker_entry() -> Option<Result<(), String>> {
                         session.discover(request.epoch, generation)?
                     };
                     Ok(encode_snapshot(&snapshot))
+                })(),
+                Kind::PreviewSavedLabels => (|| {
+                    let generation = u64::from_le_bytes(
+                        payload
+                            .as_slice()
+                            .try_into()
+                            .map_err(|_| "Invalid discovery request")?,
+                    );
+                    let session = provider.as_mut().ok_or("Provider unavailable")?;
+                    Ok(session
+                        .preview_saved_labels(request.epoch, generation)?
+                        .encode()
+                        .to_vec())
                 })(),
                 Kind::SavedLabels => (|| {
                     let generation = u64::from_le_bytes(
@@ -509,6 +522,19 @@ impl Worker {
         })
     }
 
+    pub fn preview_saved_labels(
+        &mut self,
+        generation: u64,
+        until: Instant,
+    ) -> Result<AliasPreview, String> {
+        self.transact(
+            Kind::PreviewSavedLabels,
+            &generation.to_le_bytes(),
+            until,
+            |bytes| AliasPreview::decode(bytes).ok_or_else(|| "Invalid saved label preview".into()),
+        )
+    }
+
     pub fn saved_labels(
         &mut self,
         generation: u64,
@@ -585,6 +611,38 @@ fn empty_reply(bytes: &[u8]) -> Result<(), String> {
         return Err("Unexpected nonempty worker reply".into());
     }
     Ok(())
+}
+
+/// Separate, read-only user command. Owns no hook, overlay or input adapter.
+pub fn preview_foreground_saved_labels(
+    executable: &std::path::Path,
+) -> Result<AliasPreview, String> {
+    use clickless_core::hints::snapshot::{PointOrigin, SemanticRole};
+
+    super::verify_startup_dpi()?;
+    let watch = super::daemon_scope::DaemonWatch::start()?;
+    let scope = watch.capture()?;
+    let ready = Instant::now() + Duration::from_secs(2);
+    let mut worker = Worker::spawn(executable, 1, ready)?;
+    worker.prepare(ready)?;
+    watch.still_current(&scope)?;
+    let snapshot = worker.discover(1, Instant::now() + Duration::from_millis(500))?;
+    watch.correlate(&scope, &snapshot, 1, 1)?;
+    // Apply the same complete provider-point view as the runtime board, not
+    // the diagnostic probe's broader geometry-only snapshot.
+    let preview = if snapshot.truncated()
+        || snapshot.candidates().is_empty()
+        || snapshot.candidates().iter().any(|row| {
+            row.point_origin != PointOrigin::ProviderPoint || row.role == SemanticRole::Other
+        }) {
+        worker.cancel(Instant::now() + Duration::from_millis(500))?;
+        AliasPreview::IncompleteDiscovery
+    } else {
+        worker.preview_saved_labels(1, Instant::now() + Duration::from_millis(500))?
+    };
+    worker.shutdown(Instant::now() + Duration::from_secs(1))?;
+    watch.still_current(&scope)?;
+    Ok(preview)
 }
 
 /// Read-only packaged-binary smoke path; never starts a GUI or hooks.

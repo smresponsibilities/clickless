@@ -11,6 +11,60 @@ pub const MAX_RULES: usize = 64;
 pub type ResolvedLabels = Vec<(u64, String)>;
 const MAX_SEGMENTS: usize = 8;
 
+/// Privacy-minimized result of a read-only attempt to resolve the local
+/// rule file against a native scope. Never includes labels, paths or IDs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AliasPreview {
+    FileUnavailable,
+    InvalidRules,
+    UnattestedApp,
+    NoRulesForAppBuild,
+    UnattestedRoot,
+    IncompleteDiscovery,
+    AmbiguousTarget,
+    Routes { configured: u8, eligible: u8 },
+}
+
+impl AliasPreview {
+    pub fn encode(self) -> [u8; 3] {
+        match self {
+            Self::Routes {
+                configured,
+                eligible,
+            } => [8, configured, eligible],
+            Self::FileUnavailable => [1, 0, 0],
+            Self::InvalidRules => [2, 0, 0],
+            Self::UnattestedApp => [3, 0, 0],
+            Self::NoRulesForAppBuild => [4, 0, 0],
+            Self::UnattestedRoot => [5, 0, 0],
+            Self::IncompleteDiscovery => [6, 0, 0],
+            Self::AmbiguousTarget => [7, 0, 0],
+        }
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        Some(match bytes {
+            [1, 0, 0] => Self::FileUnavailable,
+            [2, 0, 0] => Self::InvalidRules,
+            [3, 0, 0] => Self::UnattestedApp,
+            [4, 0, 0] => Self::NoRulesForAppBuild,
+            [5, 0, 0] => Self::UnattestedRoot,
+            [6, 0, 0] => Self::IncompleteDiscovery,
+            [7, 0, 0] => Self::AmbiguousTarget,
+            [8, configured, eligible]
+                if (1..=MAX_RULES).contains(&usize::from(*configured))
+                    && eligible <= configured =>
+            {
+                Self::Routes {
+                    configured: *configured,
+                    eligible: *eligible,
+                }
+            }
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppScope {
@@ -296,6 +350,41 @@ route = ["PreferencesWindow", "GeneralGroup", "SaveButton"]
 role = "button"
 label = "asd"
 "#;
+
+    #[test]
+    fn preview_wire_never_admits_extra_or_impossible_native_evidence() {
+        for expected in [
+            AliasPreview::FileUnavailable,
+            AliasPreview::InvalidRules,
+            AliasPreview::UnattestedApp,
+            AliasPreview::NoRulesForAppBuild,
+            AliasPreview::UnattestedRoot,
+            AliasPreview::IncompleteDiscovery,
+            AliasPreview::AmbiguousTarget,
+            AliasPreview::Routes {
+                configured: 1,
+                eligible: 0,
+            },
+            AliasPreview::Routes {
+                configured: 64,
+                eligible: 64,
+            },
+        ] {
+            assert_eq!(AliasPreview::decode(&expected.encode()), Some(expected));
+        }
+        for malformed in [
+            [0, 0, 0],
+            [1, 1, 0],
+            [8, 0, 0],
+            [8, 1, 2],
+            [8, 65, 1],
+            [9, 0, 0],
+        ] {
+            assert!(AliasPreview::decode(&malformed).is_none());
+        }
+        assert!(AliasPreview::decode(&[1, 0]).is_none());
+        assert!(AliasPreview::decode(&[1, 0, 0, 1]).is_none());
+    }
 
     #[test]
     fn packaged_rules_require_the_exact_os_scope_and_build() {

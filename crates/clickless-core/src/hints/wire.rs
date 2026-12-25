@@ -31,6 +31,7 @@ pub enum Kind {
     PrepareClick = 11,
     Focus = 12,
     SavedLabels = 13,
+    PreviewSavedLabels = 14,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,6 +114,7 @@ impl Header {
             11 => Kind::PrepareClick,
             12 => Kind::Focus,
             13 => Kind::SavedLabels,
+            14 => Kind::PreviewSavedLabels,
             _ => return Err(FrameError::BadKind),
         };
         if bytes[8..12] != [0; 4] {
