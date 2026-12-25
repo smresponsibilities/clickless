@@ -5,37 +5,16 @@ mod job;
 mod pipe;
 
 use clickless_core::hints::alias_book::{AliasPreview, MAX_RULES, ResolvedLabels};
+use clickless_core::hints::search::SearchAnswer;
 use clickless_core::hints::snapshot::{DiscoverySnapshot, SelectionToken};
 use clickless_core::hints::wire::payload::{
-    decode_snapshot, decode_token, encode_snapshot, encode_token,
+    decode_search_answer, decode_snapshot, decode_token, encode_search_answer, encode_snapshot,
+    encode_token,
 };
 use clickless_core::hints::wire::{HEADER_LEN, Header, Kind};
 use std::time::{Duration, Instant};
 
 const DIAGNOSTIC_BUDGET: Duration = Duration::from_secs(5);
-
-// Rust 1.85-compatible fixed-size decoding; never suppress the Clippy lint.
-// Validate framing before allocation, then reject zero/duplicate identifiers.
-fn decode_search_ids(bytes: &[u8]) -> Result<Vec<u64>, String> {
-    if bytes.len() & 7 != 0 || bytes.len() / 8 > clickless_core::hints::MAX_TARGETS {
-        return Err("Invalid semantic search reply".into());
-    }
-    let mut remaining = bytes;
-    let mut ids = Vec::with_capacity(bytes.len() / 8);
-    let mut seen = std::collections::HashSet::with_capacity(bytes.len() / 8);
-    while let Some((chunk, rest)) = remaining.split_first_chunk::<8>() {
-        let id = u64::from_le_bytes(*chunk);
-        if id == 0 || !seen.insert(id) {
-            return Err("Invalid semantic search reply".into());
-        }
-        ids.push(id);
-        remaining = rest;
-    }
-    if !remaining.is_empty() {
-        return Err("Invalid semantic search reply".into());
-    }
-    Ok(ids)
-}
 
 // Fixed-width rows transfer only ephemeral IDs and user-defined ASCII
 // labels. Native package names, control paths and input files stay in worker.
@@ -213,8 +192,8 @@ pub fn worker_entry() -> Option<Result<(), String>> {
                     let query =
                         std::str::from_utf8(query).map_err(|_| "Invalid semantic search")?;
                     let session = provider.as_ref().ok_or("Provider unavailable")?;
-                    let ids = session.search(request.epoch, generation, query)?;
-                    Ok(ids.into_iter().flat_map(u64::to_le_bytes).collect())
+                    let answer = session.search(request.epoch, generation, query)?;
+                    encode_search_answer(answer).map_err(|_| "Invalid semantic search reply".into())
                 })(),
                 Kind::Scroll => (|| {
                     use clickless_core::hints::scroll::ScrollDirection;
@@ -553,7 +532,7 @@ impl Worker {
         generation: u64,
         query: &str,
         until: Instant,
-    ) -> Result<Vec<u64>, String> {
+    ) -> Result<SearchAnswer, String> {
         if generation == 0
             || query.trim().is_empty()
             || query.len() > clickless_core::hints::search::MAX_QUERY_BYTES
@@ -562,7 +541,9 @@ impl Worker {
         }
         let mut payload = generation.to_le_bytes().to_vec();
         payload.extend_from_slice(query.as_bytes());
-        self.transact(Kind::Search, &payload, until, decode_search_ids)
+        self.transact(Kind::Search, &payload, until, |bytes| {
+            decode_search_answer(bytes).map_err(|_| "Invalid semantic search reply".into())
+        })
     }
 
     pub fn prepare_click(
@@ -749,34 +730,6 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn encoded_search_ids(ids: &[u64]) -> Vec<u8> {
-        ids.iter().flat_map(|id| id.to_le_bytes()).collect()
-    }
-
-    #[test]
-    fn search_reply_boundaries_and_bad_frames() {
-        assert_eq!(decode_search_ids(&[]).unwrap(), Vec::<u64>::new());
-        assert_eq!(
-            decode_search_ids(&encoded_search_ids(&[1])).unwrap(),
-            vec![1]
-        );
-        let full: Vec<u64> = (1..=clickless_core::hints::MAX_TARGETS as u64).collect();
-        assert_eq!(decode_search_ids(&encoded_search_ids(&full)).unwrap(), full);
-        let over: Vec<u64> = (1..=(clickless_core::hints::MAX_TARGETS + 1) as u64).collect();
-        assert!(decode_search_ids(&encoded_search_ids(&over)).is_err());
-        for tail in 1..8 {
-            let mut malformed = encoded_search_ids(&[7]);
-            malformed.extend(std::iter::repeat_n(0_u8, tail));
-            assert!(decode_search_ids(&malformed).is_err());
-        }
-        assert!(decode_search_ids(&encoded_search_ids(&[0])).is_err());
-        assert!(decode_search_ids(&encoded_search_ids(&[7, 7])).is_err());
-        assert_eq!(
-            decode_search_ids(&encoded_search_ids(&[u64::MAX])).unwrap(),
-            vec![u64::MAX]
-        );
-    }
 
     #[test]
     fn search_reply_rejects_stale_epoch_or_request() {

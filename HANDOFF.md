@@ -40,3 +40,9 @@ Red: the ordinary one-monitor WinForms oracle could not certify the same foregro
 ## Bounded F7 undo and redo (#43)
 
 Red: F7 could edit a typo but did not support undoing a correction or redoing it after a no-match retry. F4/F5 now restore a bounded local text-and-caret history only while editing a query. Existing armed click and scroll shortcuts outside the editor, action verification, and separate Enter submission remain in place. Five core regressions cover grapheme caret, no-op/branching behavior, the 16-edit cap, Unicode insertion, and unchanged search eligibility. The native WinForms test also distinguishes an undo-restored non-match from a redo-restored match after separate full submits. Run the exact-head native case when an isolated Windows desktop is available.
+
+## Explicit F7 swapped-letter offer (#43)
+
+Red: a submitted adjacent-letter typo returned to the editor with no help. The new bounded fallback runs only after strict ranking returns nothing on a complete scan. A unique swap and verified in-scope witness can display a text-only offer; Tab only edits the local typed draft, a fresh Enter queries again, and the live input gates remain untouched. Ran Linux ranking, presentation and wire regressions plus Windows target and fixture checks. The actual native WinForms offer/accept/submit sequence is not yet run.
+
+Local release microbenchmark (729 synthetic name entries, 21 interleaved pairs of 20 iterations): no-match p95 was 0.48 ms strict vs. 0.81 ms with the optional offer for short names, and 1.38 vs. 2.83 ms for approximately 210-byte names. This measures Rust ranking only, not native UIA or the keyboard-to-frame deadline.

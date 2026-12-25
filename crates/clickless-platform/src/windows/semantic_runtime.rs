@@ -19,7 +19,8 @@ use clickless_core::hints::presentation::{
 };
 use clickless_core::hints::scroll::ScrollDirection;
 use clickless_core::hints::search::{
-    PageTurn, QueryDraft, QueryEdit, SearchPage, SearchStep, UnicodeEntry,
+    PageTurn, QueryDraft, QueryEdit, SearchAnswer, SearchPage, SearchStep, UnicodeEntry,
+    attest_swap,
 };
 use clickless_core::hints::snapshot::{
     DiscoverySnapshot, PointOrigin, SelectionToken, SemanticRole,
@@ -87,6 +88,7 @@ enum Intent {
     UnicodeEntry,
     EraseWord,
     SubmitSearch,
+    ApplySwapOffer,
     NavigateResults { backward: bool },
     ChangeSearchPage(PageTurn),
     ActivateResult,
@@ -151,6 +153,7 @@ struct Capture {
     ready: bool,
     cancelled: bool,
     query_mode: bool,
+    query_swap_shown: bool,
     search_results: bool,
     search_paged: bool,
     result_focused: bool,
@@ -170,6 +173,7 @@ impl Capture {
             ready: false,
             cancelled: false,
             query_mode: false,
+            query_swap_shown: false,
             search_results: false,
             search_paged: false,
             result_focused: false,
@@ -191,6 +195,7 @@ impl Capture {
     }
 
     fn clear_results(&mut self) {
+        self.query_swap_shown = false;
         self.search_results = false;
         self.search_paged = false;
         self.result_focused = false;
@@ -387,6 +392,11 @@ impl Capture {
             && !self.query_mode
             && !self.scroll_mode
             && matches!(key.vk, TAB | UP | DOWN);
+        let apply_swap = self.query_mode
+            && self.query_swap_shown
+            && !self.scroll_mode
+            && self.queue.is_empty()
+            && key.vk == TAB;
         let semantic_key = self.active
             && (key.vk == self.activation
                 || matches!(key.vk, ESC | BACKSPACE | ENTER | SEARCH | SCROLL)
@@ -394,6 +404,7 @@ impl Capture {
                 || alternate_button.is_some()
                 || (!self.query_mode && !self.scroll_mode && matches!(key.vk, FOCUS | SAVED))
                 || result_navigation
+                || apply_swap
                 || turn_page.is_some()
                 || edit_query.is_some()
                 || (self.query_mode && matches!(key.vk, UNICODE | ERASE_WORD))
@@ -451,6 +462,8 @@ impl Capture {
                 Intent::NavigateResults {
                     backward: key.vk == UP,
                 }
+            } else if apply_swap {
+                Intent::ApplySwapOffer
             } else if key.vk == ENTER {
                 if self.query_mode {
                     Intent::SubmitSearch
@@ -520,7 +533,7 @@ enum Reply {
     Discovered(Result<DiscoverySnapshot, String>),
     Verified(Result<SelectionToken, String>),
     ClickPrepared(Result<SelectionToken, String>),
-    Searched(Result<Vec<u64>, String>),
+    Searched(Result<SearchAnswer, String>),
     SavedLabels(Result<ResolvedLabels, String>),
     Scrolled(Result<SelectionToken, String>),
     Focused(Result<SelectionToken, String>),
@@ -690,6 +703,7 @@ struct Session {
     query: Option<QueryDraft>,
     unicode_entry: Option<UnicodeEntry>,
     submitted_query: Option<QueryDraft>,
+    offered_swap: Option<u8>,
     ranked_matches: Vec<u64>,
     search_page: SearchPage,
     focused_match: Option<u64>,
@@ -1158,6 +1172,7 @@ impl Runtime {
             query: None,
             unicode_entry: None,
             submitted_query: None,
+            offered_swap: None,
             ranked_matches: Vec::new(),
             search_page: SearchPage::default(),
             focused_match: None,
@@ -1425,6 +1440,7 @@ impl Runtime {
             let frame =
                 search_edit_frame(&session.local.monitor_rects(), &query, SearchPanel::Edit)?;
             session.query = Some(query);
+            session.offered_swap = None;
             session.unicode_entry = None;
             self.capture.query_mode = true;
             self.show(&frame)?;
@@ -1434,6 +1450,10 @@ impl Runtime {
             if !self.controller.touch(scope, now) {
                 return Err("Search generation expired".into());
             }
+            // Any deliberate key consumes the offer. A queued edit or a
+            // different editor cannot reuse an already-painted suggestion.
+            let offer = session.offered_swap.take();
+            self.capture.query_swap_shown = false;
             if intent == Intent::UnicodeEntry || session.unicode_entry.is_some() {
                 match intent {
                     Intent::UnicodeEntry => {
@@ -1487,6 +1507,12 @@ impl Runtime {
                     }
                 }
                 Intent::EditQuery(edit) => query.edit(edit),
+                Intent::ApplySwapOffer => {
+                    let at = offer.ok_or("No currently visible swap to apply")?;
+                    if !query.apply_swap(at) {
+                        return Err("Semantic swap offer no longer matches the draft".into());
+                    }
+                }
                 Intent::EraseWord => query.erase_word(),
                 Intent::Backspace => query.backspace(),
                 Intent::SubmitSearch if !query.as_str().trim().is_empty() => {
@@ -1631,6 +1657,7 @@ impl Runtime {
             | Intent::OpenSavedLabels
             | Intent::QueryKey(_)
             | Intent::EditQuery(_)
+            | Intent::ApplySwapOffer
             | Intent::UnicodeEntry
             | Intent::SubmitSearch
             | Intent::EraseWord
@@ -1770,15 +1797,32 @@ impl Runtime {
             }
             self.watch.still_current(&session.local)?;
             let scope = session.scope.ok_or("Semantic scope missing")?;
-            let ids = result?;
-            // The provider may retain candidates omitted from the daemon's
-            // filtered snapshot. Never add an unknown result to this session.
+            let answer = result?;
+            // No reply can introduce a target outside the correlated
+            // snapshot. A swap witness may only suggest editing the query.
             let snapshot = self
                 .controller
                 .snapshot()
                 .ok_or("Semantic snapshot missing")?;
             let present: HashSet<_> = snapshot.candidates().iter().map(|c| c.target.id).collect();
-            let ids: Vec<_> = ids.into_iter().filter(|id| present.contains(id)).collect();
+            let (ids, offered): (Vec<u64>, Option<u8>) = match answer {
+                SearchAnswer::Matches(ids) => (
+                    ids.into_iter()
+                        .filter(|id| present.contains(id))
+                        .collect::<Vec<_>>(),
+                    None,
+                ),
+                SearchAnswer::Swap { at, witness } => {
+                    let query = session
+                        .submitted_query
+                        .as_ref()
+                        .ok_or("Semantic query missing")?;
+                    (
+                        Vec::new(),
+                        attest_swap(snapshot, query.as_str(), at, witness),
+                    )
+                }
+            };
             session.search_page = SearchPage::default();
             let first = session
                 .search_page
@@ -1800,15 +1844,27 @@ impl Runtime {
                 let frame = search_edit_frame(
                     &session.local.monitor_rects(),
                     &query,
-                    SearchPanel::NoMatches,
+                    offered.map_or(SearchPanel::NoMatches, SearchPanel::OfferSwap),
                 )?;
                 session.query = Some(query);
+                session.offered_swap = offered;
                 self.show(&frame)?;
+                if offered.is_some() {
+                    let session = self.session.as_ref().ok_or("No semantic session")?;
+                    self.watch.still_current(&session.local)?;
+                    if !self.capture.active || self.capture.cancelled || Instant::now() >= until {
+                        return Err("Semantic swap offer expired while painting the editor".into());
+                    }
+                }
                 self.capture.query_mode = true;
+                self.capture.query_swap_shown = offered.is_some();
                 self.capture.ready = true;
                 #[cfg(feature = "test-fixture-target")]
                 if self.fixture_input.is_some() {
                     crate::gui_error::log_event("semantic fixture: search retry presented");
+                    if offered.is_some() {
+                        crate::gui_error::log_event("semantic fixture: query swap offer presented");
+                    }
                 }
                 return Ok(());
             }
@@ -2661,6 +2717,53 @@ mod tests {
         c.key(key(0x22, true, false), true, false, false);
         c.key(key(ENTER, true, false), true, false, false);
         assert!(!c.pending_matches_presentation(false));
+    }
+
+    #[test]
+    fn tab_only_accepts_an_acknowledged_current_query_offer_without_submitting() {
+        for (active, ready, shown, queued) in [
+            (true, true, true, false),
+            (true, false, true, false),
+            (true, true, false, false),
+            (true, true, true, true),
+            (false, true, true, false),
+        ] {
+            let mut capture = Capture::new(ACTIVATION);
+            capture.active = active;
+            capture.ready = ready;
+            capture.query_mode = true;
+            capture.query_swap_shown = shown;
+            if queued {
+                capture.queue.push_back(Intent::QueryKey(b'X'));
+            }
+            let offered = active && ready && shown && !queued;
+            let result = capture.key(key(TAB, true, false), true, false, false);
+            if offered {
+                assert_eq!(result, Some(true));
+                assert_eq!(capture.queue.pop_front(), Some(Intent::ApplySwapOffer));
+            }
+            assert!(capture.queue.is_empty());
+            assert_eq!(
+                capture.key(key(TAB, false, false), true, false, false),
+                result
+            );
+        }
+        let mut capture = Capture::new(ACTIVATION);
+        capture.active = true;
+        capture.ready = true;
+        capture.query_mode = true;
+        capture.query_swap_shown = true;
+        assert_eq!(
+            capture.key(key(TAB, true, false), true, false, false),
+            Some(true)
+        );
+        assert_eq!(
+            capture.key(key(ENTER, true, false), true, false, false),
+            Some(true)
+        );
+        assert_eq!(capture.queue[0], Intent::ApplySwapOffer);
+        assert_eq!(capture.queue[1], Intent::SubmitSearch);
+        assert!(!capture.pending_matches_presentation(true));
     }
 
     #[test]

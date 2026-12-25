@@ -32,6 +32,7 @@ use clickless_core::grid::Rect;
 use clickless_core::hints::alias_book::{AliasPreview, ResolvedLabels};
 use clickless_core::hints::geometry::{provisional_center, reported_point_bounds, visible_bounds};
 use clickless_core::hints::scroll::ScrollDirection;
+use clickless_core::hints::search::SearchAnswer;
 use clickless_core::hints::snapshot::{
     Candidate, CoordinateSpace, DiscoverySnapshot, Monitor, PointOrigin, SelectionToken,
     SemanticRole, WindowIdentity as SnapshotWindow,
@@ -1083,8 +1084,13 @@ impl ProbeSession {
     /// Explicit query only: names stay inside the authenticated worker.
     /// Default discovery still reads no names. Unknown protection is denied
     /// before calling CurrentName, and text-bearing roles are excluded.
-    pub fn search(&self, epoch: u64, generation_id: u64, query: &str) -> Result<Vec<u64>, String> {
-        use clickless_core::hints::search::{MAX_NAME_BYTES, MAX_QUERY_BYTES, rank};
+    pub fn search(
+        &self,
+        epoch: u64,
+        generation_id: u64,
+        query: &str,
+    ) -> Result<SearchAnswer, String> {
+        use clickless_core::hints::search::{MAX_NAME_BYTES, MAX_QUERY_BYTES, rank_or_offer};
 
         if query.trim().is_empty() || query.len() > MAX_QUERY_BYTES {
             return Err("Invalid semantic search".into());
@@ -1230,11 +1236,10 @@ impl ProbeSession {
             ));
         }
         let entries: Vec<_> = names.iter().map(|(c, text)| (*c, text.as_str())).collect();
-        Ok(rank(&entries, query)
-            .map_err(|_| "Invalid semantic search")?
-            .into_iter()
-            .map(|m| m.target_id)
-            .collect())
+        // Optional correction must not use the tail of the supervisor's
+        // existing 500 ms contract when native name collection ran slow.
+        let permit_offer = !generation.truncated && started.elapsed() < Duration::from_millis(350);
+        rank_or_offer(&entries, query, permit_offer).map_err(|_| "Invalid semantic search".into())
     }
 
     /// One deliberate native scroll. A scroll token cannot authorize a

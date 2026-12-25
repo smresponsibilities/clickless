@@ -1,6 +1,6 @@
 //! Semantic badge presentation. Geometry only: never a pointer destination.
 use super::geometry::{intersection, place_badge_with};
-use super::search::{MAX_TYPED_QUERY, QueryDraft, UnicodeEntry, is_query_character};
+use super::search::{MAX_TYPED_QUERY, QueryDraft, UnicodeEntry, is_query_character, swap_preview};
 use super::{Hint, MAX_TARGETS};
 use crate::backend::overlay::frame_bounds;
 use crate::grid::{OverlayCell, OverlayFrame, Rect};
@@ -418,6 +418,7 @@ pub enum SearchPanel {
     NoMatches,
     Pending,
     UnsupportedKey,
+    OfferSwap(u8),
 }
 
 const QUERY_PREVIEW_WIDTH: usize = 43;
@@ -548,6 +549,15 @@ pub fn search_edit_frame(
 ) -> Result<SemanticFrame, &'static str> {
     if panel == SearchPanel::Pending {
         return search_rows(monitors, "searching / esc", None);
+    }
+    if let SearchPanel::OfferSwap(at) = panel {
+        let corrected = swap_preview(draft.as_str(), at).ok_or("Invalid semantic swap offer")?;
+        let help = format!("tab uses {corrected} / then enter");
+        return search_rows(
+            monitors,
+            "no matches / possible swap / esc",
+            Some((&query_at_caret(draft), &help)),
+        );
     }
     let title = if panel == SearchPanel::UnsupportedKey {
         "no direct letter / f3 unicode / esc"
@@ -843,6 +853,29 @@ mod tests {
         );
         assert!(label.len() * 6 + 4 <= 320);
         assert!(!cropped.directly_visible(1));
+    }
+
+    #[test]
+    fn a_swap_offer_is_text_only_at_the_minimum_width() {
+        let monitor = Rect::new(-320, 0, 320, 108);
+        let mut draft = QueryDraft::default();
+        for ch in "tset".chars() {
+            assert!(draft.insert(ch));
+        }
+        let frame = search_edit_frame(&[monitor], &draft, SearchPanel::OfferSwap(1)).unwrap();
+        assert_eq!(frame.frame().cells[1].label, "tset|");
+        assert_eq!(frame.frame().cells[2].label, "tab uses test / then enter");
+        assert!(frame.overflow().is_empty());
+        assert!(!frame.directly_visible(1));
+        assert!(
+            frame
+                .frame()
+                .cells
+                .iter()
+                .all(|cell| cell.label.len() * 6 + 4 <= 320)
+        );
+        crate::backend::overlay::render_frame(frame.frame()).unwrap();
+        assert!(search_edit_frame(&[monitor], &draft, SearchPanel::OfferSwap(3)).is_err());
     }
 
     #[test]

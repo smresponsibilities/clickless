@@ -1,12 +1,76 @@
-//! Fixed-width, text-free snapshot and selection payloads.
+//! Fixed-width, text-free snapshot, selection and search-answer payloads.
 //! Counts and exact lengths are validated before allocating vectors.
 use super::{FrameError, MAX_PAYLOAD};
 use crate::grid::Rect;
+use crate::hints::search::{MAX_TYPED_QUERY, SearchAnswer};
 use crate::hints::snapshot::{
     Candidate, CoordinateSpace, DiscoverySnapshot, MAX_MONITORS, Monitor, PointOrigin,
     SelectionToken, SemanticRole, WindowIdentity,
 };
 use crate::hints::{MAX_TARGETS, Target};
+use std::collections::HashSet;
+
+const SEARCH_SWAP_TAG: u8 = 0xf1;
+const SEARCH_SWAP_BYTES: usize = 10;
+
+/// Ordinary match replies stay byte-compatible: a sequence of u64 IDs.
+/// A separate fixed-width tagged answer contains only a swap offset and
+/// an ephemeral witness. Old ID-only decoders reject the unaligned frame.
+pub fn encode_search_answer(answer: SearchAnswer) -> Result<Vec<u8>, FrameError> {
+    match answer {
+        SearchAnswer::Matches(ids) => {
+            if ids.len() > MAX_TARGETS {
+                return Err(FrameError::Oversize);
+            }
+            let mut seen = HashSet::with_capacity(ids.len());
+            if ids.iter().any(|&id| id == 0 || !seen.insert(id)) {
+                return Err(FrameError::BadIdentity);
+            }
+            Ok(ids.into_iter().flat_map(u64::to_le_bytes).collect())
+        }
+        SearchAnswer::Swap { at, witness } => {
+            if usize::from(at) >= MAX_TYPED_QUERY - 1 || witness == 0 {
+                return Err(FrameError::BadIdentity);
+            }
+            let mut bytes = vec![SEARCH_SWAP_TAG, at];
+            bytes.extend_from_slice(&witness.to_le_bytes());
+            Ok(bytes)
+        }
+    }
+}
+
+pub fn decode_search_answer(bytes: &[u8]) -> Result<SearchAnswer, FrameError> {
+    if bytes.len() == SEARCH_SWAP_BYTES {
+        if bytes[0] != SEARCH_SWAP_TAG {
+            return Err(FrameError::BadFlags);
+        }
+        let at = bytes[1];
+        let witness = u64::from_le_bytes(bytes[2..].try_into().unwrap());
+        if usize::from(at) >= MAX_TYPED_QUERY - 1 || witness == 0 {
+            return Err(FrameError::BadIdentity);
+        }
+        return Ok(SearchAnswer::Swap { at, witness });
+    }
+    if bytes.len() & 7 != 0 {
+        return Err(FrameError::WrongLength);
+    }
+    let count = bytes.len() / 8;
+    if count > MAX_TARGETS {
+        return Err(FrameError::Oversize);
+    }
+    let mut seen = HashSet::with_capacity(count);
+    let mut ids = Vec::with_capacity(count);
+    let mut remaining = bytes;
+    while let Some((chunk, tail)) = remaining.split_first_chunk::<8>() {
+        let id = u64::from_le_bytes(*chunk);
+        if id == 0 || !seen.insert(id) {
+            return Err(FrameError::BadIdentity);
+        }
+        ids.push(id);
+        remaining = tail;
+    }
+    Ok(SearchAnswer::Matches(ids))
+}
 
 const WINDOW_BYTES: usize = 28;
 const MONITOR_BYTES: usize = 36;
@@ -230,6 +294,50 @@ pub fn decode_token(payload: &[u8]) -> Result<SelectionToken, FrameError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn search_wire_keeps_legacy_ids_and_strictly_separates_the_swap_offer() {
+        let encoded_ids = |ids: &[u64]| {
+            ids.iter()
+                .flat_map(|id| id.to_le_bytes())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(decode_search_answer(&[]), Ok(SearchAnswer::Matches(vec![])));
+        let full: Vec<_> = (1..=MAX_TARGETS as u64).collect();
+        assert_eq!(
+            decode_search_answer(&encoded_ids(&full)),
+            Ok(SearchAnswer::Matches(full))
+        );
+        assert!(decode_search_answer(&encoded_ids(&[1, 1])).is_err());
+        assert!(decode_search_answer(&[0; 8]).is_err());
+        assert!(
+            decode_search_answer(&encoded_ids(
+                &(1..=MAX_TARGETS as u64 + 1).collect::<Vec<_>>()
+            ))
+            .is_err()
+        );
+        for tail in 1..8 {
+            let mut bad = encoded_ids(&[7]);
+            bad.extend(std::iter::repeat_n(0, tail));
+            assert!(decode_search_answer(&bad).is_err());
+        }
+        let offer = encode_search_answer(SearchAnswer::Swap { at: 2, witness: 7 }).unwrap();
+        assert_eq!(offer.len(), 10);
+        assert_eq!(
+            decode_search_answer(&offer),
+            Ok(SearchAnswer::Swap { at: 2, witness: 7 })
+        );
+        let mut bad = offer.clone();
+        bad[0] ^= 1;
+        assert!(decode_search_answer(&bad).is_err());
+        let mut bad = offer.clone();
+        bad[1] = MAX_TYPED_QUERY as u8 - 1;
+        assert!(decode_search_answer(&bad).is_err());
+        let mut bad = offer.clone();
+        bad[2..].fill(0);
+        assert!(decode_search_answer(&bad).is_err());
+        assert!(encode_search_answer(SearchAnswer::Swap { at: 0, witness: 0 }).is_err());
+    }
+
     use super::*;
 
     fn snapshot(count: usize) -> DiscoverySnapshot {

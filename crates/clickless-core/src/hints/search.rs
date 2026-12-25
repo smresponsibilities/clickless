@@ -2,8 +2,8 @@
 //! wire extension, or input dispatch. Callers must establish permission and
 //! protection status before reading names from a provider.
 use super::MAX_TARGETS;
-use super::snapshot::Candidate;
-use std::collections::{HashSet, VecDeque};
+use super::snapshot::{Candidate, DiscoverySnapshot};
+use std::collections::{HashMap, HashSet, VecDeque};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -226,6 +226,17 @@ impl QueryDraft {
         self.erase_range(previous_word_boundary(left), self.caret);
     }
 
+    /// Apply one explicitly accepted, locally reconstructed correction.
+    pub fn apply_swap(&mut self, at: u8) -> bool {
+        let Some(corrected) = swap_preview(&self.text, at) else {
+            return false;
+        };
+        self.remember_edit();
+        self.text = corrected;
+        self.caret = usize::from(at) + 2;
+        true
+    }
+
     pub fn edit(&mut self, op: QueryEdit) {
         match op {
             QueryEdit::Left => self.caret = self.left(),
@@ -333,6 +344,46 @@ pub enum MatchQuality {
 pub struct SearchMatch {
     pub target_id: u64,
     pub quality: MatchQuality,
+}
+
+/// IDs are returned only for ordinary matches. A swap is a draft-edit
+/// offer; its sole witness is used to check membership, never selection.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SearchAnswer {
+    Matches(Vec<u64>),
+    Swap { at: u8, witness: u64 },
+}
+
+fn swap_word(query: &str) -> bool {
+    (4..=MAX_TYPED_QUERY).contains(&query.len()) && query.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+/// A peer may describe only a legal adjacent swap of user-supplied text.
+pub fn swap_preview(query: &str, at: u8) -> Option<String> {
+    let left = usize::from(at);
+    if !swap_word(query) || left + 1 >= query.len() {
+        return None;
+    }
+    let mut bytes = query.as_bytes().to_vec();
+    if bytes[left].eq_ignore_ascii_case(&bytes[left + 1]) {
+        return None;
+    }
+    bytes.swap(left, left + 1);
+    String::from_utf8(bytes).ok()
+}
+
+/// Admit a displayed edit offer only for an eligible witness in the
+/// daemon's correlated complete snapshot, and never before checking the
+/// proposed offset against this exact submitted draft.
+pub fn attest_swap(snapshot: &DiscoverySnapshot, query: &str, at: u8, witness: u64) -> Option<u8> {
+    if snapshot.truncated()
+        || !snapshot.candidates().iter().any(|candidate| {
+            candidate.target.id == witness && super::alias_book::can_label(candidate)
+        })
+    {
+        return None;
+    }
+    swap_preview(query, at).map(|_| at)
 }
 
 fn canonical_lower(text: &str) -> String {
@@ -495,6 +546,58 @@ pub fn rank(entries: &[(Candidate, &str)], query: &str) -> Result<Vec<SearchMatc
     }
     matches.sort_unstable_by_key(|(key, m)| (*key, m.target_id));
     Ok(matches.into_iter().map(|(_, matched)| matched).collect())
+}
+
+/// Normal ranking always wins. On a complete, otherwise empty search,
+/// offer at most one adjacent transposition and one eligible target. The
+/// corrected input must equal a whole accessible word, never a substring,
+/// prefix or initials. Standard Latin accent fallback is allowed.
+pub fn rank_or_offer(
+    entries: &[(Candidate, &str)],
+    query: &str,
+    complete: bool,
+) -> Result<SearchAnswer, SearchError> {
+    let matches = rank(entries, query)?;
+    if !matches.is_empty() || !complete || !swap_word(query) {
+        return Ok(SearchAnswer::Matches(
+            matches.into_iter().map(|m| m.target_id).collect(),
+        ));
+    }
+    let query = query.to_ascii_lowercase();
+    let swaps: HashMap<_, _> = (0..query.len() - 1)
+        .filter_map(|at| {
+            let at = at as u8;
+            swap_preview(&query, at).map(|text| (text, at))
+        })
+        .collect();
+    let mut answer = None;
+    for (candidate, name) in entries {
+        if !super::alias_book::can_label(candidate)
+            || name.len() > MAX_NAME_BYTES
+            || name.chars().any(char::is_control)
+        {
+            continue;
+        }
+        let name = canonical_lower(name);
+        for word in name_words(&name) {
+            let at = if word.is_ascii() {
+                swaps.get(word)
+            } else {
+                swaps.get(&latin_keyboard_fold(word))
+            };
+            if let Some(&at) = at {
+                let witness = (at, candidate.target.id);
+                if answer.is_some_and(|earlier| earlier != witness) {
+                    return Ok(SearchAnswer::Matches(Vec::new()));
+                }
+                answer = Some(witness);
+            }
+        }
+    }
+    Ok(match answer {
+        Some((at, witness)) => SearchAnswer::Swap { at, witness },
+        None => SearchAnswer::Matches(Vec::new()),
+    })
 }
 
 #[cfg(test)]
@@ -855,6 +958,107 @@ mod tests {
         let result = rank(&entries, query.as_str()).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].target_id, 1);
+    }
+
+    #[test]
+    fn a_unique_swap_is_only_an_edit_offer_for_a_whole_eligible_word() {
+        let button = |id| candidate(id, SemanticRole::Button, false);
+        let entries = [
+            (button(1), "Tést target"),
+            (button(2), "Tеst decoy"),
+            (button(3), "Tester"),
+            (candidate(4, SemanticRole::Edit, false), "Test"),
+            (candidate(5, SemanticRole::Button, true), "Test"),
+        ];
+        assert_eq!(
+            rank_or_offer(&entries, "tSet", true),
+            Ok(SearchAnswer::Swap { at: 1, witness: 1 })
+        );
+        assert_eq!(
+            rank_or_offer(&entries, "tset", false),
+            Ok(SearchAnswer::Matches(vec![]))
+        );
+        assert_eq!(
+            rank_or_offer(&entries, "tse", true),
+            Ok(SearchAnswer::Matches(vec![]))
+        );
+        assert_eq!(
+            rank_or_offer(&entries, "tset target", true),
+            Ok(SearchAnswer::Matches(vec![]))
+        );
+        let mut draft = draft("tSet");
+        assert!(draft.apply_swap(1));
+        assert_eq!(draft.around_caret(), ("teS", "t"));
+        draft.edit(QueryEdit::Undo);
+        assert_eq!(draft.as_str(), "tSet");
+        assert!(!draft.apply_swap(3));
+        assert_eq!(draft.as_str(), "tSet");
+    }
+
+    #[test]
+    fn daemon_rejects_an_unseen_protected_stale_or_partial_swap_witness() {
+        use crate::hints::snapshot::{CoordinateSpace, Monitor, WindowIdentity};
+        let snapshot = DiscoverySnapshot::new(
+            7,
+            11,
+            WindowIdentity {
+                token: 1,
+                process_id: 2,
+                process_creation: 3,
+                revision: 4,
+            },
+            CoordinateSpace::WindowsPhysicalPixels,
+            vec![Monitor {
+                bounds: Rect::new(0, 0, 800, 600),
+                scale_percent: 100,
+            }],
+            vec![
+                candidate(1, SemanticRole::Button, false),
+                candidate(2, SemanticRole::Button, true),
+            ],
+        )
+        .unwrap();
+        assert_eq!(attest_swap(&snapshot, "tset", 1, 1), Some(1));
+        assert_eq!(attest_swap(&snapshot, "tset", 1, 2), None);
+        assert_eq!(attest_swap(&snapshot, "tset", 1, 3), None);
+        assert_eq!(attest_swap(&snapshot, "tes", 1, 1), None);
+        assert_eq!(attest_swap(&snapshot, "tset", 4, 1), None);
+        assert_eq!(
+            attest_swap(&snapshot.with_truncated(true), "tset", 1, 1),
+            None
+        );
+    }
+
+    #[test]
+    fn a_normal_match_or_uncertain_correction_never_produces_a_swap() {
+        let button = |id| candidate(id, SemanticRole::Button, false);
+        assert_eq!(
+            rank_or_offer(&[(button(1), "Abcd"), (button(2), "Acbd")], "acbd", true),
+            Ok(SearchAnswer::Matches(vec![2]))
+        );
+        assert_eq!(
+            rank_or_offer(
+                &[(button(1), "Test"), (button(2), "Test another")],
+                "tset",
+                true
+            ),
+            Ok(SearchAnswer::Matches(vec![]))
+        );
+        assert_eq!(
+            rank_or_offer(&[(button(1), "Abdc"), (button(2), "Acbd")], "abcd", true),
+            Ok(SearchAnswer::Matches(vec![]))
+        );
+        assert_eq!(
+            rank_or_offer(
+                &[(button(1), "Tester"), (button(2), "other test")],
+                "tset",
+                true
+            ),
+            Ok(SearchAnswer::Swap { at: 1, witness: 2 })
+        );
+        assert!(swap_preview("sétt", 1).is_none());
+        assert!(swap_preview("ttest", 0).is_none());
+        assert!(swap_preview("tset", 255).is_none());
     }
 
     #[test]

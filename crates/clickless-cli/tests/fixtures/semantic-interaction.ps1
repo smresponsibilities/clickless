@@ -695,6 +695,37 @@ label = "g"
         Assert-Cursor $start.X $start.Y
         Save-Fixture 'parity-filtered-label.png'
 
+        # Deliberately swap letters. The offer is derived only from "tset"
+        # and must never turn into a search or selection on its own.
+        foreach ($vk in @(0x76, 0x76, 0x54, 0x53, 0x45, 0x54, 0x0d)) {
+            [SemanticOracle]::Key($form.Handle, [byte]$vk, $nonce)
+            Pump 90
+        }
+        Until 'one text-only adjacent-swap offer was painted' 2000 {
+            [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id) -and
+                (Select-String -LiteralPath $readyLog -SimpleMatch 'semantic fixture: query swap offer presented' -Quiet)
+        }
+        if (Has-Label) { throw 'Typo offer exposed an actionable badge' }
+        Assert-Cursor $start.X $start.Y
+        Save-Fixture 'parity-swap-offer.png'
+        $readsBeforeTab = @(Select-String -LiteralPath $readyLog -SimpleMatch 'semantic search provider metrics:').Count
+        [SemanticOracle]::Key($form.Handle, 0x09, $nonce)
+        Pump 150
+        if (-not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id) -or
+            (Has-Label) -or
+            @(Select-String -LiteralPath $readyLog -SimpleMatch 'semantic search provider metrics:').Count -ne $readsBeforeTab) {
+            throw 'Tab lost the draft or started a search before explicit Enter'
+        }
+        Assert-Cursor $start.X $start.Y
+        [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
+        Until 'explicit submit of the corrected draft finds only the native target' 2000 {
+            if (-not (Has-Label)) { return $false }
+            $image = Capture-Fixture
+            try { return (-not (Test-BadgePanel $image $other)) }
+            finally { $image.Dispose() }
+        }
+        Assert-Cursor $start.X $start.Y
+
         # Reopen, clear, then mistype 'texst'. Home, Right, Right and
         # Delete fix the middle without replacing the suffix or activating a badge.
         foreach ($vk in @(0x76, 0x76, 0x54, 0x45, 0x58, 0x53, 0x54)) {
@@ -1059,6 +1090,7 @@ label = "g"
             typo_corrected_without_reactivation = $true
             rapid_edits_remained_non_invoking_before_submit = $true
             undo_redo_changed_only_the_draft_until_explicit_submit = $true
+            swapped_letter_offer_required_acceptance_and_separate_submit = $true
             no_match_had_no_actionable_badges_or_clicks = $true
             unicode_insert_left_no_actionable_badges_or_clicks = $true
             explicit_unicode_query_matched_accented_native_name = $true
