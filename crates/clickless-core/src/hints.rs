@@ -171,9 +171,12 @@ impl HintSession {
         }
         let set: HashSet<_> = ids.iter().copied().collect();
         if set.len() != ids.len()
-            || !set
+            || self
+                .hints
                 .iter()
-                .all(|id| self.hints.iter().any(|h| h.target.id == *id))
+                .filter(|h| set.contains(&h.target.id))
+                .count()
+                != set.len()
         {
             return false;
         }
@@ -241,6 +244,27 @@ mod tests {
                 bounds: Rect::new(i as i64 * 20 - 200, -50, 15, 15),
             })
             .collect()
+    }
+
+    #[test]
+    fn dense_filter_accepts_only_the_existing_semantic_target_set() {
+        let candidates: Vec<_> = (1..=MAX_TARGETS as u64)
+            .map(|id| Target {
+                id,
+                bounds: Rect::new(id as i64 * 2, 1, 1, 1),
+            })
+            .collect();
+        let mut session = HintSession::new_ergonomic(1, candidates).unwrap();
+        let reverse: Vec<_> = (1..=MAX_TARGETS as u64).rev().collect();
+        assert!(session.filter(&reverse));
+        assert_eq!(session.visible().count(), MAX_TARGETS);
+        assert!(!session.filter(&[1, 1]));
+        assert!(!session.filter(&[1, MAX_TARGETS as u64 + 1]));
+        assert!(session.filter(&[1, 4, 100, 729]));
+        assert_eq!(
+            session.visible().map(|h| h.target.id).collect::<Vec<_>>(),
+            [1, 4, 100, 729]
+        );
     }
 
     #[test]

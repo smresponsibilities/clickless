@@ -321,6 +321,29 @@ fn password_status(element: &IUIAutomationElement) -> Option<bool> {
     bool::try_from(&value).ok()
 }
 
+fn cached_search_eligibility(parts: [Option<bool>; 4]) -> Option<bool> {
+    if parts.contains(&Some(false)) {
+        Some(false)
+    } else if parts.into_iter().all(|part| part == Some(true)) {
+        Some(true)
+    } else {
+        None // Unsupported/incomplete. Only this case gets current-property fallback.
+    }
+}
+
+fn with_unprotected_search_name<T>(
+    current: impl Fn() -> Result<(), String>,
+    protected: impl FnOnce() -> Option<bool>,
+    name: impl FnOnce() -> Option<T>,
+) -> Result<Option<T>, String> {
+    current()?;
+    if protected() != Some(false) {
+        return Ok(None);
+    }
+    current()?;
+    Ok(name())
+}
+
 fn semantic_role(
     role: ::windows::Win32::UI::Accessibility::UIA_CONTROLTYPE_ID,
 ) -> Option<SemanticRole> {
@@ -974,44 +997,107 @@ impl ProbeSession {
         let revision = generation.snapshot_window.revision;
         self.check_fixture_scope(window)?;
         integrity::check_window(window.0).map_err(|error| error.to_string())?;
+        // Fresh single-element batch for non-sensitive eligibility only.
+        // Names and values are never cached, including on default discovery.
+        let cache = unsafe { self.automation.CreateCacheRequest() }
+            .map_err(|_| "Cannot create UIA cache request")?;
+        unsafe {
+            cache
+                .SetTreeScope(TreeScope_Element)
+                .map_err(|_| "Cannot configure UIA cache scope")?;
+            for property in [
+                UIA_RuntimeIdPropertyId,
+                UIA_ControlTypePropertyId,
+                UIA_IsEnabledPropertyId,
+                UIA_IsOffscreenPropertyId,
+            ] {
+                cache
+                    .AddProperty(property)
+                    .map_err(|_| "Cannot configure UIA cached property")?;
+            }
+        }
+        let current = || self.guard(window, started, revision);
         let mut names = Vec::new();
+        #[cfg(feature = "test-fixture-target")]
+        let (mut metadata_batches, mut metadata_fallbacks, mut protection_checks, mut name_reads) =
+            (0, 0, 0, 0);
         for retained in generation.candidates.values() {
-            self.guard(window, started, revision)?;
+            current()?;
             let c = retained.candidate;
-            if c.prohibits_future_name_index()
-                || c.point_origin != PointOrigin::ProviderPoint
-                || !matches!(
-                    c.role,
-                    SemanticRole::Button
-                        | SemanticRole::Link
-                        | SemanticRole::Toggle
-                        | SemanticRole::MenuItem
-                        | SemanticRole::Tab
-                )
-            {
+            if !clickless_core::hints::alias_book::can_label(&c) {
                 continue;
             }
             let element = &retained.element;
-            let password =
-                unsafe { element.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true) };
-            if !password.is_ok_and(|value| {
-                value.vt() == VT_BOOL && bool::try_from(&value).ok() == Some(false)
-            }) {
-                continue;
-            }
-            if live_runtime_id(element).as_ref() != Some(&retained.runtime_id)
-                || !unsafe { element.CurrentIsEnabled() }.is_ok_and(|v| v.as_bool())
-                || !unsafe { element.CurrentIsOffscreen() }.is_ok_and(|v| !v.as_bool())
-                || unsafe { element.CurrentControlType() }
-                    .ok()
-                    .and_then(semantic_role)
-                    != Some(c.role)
+            #[cfg(feature = "test-fixture-target")]
             {
+                metadata_batches += 1;
+            }
+            let cached = unsafe { element.BuildUpdatedCache(&cache) }.ok();
+            let cached_flag = |fresh: &IUIAutomationElement, property| {
+                let value = unsafe { fresh.GetCachedPropertyValueEx(property, true) }.ok()?;
+                if value.vt() != VT_BOOL {
+                    return None;
+                }
+                bool::try_from(&value).ok()
+            };
+            let evidence = cached.as_ref().and_then(|fresh| {
+                cached_search_eligibility([
+                    cached_runtime_id(fresh).map(|id| id == retained.runtime_id),
+                    cached_flag(fresh, UIA_IsEnabledPropertyId),
+                    cached_flag(fresh, UIA_IsOffscreenPropertyId).map(|v| !v),
+                    unsafe { fresh.CachedControlType() }
+                        .ok()
+                        .map(|role| semantic_role(role) == Some(c.role)),
+                ])
+            });
+            let eligible = if let Some(eligible) = evidence {
+                eligible // Contradictory evidence is final, even when another field is missing.
+            } else {
+                // Some providers cannot construct a fresh cache for an
+                // existing element. Keep the old current-metadata checks,
+                // never rely on stale discovery values or read Name earlier.
+                #[cfg(feature = "test-fixture-target")]
+                {
+                    metadata_fallbacks += 1;
+                }
+                current()?;
+                live_runtime_id(element).as_ref() == Some(&retained.runtime_id)
+                    && unsafe { element.CurrentIsEnabled() }.is_ok_and(|v| v.as_bool())
+                    && unsafe { element.CurrentIsOffscreen() }.is_ok_and(|v| !v.as_bool())
+                    && unsafe { element.CurrentControlType() }
+                        .ok()
+                        .and_then(semantic_role)
+                        == Some(c.role)
+            };
+            if !eligible {
                 continue;
             }
-            if let Ok(name) = unsafe { element.CurrentName() } {
-                // Check UTF-16 length before converting. The provider may
-                // have allocated the BSTR already; supervisor bounds RPC.
+            if let Some(name) = with_unprotected_search_name(
+                current,
+                || {
+                    #[cfg(feature = "test-fixture-target")]
+                    {
+                        protection_checks += 1;
+                    }
+                    let value = unsafe {
+                        element.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true)
+                    }
+                    .ok()?;
+                    if value.vt() != VT_BOOL {
+                        return None;
+                    }
+                    bool::try_from(&value).ok()
+                },
+                || {
+                    #[cfg(feature = "test-fixture-target")]
+                    {
+                        name_reads += 1;
+                    }
+                    unsafe { element.CurrentName() }.ok()
+                },
+            )? {
+                // The provider may have allocated the BSTR already.
+                // The supervisor's deadline still bounds that RPC.
                 if name.len() <= MAX_NAME_BYTES {
                     let text = name.to_string();
                     if text.len() <= MAX_NAME_BYTES {
@@ -1027,6 +1113,13 @@ impl ProbeSession {
             || super::display::displays() != generation.displays
         {
             return Err("Native window or display identity changed".into());
+        }
+        #[cfg(feature = "test-fixture-target")]
+        if std::env::var_os("CLICKLESS_SEMANTIC_TEST_INPUT").is_some() {
+            crate::gui_error::log_event(&format!(
+                "semantic search provider metrics: metadata_batches={metadata_batches} metadata_fallbacks={metadata_fallbacks} protection_checks={protection_checks} name_reads={name_reads} elapsed_us={}",
+                started.elapsed().as_micros(),
+            ));
         }
         let entries: Vec<_> = names.iter().map(|(c, text)| (*c, text.as_str())).collect();
         Ok(rank(&entries, query)
@@ -1493,5 +1586,79 @@ mod walker_boundary_tests {
         assert!(optional_element(Err(Error::empty())).unwrap().is_none());
         assert!(optional_element(Err(Error::from_hresult(HRESULT(-2147467261)))).is_err());
         assert!(optional_element(Err(Error::from_hresult(HRESULT(-2147467259)))).is_err());
+    }
+}
+
+#[cfg(test)]
+mod private_search_name_tests {
+    use super::{cached_search_eligibility, with_unprotected_search_name};
+    use std::cell::Cell;
+
+    #[test]
+    fn contradictory_cache_never_falls_back_even_with_missing_metadata() {
+        assert_eq!(cached_search_eligibility([Some(true); 4]), Some(true));
+        assert_eq!(
+            cached_search_eligibility([Some(true), None, Some(false), None]),
+            Some(false)
+        );
+        assert_eq!(
+            cached_search_eligibility([None, Some(true), Some(true), None]),
+            None
+        );
+    }
+
+    #[test]
+    fn unknown_or_protected_name_and_scope_change_do_not_issue_the_name_read() {
+        for password in [None, Some(true)] {
+            assert_eq!(
+                with_unprotected_search_name(
+                    || Ok(()),
+                    || password,
+                    || -> Option<()> { panic!("protected or unknown name was read") }
+                )
+                .unwrap(),
+                None
+            );
+        }
+        let checks = Cell::new(0);
+        let changed = || {
+            let count = checks.get();
+            checks.set(count + 1);
+            if count == 0 {
+                Ok(())
+            } else {
+                Err("focus changed".into())
+            }
+        };
+        assert!(
+            with_unprotected_search_name(
+                changed,
+                || Some(false),
+                || -> Option<()> { panic!("name was read after focus changed") }
+            )
+            .is_err()
+        );
+        assert_eq!(checks.get(), 2);
+    }
+
+    #[test]
+    fn current_explicitly_unprotected_name_read_occurs_after_checks() {
+        let checks = Cell::new(0);
+        let output = with_unprotected_search_name(
+            || {
+                checks.set(checks.get() + 1);
+                Ok(())
+            },
+            || {
+                assert_eq!(checks.get(), 1);
+                Some(false)
+            },
+            || {
+                assert_eq!(checks.get(), 2);
+                Some("fixture")
+            },
+        )
+        .unwrap();
+        assert_eq!(output, Some("fixture"));
     }
 }

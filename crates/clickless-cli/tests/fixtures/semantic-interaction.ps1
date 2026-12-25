@@ -323,6 +323,29 @@ label = "g"
             try { return ((Test-BadgePanel $image $other) -and (Test-BadgePanel $image $button)) }
             finally { $image.Dispose() }
         }
+        $script:searchProfile = $null
+        Until 'private search profiling receipt' 2000 {
+            $line = Select-String -LiteralPath $readyLog -SimpleMatch 'semantic search provider metrics:' |
+                Select-Object -Last 1
+            if ($null -eq $line) { return $false }
+            $script:searchProfile = [regex]::Match($line.Line,
+                'metadata_batches=(\d+) metadata_fallbacks=(\d+) protection_checks=(\d+) name_reads=(\d+) elapsed_us=(\d+)')
+            return $script:searchProfile.Success
+        }
+        $searchCounts = @{
+            metadata_batches = [int]$script:searchProfile.Groups[1].Value
+            metadata_fallbacks = [int]$script:searchProfile.Groups[2].Value
+            protection_checks = [int]$script:searchProfile.Groups[3].Value
+            name_reads = [int]$script:searchProfile.Groups[4].Value
+            elapsed_us = [int]$script:searchProfile.Groups[5].Value
+        }
+        if ($searchCounts.name_reads -lt 2 -or
+            $searchCounts.name_reads -gt $searchCounts.protection_checks -or
+            $searchCounts.protection_checks -gt $searchCounts.metadata_batches -or
+            $searchCounts.metadata_fallbacks -gt $searchCounts.metadata_batches) {
+            throw 'Search profile did not attest metadata and live protection before name reads'
+        }
+        $searchCounts | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'parity-search-profile.json')
         [SemanticOracle]::Key($form.Handle, 0x09, $nonce)
         Until 'Tab visibly focuses a match' 1500 { (Get-FocusedButton) -ne 'neither' }
         $firstFocus = Get-FocusedButton

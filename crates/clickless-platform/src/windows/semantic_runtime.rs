@@ -18,7 +18,7 @@ use clickless_core::hints::search::{QueryDraft, QueryEdit, UnicodeEntry};
 use clickless_core::hints::snapshot::{
     DiscoverySnapshot, PointOrigin, SelectionToken, SemanticRole,
 };
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -1521,10 +1521,8 @@ impl Runtime {
                 .controller
                 .snapshot()
                 .ok_or("Semantic snapshot missing")?;
-            let ids: Vec<_> = ids
-                .into_iter()
-                .filter(|id| snapshot.candidates().iter().any(|c| c.target.id == *id))
-                .collect();
+            let present: HashSet<_> = snapshot.candidates().iter().map(|c| c.target.id).collect();
+            let ids: Vec<_> = ids.into_iter().filter(|id| present.contains(id)).collect();
             if !self.controller.filter(&ids, scope, millis(clock)) {
                 return Err("Semantic search scope changed".into());
             }
