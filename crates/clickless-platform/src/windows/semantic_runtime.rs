@@ -17,7 +17,7 @@ use clickless_core::hints::presentation::{
     SearchPanel, SemanticFrame, SemanticStatus, search_edit_frame, search_frame,
     semantic_frame_with_status, status_frame, unicode_entry_frame,
 };
-use clickless_core::hints::scroll::ScrollDirection;
+use clickless_core::hints::scroll::{ScrollBlock, ScrollDirection, ScrollReceipt};
 use clickless_core::hints::search::{
     PageTurn, QueryDraft, QueryEdit, SearchAnswer, SearchPage, SearchStep, UnicodeEntry,
     attest_swap,
@@ -68,13 +68,48 @@ const IPC_BUDGET: Duration = Duration::from_millis(500);
 const SESSION_BUDGET: Duration = Duration::from_secs(20);
 const MAX_SCROLL_STEPS: u8 = 12;
 
-fn scroll_followup_deadline(now: Instant, session_end: Instant, completed: u8) -> Option<Instant> {
+fn scroll_followup_deadline(now: Instant, session_end: Instant, attempted: u8) -> Option<Instant> {
     // Do not create a sub-budget shorter than one normal discovery or
     // extend the original session. At the cap, close without a queued repeat.
-    (completed < MAX_SCROLL_STEPS)
+    (attempted < MAX_SCROLL_STEPS)
         .then(|| now.checked_add(IPC_BUDGET))
         .flatten()
         .filter(|&until| until <= session_end)
+}
+
+#[derive(Default)]
+struct ScrollChain {
+    direction: Option<ScrollDirection>,
+    blocked: Option<ScrollBlock>,
+    attempts: u8,
+    #[cfg(feature = "test-fixture-target")]
+    applied: u8,
+}
+
+impl ScrollChain {
+    fn choose(&mut self, direction: ScrollDirection) {
+        self.direction = Some(direction);
+        self.blocked = None;
+    }
+
+    fn clear_choice(&mut self) {
+        self.direction = None;
+        self.blocked = None;
+    }
+
+    // Only after the matching one-shot token has been consumed, never on a
+    // transport or provider error. A proved no-op still costs one attempt.
+    fn record(&mut self, blocked: Option<ScrollBlock>) {
+        self.attempts = self.attempts.saturating_add(1);
+        self.blocked = blocked;
+        if blocked.is_some() {
+            self.direction = None;
+        }
+        #[cfg(feature = "test-fixture-target")]
+        if blocked.is_none() {
+            self.applied = self.applied.saturating_add(1);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -548,7 +583,7 @@ enum Reply {
     ClickPrepared(Result<SelectionToken, String>),
     Searched(Result<SearchAnswer, String>),
     SavedLabels(Result<ResolvedLabels, String>),
-    Scrolled(Result<SelectionToken, String>),
+    Scrolled(Result<ScrollReceipt, String>),
     Focused(Result<SelectionToken, String>),
 }
 
@@ -724,8 +759,7 @@ struct Session {
     saved_until: Option<Instant>,
     saved_board: bool,
     scroll_mode: bool,
-    scroll_direction: Option<ScrollDirection>,
-    completed_scroll_steps: u8,
+    scroll: ScrollChain,
 }
 
 impl Session {
@@ -1204,8 +1238,7 @@ impl Runtime {
             saved_until: None,
             saved_board: false,
             scroll_mode: false,
-            scroll_direction: None,
-            completed_scroll_steps: 0,
+            scroll: ScrollChain::default(),
         });
         sent.map_err(|_| "Semantic discovery unavailable".to_string())?;
         #[cfg(feature = "test-fixture-target")]
@@ -1256,7 +1289,7 @@ impl Runtime {
                 Some("saved labels / move only / esc"),
             )?
         } else if session.scroll_mode {
-            let direction = session.scroll_direction.map(ScrollDirection::name);
+            let direction = session.scroll.direction.map(ScrollDirection::name);
             let help = match (direction, session.focused_match) {
                 (Some(_), Some(_)) => "enter scrolls / tab",
                 (Some(_), None) => "tab or label",
@@ -1268,10 +1301,14 @@ impl Runtime {
             } else {
                 ""
             };
-            let status = direction.map_or_else(
-                || format!("{help}{suffix}"),
-                |direction| format!("{direction} / {help}{suffix}"),
-            );
+            let status = if let Some(blocked) = session.scroll.blocked {
+                format!("{} / choose direction{suffix}", blocked.caption())
+            } else {
+                direction.map_or_else(
+                    || format!("{help}{suffix}"),
+                    |direction| format!("{direction} / {help}{suffix}"),
+                )
+            };
             semantic_frame_with_status(
                 self.controller.visible(),
                 &monitors,
@@ -1322,7 +1359,7 @@ impl Runtime {
                 || frame.step_ranked(&session.ranked_matches, false).is_some());
         let scroll_targets = session.scroll_mode && frame.step_spatial(false).is_some();
         let result_focused = frame.focused_target().is_some()
-            && (!session.scroll_mode || session.scroll_direction.is_some());
+            && (!session.scroll_mode || session.scroll.direction.is_some());
         #[cfg(feature = "test-fixture-target")]
         if self.fixture_input.is_some() {
             crate::gui_error::log_event(&format!(
@@ -1411,7 +1448,7 @@ impl Runtime {
             session.search_page = SearchPage::default();
             session.focused_match = None;
             self.capture.clear_results();
-            session.scroll_direction = None;
+            session.scroll.clear_choice();
             self.capture.scroll_mode = true;
             self.capture.ready = false;
             let until = Instant::now() + IPC_BUDGET;
@@ -1434,7 +1471,7 @@ impl Runtime {
             if !self.controller.touch(scope, now) {
                 return Err("Scroll generation expired".into());
             }
-            session.scroll_direction = Some(direction);
+            session.scroll.choose(direction);
             return self.redraw();
         }
         if session.scroll_mode
@@ -1466,7 +1503,7 @@ impl Runtime {
             return Err("Scroll mode cannot search, focus or click".into());
         }
         if session.scroll_mode
-            && session.scroll_direction.is_none()
+            && session.scroll.direction.is_none()
             && matches!(intent, Intent::Letter(_))
         {
             return Err("Choose scroll direction before selecting a region".into());
@@ -1685,7 +1722,7 @@ impl Runtime {
                             && if session.scroll_mode {
                                 self.capture.scroll_targets
                                     && self.capture.result_focused
-                                    && session.scroll_direction.is_some()
+                                    && session.scroll.direction.is_some()
                             } else {
                                 session.ranked_matches.contains(id)
                             }
@@ -1755,7 +1792,7 @@ impl Runtime {
                 let command = if session.scroll_mode {
                     Command::Scroll {
                         token,
-                        direction: session.scroll_direction.ok_or("Scroll direction missing")?,
+                        direction: session.scroll.direction.ok_or("Scroll direction missing")?,
                         until,
                     }
                 } else {
@@ -2036,9 +2073,12 @@ impl Runtime {
                     .map_err(|_| "Semantic discovery expired or stale")?;
                 session.scope = Some(scope);
                 #[cfg(feature = "test-fixture-target")]
-                let scroll_step = session
+                let scroll_step = session.scroll_mode.then_some(session.scroll.applied);
+                #[cfg(feature = "test-fixture-target")]
+                let scroll_block = session
                     .scroll_mode
-                    .then_some(session.completed_scroll_steps);
+                    .then_some(session.scroll.blocked)
+                    .flatten();
                 self.redraw()?;
                 #[cfg(feature = "test-fixture-target")]
                 if let Some(trace) = &trace {
@@ -2048,6 +2088,12 @@ impl Runtime {
                 if self.fixture_input.is_some()
                     && let Some(step) = scroll_step
                 {
+                    if let Some(blocked) = scroll_block {
+                        crate::gui_error::log_event(&format!(
+                            "semantic fixture: scroll blocked before dispatch: {}",
+                            blocked.caption(),
+                        ));
+                    }
                     crate::gui_error::log_event(&format!(
                         "semantic fixture: new scroll labels presented step={step}"
                     ));
@@ -2066,16 +2112,16 @@ impl Runtime {
                     .selection()
                     .ok_or("Selection token missing")?;
                 self.controller
-                    .take_verified(requested, scope, millis(clock), Some(observed))
+                    .take_verified(requested, scope, millis(clock), Some(observed.token))
                     .ok_or("Native scroll receipt did not match")?;
-                // Keep the explicit direction only. A new generation must
-                // paint fresh badges before the next label or Tab + Enter.
+                // Whether it scrolled or proved no action was possible,
+                // never reuse the selected token or its painted focus.
                 session.focused_match = None;
                 self.capture.clear_results();
-                session.completed_scroll_steps = session.completed_scroll_steps.saturating_add(1);
+                session.scroll.record(observed.blocked);
                 let now = Instant::now();
                 let Some(until) =
-                    scroll_followup_deadline(now, session.expires, session.completed_scroll_steps)
+                    scroll_followup_deadline(now, session.expires, session.scroll.attempts)
                 else {
                     self.stop();
                     return Ok(());
@@ -2524,6 +2570,31 @@ mod tests {
         ] {
             assert!(!changed.permits(ReplyPhase::Discovery, now));
         }
+    }
+
+    #[test]
+    fn blocked_attempts_clear_the_direction_and_never_reset_the_cap() {
+        let mut chain = ScrollChain::default();
+        chain.choose(ScrollDirection::Down);
+        chain.record(None);
+        assert_eq!(chain.direction, Some(ScrollDirection::Down));
+        assert_eq!(chain.attempts, 1);
+
+        for i in 2..=MAX_SCROLL_STEPS {
+            chain.record(Some(ScrollBlock::ReachedEdge));
+            assert_eq!(chain.direction, None);
+            assert_eq!(chain.blocked, Some(ScrollBlock::ReachedEdge));
+            assert_eq!(chain.attempts, i);
+            chain.clear_choice(); // Reopening F6 may clear feedback, never its cap.
+            assert_eq!(chain.attempts, i);
+            chain.choose(ScrollDirection::Up);
+            assert_eq!(chain.blocked, None);
+        }
+        let now = Instant::now();
+        assert_eq!(
+            scroll_followup_deadline(now, now + SESSION_BUDGET, chain.attempts),
+            None
+        );
     }
 
     #[test]

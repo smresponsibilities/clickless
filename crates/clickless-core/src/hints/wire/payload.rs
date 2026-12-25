@@ -2,6 +2,7 @@
 //! Counts and exact lengths are validated before allocating vectors.
 use super::{FrameError, MAX_PAYLOAD};
 use crate::grid::Rect;
+use crate::hints::scroll::{ScrollBlock, ScrollReceipt};
 use crate::hints::search::{MAX_TYPED_QUERY, SearchAnswer};
 use crate::hints::snapshot::{
     Candidate, CoordinateSpace, DiscoverySnapshot, MAX_MONITORS, Monitor, PointOrigin,
@@ -292,6 +293,31 @@ pub fn decode_token(payload: &[u8]) -> Result<SelectionToken, FrameError> {
     Ok(token)
 }
 
+/// A completed scroll uses the original exact token shape. A distinct,
+/// bounded suffix attests the worker reached no mutating provider call;
+/// old readers reject it rather than miscounting an action.
+pub fn encode_scroll_receipt(receipt: ScrollReceipt) -> Vec<u8> {
+    let mut bytes = encode_token(receipt.token);
+    if let Some(blocked) = receipt.blocked {
+        bytes.push(blocked as u8);
+    }
+    bytes
+}
+
+pub fn decode_scroll_receipt(bytes: &[u8]) -> Result<ScrollReceipt, FrameError> {
+    match bytes.split_at_checked(TOKEN_BYTES) {
+        Some((token, [])) => Ok(ScrollReceipt {
+            token: decode_token(token)?,
+            blocked: None,
+        }),
+        Some((token, [code])) => Ok(ScrollReceipt {
+            token: decode_token(token)?,
+            blocked: Some(ScrollBlock::decode(*code).ok_or(FrameError::BadFlags)?),
+        }),
+        _ => Err(FrameError::WrongLength),
+    }
+}
+
 /// Verification mode is part of the request and must echo in the receipt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelectionSource {
@@ -411,6 +437,40 @@ mod tests {
         };
         assert_eq!(decode_token(&encode_token(token)).unwrap(), token);
         assert!(!bytes.windows(13).any(|part| part == b"FakeSecret#99"));
+    }
+
+    #[test]
+    fn blocked_scroll_receipts_are_strict_and_keep_legacy_completion_shape() {
+        let s = snapshot(1);
+        let token = SelectionToken {
+            worker_epoch: s.worker_epoch(),
+            generation: s.generation(),
+            window: s.window(),
+            candidate: s.candidates()[0],
+        };
+        let success = ScrollReceipt {
+            token,
+            blocked: None,
+        };
+        let legacy = encode_token(token);
+        assert_eq!(encode_scroll_receipt(success), legacy);
+        assert_eq!(decode_scroll_receipt(&legacy), Ok(success));
+        for code in 0..=u8::MAX {
+            let mut payload = legacy.clone();
+            payload.push(code);
+            match code {
+                1 | 2 => {
+                    let decoded = decode_scroll_receipt(&payload).unwrap();
+                    assert_eq!(decoded.token, token);
+                    assert_eq!(decoded.blocked.unwrap() as u8, code);
+                    assert!(decode_token(&payload).is_err());
+                    assert_eq!(encode_scroll_receipt(decoded), payload);
+                }
+                _ => assert!(decode_scroll_receipt(&payload).is_err()),
+            }
+            payload.push(0);
+            assert!(decode_scroll_receipt(&payload).is_err());
+        }
     }
 
     #[test]

@@ -14,6 +14,40 @@ pub enum ScrollDirection {
     HalfPageDown = 10,
 }
 
+/// A verified pre-dispatch no-op. Uncertainty and malformed provider
+/// responses are never in this category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ScrollBlock {
+    AxisUnavailable = 1,
+    ReachedEdge = 2,
+}
+
+impl ScrollBlock {
+    pub(crate) fn decode(value: u8) -> Option<Self> {
+        match value {
+            1 => Some(Self::AxisUnavailable),
+            2 => Some(Self::ReachedEdge),
+            _ => None,
+        }
+    }
+
+    pub fn caption(self) -> &'static str {
+        match self {
+            Self::AxisUnavailable => "axis unavailable",
+            Self::ReachedEdge => "region edge",
+        }
+    }
+}
+
+/// A correlated successful operation or a proved pre-dispatch no-op.
+/// Native errors and uncertain effects are represented outside this type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScrollReceipt {
+    pub token: super::snapshot::SelectionToken,
+    pub blocked: Option<ScrollBlock>,
+}
+
 impl ScrollDirection {
     pub fn decode(value: u8) -> Option<Self> {
         match value {
@@ -105,6 +139,20 @@ impl ScrollDirection {
         }
     }
 
+    pub fn availability(
+        self,
+        scrollable: bool,
+        position: f64,
+    ) -> Result<Option<ScrollBlock>, &'static str> {
+        if !scrollable && position == -1.0 {
+            return Ok(Some(ScrollBlock::AxisUnavailable));
+        }
+        if !scrollable || !(0.0..=100.0).contains(&position) {
+            return Err("Scroll axis exhausted or unavailable");
+        }
+        Ok((!self.can_scroll(true, position)).then_some(ScrollBlock::ReachedEdge))
+    }
+
     /// Unknown, unsupported, and exhausted axes never authorize scrolling.
     pub fn can_scroll(self, scrollable: bool, percent: f64) -> bool {
         scrollable
@@ -158,6 +206,23 @@ mod tests {
         }
         for invalid in [-1.0, 101.0, f64::INFINITY, f64::NAN] {
             assert_eq!(HalfPageDown.half_page_destination(invalid, 30.0), None);
+        }
+    }
+
+    #[test]
+    fn scroll_recovery_accepts_only_exact_native_noop_evidence() {
+        use ScrollBlock::*;
+        use ScrollDirection::*;
+        assert_eq!(Left.availability(false, -1.0), Ok(Some(AxisUnavailable)));
+        assert_eq!(Up.availability(true, 0.0), Ok(Some(ReachedEdge)));
+        assert_eq!(Bottom.availability(true, 100.0), Ok(Some(ReachedEdge)));
+        assert_eq!(Down.availability(true, 0.0), Ok(None));
+        assert_eq!(Left.availability(true, 100.0), Ok(None));
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 100.01] {
+            assert!(Down.availability(true, invalid).is_err());
+        }
+        for invalid in [f64::NAN, f64::INFINITY, -1.01, 0.0, 100.0] {
+            assert!(Left.availability(false, invalid).is_err());
         }
     }
 

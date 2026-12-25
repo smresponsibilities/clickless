@@ -31,7 +31,7 @@ use ::windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use clickless_core::grid::Rect;
 use clickless_core::hints::alias_book::{AliasPreview, ResolvedLabels};
 use clickless_core::hints::geometry::{provisional_center, reported_point_bounds, visible_bounds};
-use clickless_core::hints::scroll::ScrollDirection;
+use clickless_core::hints::scroll::{ScrollDirection, ScrollReceipt};
 use clickless_core::hints::search::{MAX_NAME_BYTES, SearchAnswer};
 use clickless_core::hints::search_witness::{NAME_CHANGED, SearchWitnesses};
 use clickless_core::hints::snapshot::{
@@ -1284,7 +1284,7 @@ impl ProbeSession {
         token: SelectionToken,
         direction: ScrollDirection,
         deadline: u64,
-    ) -> Result<SelectionToken, String> {
+    ) -> Result<ScrollReceipt, String> {
         use windows_sys::Win32::System::SystemInformation::GetTickCount64;
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
         if self.fixture.is_some() {
@@ -1413,13 +1413,13 @@ impl ProbeSession {
             }
         };
         let percent = percent.map_err(|_| "Scroll position unavailable")?;
-        if !direction.can_scroll(
+        let blocked = direction.availability(
             scrollable.map_err(|_| "Scroll axis unavailable")?.as_bool(),
             percent,
-        ) {
-            return Err("Scroll axis exhausted or unavailable".into());
-        }
-        let destination = if direction.half_page() {
+        )?;
+        let destination = if blocked.is_some() {
+            None
+        } else if direction.half_page() {
             check_deadline()?;
             let viewport = unsafe { pattern.CurrentVerticalViewSize() }
                 .map_err(|_| "Native vertical viewport unavailable")?;
@@ -1445,6 +1445,11 @@ impl ProbeSession {
                 return Err("Held button or modifier prevents semantic scroll".into());
             }
         }
+        // Same fresh checks as an action, but this explicit receipt is
+        // minted before either mutating provider method can run.
+        if blocked.is_some() {
+            return Ok(ScrollReceipt { token, blocked });
+        }
         if let Some(percent) = destination {
             // UIA_ScrollPatternNoScroll is -1.0; preserve the other axis
             // even if it becomes scrollable between validation and action.
@@ -1465,7 +1470,10 @@ impl ProbeSession {
             unsafe { pattern.Scroll(horizontal, vertical) }
                 .map_err(|_| "Native scroll delivery uncertain")?;
         }
-        Ok(token)
+        Ok(ScrollReceipt {
+            token,
+            blocked: None,
+        })
     }
 
     /// Consumes the generation on any verification attempt. Returns

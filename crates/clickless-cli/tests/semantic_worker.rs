@@ -403,7 +403,8 @@ fn native_nested_scroll_changes_only_selected_region() {
                 Instant::now() + Duration::from_millis(500),
             )
             .expect("one explicit native scroll");
-        assert_eq!(receipt, token);
+        assert_eq!(receipt.token, token);
+        assert_eq!(receipt.blocked, None);
     };
     scroll(&mut worker, 1, ScrollDirection::Down);
     let until = Instant::now() + Duration::from_secs(2);

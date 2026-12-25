@@ -5,11 +5,13 @@ mod job;
 mod pipe;
 
 use clickless_core::hints::alias_book::{AliasPreview, MAX_RULES, ResolvedLabels};
+use clickless_core::hints::scroll::ScrollReceipt;
 use clickless_core::hints::search::SearchAnswer;
 use clickless_core::hints::snapshot::{DiscoverySnapshot, SelectionToken};
 use clickless_core::hints::wire::payload::{
-    SelectionSource, decode_search_answer, decode_snapshot, decode_token, decode_verification,
-    encode_search_answer, encode_snapshot, encode_token, encode_verification,
+    SelectionSource, decode_scroll_receipt, decode_search_answer, decode_snapshot, decode_token,
+    decode_verification, encode_scroll_receipt, encode_search_answer, encode_snapshot,
+    encode_token, encode_verification,
 };
 use clickless_core::hints::wire::{HEADER_LEN, Header, Kind};
 use std::time::{Duration, Instant};
@@ -208,7 +210,9 @@ pub fn worker_entry() -> Option<Result<(), String>> {
                         return Err("Stale worker epoch".into());
                     }
                     let session = provider.as_mut().ok_or("Provider unavailable")?;
-                    Ok(encode_token(session.scroll(token, direction, deadline)?))
+                    Ok(encode_scroll_receipt(
+                        session.scroll(token, direction, deadline)?,
+                    ))
                 })(),
                 Kind::Focus => (|| {
                     let (tick, token_bytes) =
@@ -459,7 +463,7 @@ impl Worker {
         token: SelectionToken,
         direction: clickless_core::hints::scroll::ScrollDirection,
         until: Instant,
-    ) -> Result<SelectionToken, String> {
+    ) -> Result<ScrollReceipt, String> {
         use windows_sys::Win32::System::SystemInformation::GetTickCount64;
         let remaining = until
             .saturating_duration_since(Instant::now())
@@ -473,8 +477,8 @@ impl Worker {
         payload.extend_from_slice(&deadline.to_le_bytes());
         payload.extend_from_slice(&encode_token(token));
         self.transact(Kind::Scroll, &payload, until, |bytes| {
-            let receipt = decode_token(bytes).map_err(|_| "Invalid scroll receipt")?;
-            if receipt != token {
+            let receipt = decode_scroll_receipt(bytes).map_err(|_| "Invalid scroll receipt")?;
+            if receipt.token != token {
                 return Err("Stale scroll receipt".into());
             }
             Ok(receipt)

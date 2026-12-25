@@ -173,10 +173,33 @@ try {
     Assert-Offsets 0
     Send-Key 0x09
     Wait-For 'forward Tab returns to the same visibly painted inner region' 1500 { Inner-Focused }
+    # "Up" at native offset zero and "Left" for this vertical-only
+    # ScrollViewer must prove no dispatch and paint a fresh board in the
+    # same activation. The fixture never substitutes a simulated offset.
+    foreach ($blocked in @(
+        @{ Key = 0x26; Reason = 'region edge' }
+        @{ Key = 0x25; Reason = 'axis unavailable' }
+    )) {
+        $paints = Paint-Count
+        Send-Key ([byte]$blocked.Key)
+        Wait-For 'new directional presentation before blocked attempt' 1500 { (Paint-Count) -gt $paints }
+        if (-not (Inner-Focused)) { throw 'Direction changed the visible scroll target' }
+        Assert-Offsets 0
+        Send-Key 0x0d
+        $reason = "semantic fixture: scroll blocked before dispatch: $($blocked.Reason)"
+        Wait-For "no-dispatch receipt with fresh unarmed badges: $($blocked.Reason)" 2000 {
+            (Has-Marker $reason) -and (Badge-Painted $before[0] $before[1] $d) -and -not (Inner-Focused)
+        }
+        Assert-Offsets 0
+        Send-Key 0x0d
+        Start-Sleep -Milliseconds 125
+        Assert-Offsets 0
+        Focus-InnerByTab
+    }
     Send-Key 0x28
     Start-Sleep -Milliseconds 125
     Assert-Offsets 0
-    if (-not (Inner-Focused)) { throw 'Direction choice lost the same focused inner badge' }
+    if (-not (Inner-Focused)) { throw 'Recovery did not retain the newly selected inner badge' }
     Send-Key 0x0d
     Wait-For 'one real inner scroll and a fresh second-generation badge' 2000 {
         $now = @(Read-Numbers 'scroll-oracle' 8)
@@ -222,6 +245,8 @@ try {
         outer_offset = $second[5]
         sibling_offset = $second[6]
         keyboard_forward_and_reverse_focus_without_output = $true
+        region_edge_and_unavailable_axis_confirmed_no_dispatch = $true
+        fresh_direction_and_selection_recovered_without_reactivation = $true
         enter_before_direction_and_after_rediscovery_had_no_effect = $true
         two_separate_enters_verified_on_fresh_painted_inner_badges = $true
         escape_closed_chain = $true
