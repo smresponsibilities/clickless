@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory=$true)][string]$Executable,
-    [Parameter(Mandatory=$true)][string]$Evidence
+    [Parameter(Mandatory=$true)][string]$Evidence,
+    [switch]$ParityOnly
 )
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true') { throw 'Interaction fixture requires an isolated GitHub Actions desktop' }
@@ -210,8 +211,15 @@ function Save-Fixture([string]$name) {
 try {
     $form = New-Object SemanticFixtureHost
     $form.Show()
-    $button = $form.AddButton('Test target')
+    # U+00E9 must match a plain 'test' query. Main move-only fixture remains unchanged.
+    $targetText = if ($ParityOnly) { 'T' + [char]0x00e9 + 'st target' } else { 'Test target' }
+    $button = $form.AddButton($targetText)
     $button.SetBounds(120, 70, 200, 80)
+    if ($ParityOnly) {
+        # U+0435 is Cyrillic, not an accented form of Latin e.
+        $other = $form.AddButton('T' + [char]0x0435 + 'st decoy')
+        $other.SetBounds(120, 165, 200, 65)
+    }
     Pump 100
     Remove-Item Env:CLICKLESS_SEMANTIC_HOTKEY -ErrorAction SilentlyContinue
     $env:CLICKLESS_SEMANTIC_TEST_INPUT = "$($form.Handle.ToInt64()):$nonce"
@@ -226,7 +234,13 @@ try {
     $form.Activate()
     [void][SemanticOracle]::SetForegroundWindow($form.Handle)
     Until 'real fixture foreground' 3000 { [SemanticOracle]::GetForegroundWindow() -eq $form.Handle }
-    Pump 700
+    # Wait for the initial authenticated COM preparation, not a guessed delay.
+    # The timed discovery itself retains the original 500 ms deadline.
+    $readyLog = Join-Path $isolatedLocal 'clickless\clickless.log'
+    Until 'initial semantic worker prepared' 5000 {
+        (Test-Path -LiteralPath $readyLog) -and
+            (Select-String -LiteralPath $readyLog -SimpleMatch 'semantic fixture: worker prepared' -Quiet)
+    }
     $start = $form.PointToScreen((New-Object Drawing.Point(30, 35)))
     $center = $button.PointToScreen((New-Object Drawing.Point(100, 40)))
     # Independently query the fixture control before enabling the hook's
@@ -242,6 +256,124 @@ try {
     Write-Host "Independent UIA point within WinForms control: $expectedX,$expectedY (center $($center.X),$($center.Y))"
     if (-not [SemanticOracle]::SetCursorPos($start.X, $start.Y)) { throw 'Cannot set fixture start cursor' }
     Assert-Cursor $start.X $start.Y
+
+    if ($ParityOnly) {
+        [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+        Until 'two native labels visible' 2000 {
+            if (-not (Has-Label)) { return $false }
+            $image = Capture-Fixture
+            try { return (Test-BadgePanel $image $other) }
+            finally { $image.Dispose() }
+        }
+        Save-Fixture 'parity-two-labels.png'
+        [SemanticOracle]::Key($form.Handle, 0x76, $nonce)
+        Until 'search entry replaces labels' 1000 {
+            if (-not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) { return $false }
+            $image = Capture-Fixture
+            try { return (-not (Test-BadgePanel $image $button) -and -not (Test-BadgePanel $image $other)) }
+            finally { $image.Dispose() }
+        }
+        # “tesx” does not match. Correct it in the same window and generation.
+        foreach ($vk in @(0x54, 0x45, 0x53, 0x58)) {
+            [SemanticOracle]::Key($form.Handle, [byte]$vk, $nonce)
+            Pump 100
+        }
+        [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
+        Until 'no matches returns to editable search' 2000 {
+            [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id) -and
+                (Select-String -LiteralPath $readyLog -SimpleMatch 'semantic fixture: search retry presented' -Quiet)
+        }
+        if (Has-Label) { throw 'No-match search left an actionable badge visible' }
+        Assert-Cursor $start.X $start.Y
+        if ($button.ClickCount -ne 0 -or $other.ClickCount -ne 0) {
+            throw 'Search without matches unexpectedly clicked'
+        }
+        Save-Fixture 'parity-no-match.png'
+        # Send the corrective edits back-to-back without waiting for an overlay
+        # paint. Enter remains separate from those non-invoking edits.
+        [SemanticOracle]::Key($form.Handle, 0x08, $nonce)
+        [SemanticOracle]::Key($form.Handle, 0x54, $nonce)
+        Pump 100
+        if (-not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id) -or (Has-Label)) {
+            throw 'Rapid typo correction closed search or exposed an actionable badge'
+        }
+        Assert-Cursor $start.X $start.Y
+        [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
+        Until 'only the matching native name remains' 2000 {
+            if (-not (Has-Label)) { return $false }
+            $image = Capture-Fixture
+            try { return (-not (Test-BadgePanel $image $other)) }
+            finally { $image.Dispose() }
+        }
+        Assert-Cursor $start.X $start.Y
+        Save-Fixture 'parity-filtered-label.png'
+
+        # Re-enter and clear the draft, then explicitly insert U+00E9.
+        # This Enter must insert only: it must not submit, move, or click.
+        foreach ($vk in @(0x76, 0x76, 0x54, 0x72, 0x30, 0x30, 0x45, 0x39, 0x0d)) {
+            [SemanticOracle]::Key($form.Handle, [byte]$vk, $nonce)
+            Pump 100
+        }
+        if (Has-Label) { throw 'Unicode insert incorrectly submitted the search' }
+        Assert-Cursor $start.X $start.Y
+        if ($button.ClickCount -ne 0 -or $other.ClickCount -ne 0) {
+            throw 'Unicode insert emitted input'
+        }
+        Save-Fixture 'parity-unicode-draft.png'
+        foreach ($vk in @(0x53, 0x54, 0x0d)) {
+            [SemanticOracle]::Key($form.Handle, [byte]$vk, $nonce)
+            Pump 100
+        }
+        Until 'explicit Unicode query reveals only its matching label' 2000 {
+            if (-not (Has-Label)) { return $false }
+            $image = Capture-Fixture
+            try { return (-not (Test-BadgePanel $image $other)) }
+            finally { $image.Dispose() }
+        }
+        Assert-Cursor $start.X $start.Y
+
+        [SemanticOracle]::Key($form.Handle, 0x53, $nonce)
+        Pump 150
+        Assert-Cursor $start.X $start.Y
+        if (-not (Has-Label)) { throw 'Hidden label unexpectedly changed the session' }
+        [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
+        Pump 150
+        if (-not (Has-Label)) { throw 'Explicit click mode lost the matching label' }
+        Assert-Cursor $start.X $start.Y
+        [SemanticOracle]::Key($form.Handle, 0x41, $nonce)
+        Until 'one actual click on the matching button' 2000 {
+            $point = [SemanticOracle]::Cursor()
+            $point.X -eq $expectedX -and $point.Y -eq $expectedY -and $button.ClickCount -eq 1
+        }
+        Pump 500
+        Assert-Foreground
+        if ($form.ClickCount -ne 1 -or $button.ClickCount -ne 1 -or
+            $button.MouseDownCount -ne 1 -or $button.MouseUpCount -ne 1 -or $other.ClickCount -ne 0) {
+            throw 'Expected exactly one balanced click on the matching native button'
+        }
+        if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) {
+            throw 'Overlay survived committed click'
+        }
+        Save-Fixture 'parity-after-click.png'
+        @{
+            typo_corrected_without_reactivation = $true
+            rapid_edits_remained_non_invoking_before_submit = $true
+            no_match_had_no_actionable_badges_or_clicks = $true
+            unicode_insert_left_no_actionable_badges_or_clicks = $true
+            explicit_unicode_query_matched_accented_native_name = $true
+            search_matched_accented_native_name = $true
+            search_omitted_cross_script_lookalike = $true
+            search_filtered_native_name = $true
+            hidden_label_no_action = $true
+            target_clicks = $button.ClickCount
+            target_down = $button.MouseDownCount
+            target_up = $button.MouseUpCount
+            other_clicks = $other.ClickCount
+            total_clicks = $form.ClickCount
+            independent_point = @($expectedX, $expectedY)
+        } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'parity-search-click-result.json')
+        return
+    }
 
     # Production-style unmarked injected events must not activate the mode.
     [SemanticOracle]::Key($form.Handle, 0x77, 0)

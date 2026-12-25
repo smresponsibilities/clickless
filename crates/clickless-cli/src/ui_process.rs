@@ -134,6 +134,7 @@ pub(crate) struct SettingsLaunchArgs {
 
 pub(crate) fn parse_settings_args(
     args: impl IntoIterator<Item = String>,
+    from_main_cli: bool,
 ) -> Result<SettingsLaunchArgs, String> {
     let mut parsed = SettingsLaunchArgs {
         config_path: None,
@@ -148,7 +149,9 @@ pub(crate) fn parse_settings_args(
                     Some(args.next().ok_or("--config requires a file path")?.into());
             }
             "--home" | "--gpui" => {}
-            "--runtime" | "--runtime-unix" => parsed.connected = true,
+            // The public dispatcher forwards its marker, never a daemon IPC request.
+            "--settings" if from_main_cli => {}
+            "--runtime" | "--runtime-unix" if !from_main_cli => parsed.connected = true,
             "--help" | "-h" => {
                 parsed.help = true;
                 return Ok(parsed);
@@ -160,7 +163,15 @@ pub(crate) fn parse_settings_args(
 }
 
 pub fn run() -> Result<(), String> {
-    let parsed = parse_settings_args(std::env::args())?;
+    run_settings(false)
+}
+
+pub(crate) fn run_from_main_cli() -> Result<(), String> {
+    run_settings(true)
+}
+
+fn run_settings(from_main_cli: bool) -> Result<(), String> {
+    let parsed = parse_settings_args(std::env::args(), from_main_cli)?;
     if parsed.help {
         println!("clickless-settings [--home] [--config FILE]");
         return Ok(());
@@ -173,15 +184,8 @@ pub fn run() -> Result<(), String> {
     let mut input = BufReader::new(std::io::stdin());
     let seed = if connected {
         ui_protocol::read_config(&mut input)?
-    } else if path.exists() {
-        Config::load_from_file(&path).map_err(|e| e.to_string())?
     } else {
-        #[cfg(target_os = "macos")]
-        {
-            clickless_platform::macos::default_config()
-        }
-        #[cfg(not(target_os = "macos"))]
-        Config::default()
+        crate::read_optional_config(&path)?.unwrap_or_else(crate::platform_defaults)
     };
     let replies = ui_protocol::read_replies(input);
     let responses = std::sync::Mutex::new(replies.responses);
@@ -278,6 +282,31 @@ mod tests {
     }
 
     #[test]
+    fn main_cli_settings_marker_preserves_config_and_stays_disconnected() {
+        let args = || {
+            [
+                "clicklessctl",
+                "--settings",
+                "--config",
+                "settings path.toml",
+            ]
+            .into_iter()
+            .map(String::from)
+        };
+        let parsed = parse_settings_args(args(), true).expect("documented --settings dispatch");
+        assert_eq!(parsed.config_path, Some("settings path.toml".into()));
+        assert!(!parsed.connected);
+        assert!(parse_settings_args(args(), false).is_err());
+
+        for option in ["--runtime", "--runtime-unix"] {
+            let args = ["clicklessctl", "--settings", option]
+                .into_iter()
+                .map(String::from);
+            assert!(parse_settings_args(args, true).is_err());
+        }
+    }
+
+    #[test]
     fn settings_args_accept_windows_runtime_flag() {
         let args = [
             "clickless-settings",
@@ -288,7 +317,7 @@ mod tests {
         ]
         .into_iter()
         .map(String::from);
-        let parsed = parse_settings_args(args).expect("--runtime must be accepted");
+        let parsed = parse_settings_args(args, false).expect("--runtime must be accepted");
         assert!(parsed.connected);
         assert_eq!(
             parsed.config_path,

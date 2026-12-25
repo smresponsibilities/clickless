@@ -442,14 +442,79 @@ pub fn parse_deep_link(url: &str) -> Option<DeepLinkCommand> {
     }
 }
 
+fn redact_quoted_literals(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '"' || ch == '\'' {
+            let mut is_triple = false;
+            if chars.peek() == Some(&ch) {
+                let mut lookahead = chars.clone();
+                lookahead.next();
+                if lookahead.peek() == Some(&ch) {
+                    chars.next();
+                    chars.next();
+                    is_triple = true;
+                }
+            }
+            out.push(ch);
+            if is_triple {
+                out.push(ch);
+                out.push(ch);
+            }
+            out.push_str("<redacted>");
+            let mut escaped = false;
+            while let Some(inner) = chars.next() {
+                if !is_triple && ch == '"' && !escaped && inner == '\\' {
+                    escaped = true;
+                    continue;
+                }
+                if is_triple {
+                    if inner == ch && chars.peek() == Some(&ch) {
+                        let mut lookahead = chars.clone();
+                        lookahead.next();
+                        if lookahead.peek() == Some(&ch) {
+                            chars.next();
+                            chars.next();
+                            out.push(ch);
+                            out.push(ch);
+                            out.push(ch);
+                            break;
+                        }
+                    }
+                } else if inner == ch && !escaped {
+                    out.push(ch);
+                    break;
+                }
+                escaped = false;
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn format_redacted_toml_error(error: &toml::de::Error) -> String {
+    redact_quoted_literals(error.message())
+}
+
 impl Config {
     pub fn parse(toml_str: &str) -> Result<Self, ConfigError> {
-        if toml_str.trim().is_empty() {
+        let stripped = toml_str.strip_prefix('\u{FEFF}').unwrap_or(toml_str);
+        let normalized_owned;
+        let normalized = if stripped.contains("\r\n") {
+            normalized_owned = stripped.replace("\r\n", "\n");
+            normalized_owned.as_str()
+        } else {
+            stripped
+        };
+        if normalized.trim().is_empty() {
             return Ok(Self::default());
         }
 
-        let raw: RawTomlConfig =
-            toml::from_str(toml_str).map_err(|e| ConfigError::ParseError(e.to_string()))?;
+        let raw: RawTomlConfig = toml::from_str(normalized)
+            .map_err(|e| ConfigError::ParseError(format_redacted_toml_error(&e)))?;
 
         let mut config = Self::default();
         if let Some(enabled) = raw.enabled {
@@ -875,43 +940,55 @@ impl Config {
         out
     }
 
-    /// Writes TOML through a temporary sibling then renames, so a failed
-    /// write never destroys the previous file.
+    /// Writes through a unique temporary sibling, then atomically replaces
+    /// the target. An interrupted writer's leftover cannot block future saves.
     pub fn save_to_file<P: AsRef<Path>>(&self, path: P) -> Result<(), ConfigError> {
-        let path = path.as_ref();
-        if let Some(parent) = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            fs::create_dir_all(parent)
-                .map_err(|e| ConfigError::IoError(format!("{}: {}", parent.display(), e)))?;
-        }
-        // config.toml -> config.toml.tmp, an exact sibling of the target.
-        let mut tmp_name = path.as_os_str().to_owned();
-        tmp_name.push(".tmp");
-        let tmp = PathBuf::from(tmp_name);
-
-        let body = self.to_toml();
-        use std::io::Write;
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .map_err(|e| ConfigError::IoError(format!("{}: {}", tmp.display(), e)))?;
-        let written = file
-            .write_all(body.as_bytes())
-            .and_then(|()| file.sync_all());
-        drop(file);
-        if let Err(err) = written {
-            let _ = fs::remove_file(&tmp);
-            return Err(ConfigError::IoError(format!("{}: {}", tmp.display(), err)));
-        }
-        if let Err(err) = fs::rename(&tmp, path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(ConfigError::IoError(format!("{}: {}", path.display(), err)));
-        }
+        let requested = path.as_ref();
+        let path = std::path::absolute(requested)
+            .map_err(|e| ConfigError::IoError(format!("{}: {}", requested.display(), e)))?;
+        stage_config_write(&path, &self.to_toml())?
+            .persist(&path)
+            .map_err(|e| ConfigError::IoError(format!("{}: {}", path.display(), e.error)))?;
         Ok(())
     }
+}
+
+fn stage_config_write(path: &Path, body: &str) -> Result<tempfile::NamedTempFile, ConfigError> {
+    use std::io::Write;
+
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let path_error = |e: std::io::Error| ConfigError::IoError(format!("{}: {}", path.display(), e));
+    fs::create_dir_all(parent)
+        .map_err(|e| ConfigError::IoError(format!("{}: {}", parent.display(), e)))?;
+    let mut temp = tempfile::Builder::new()
+        .prefix(".clickless-config-")
+        .suffix(".tmp")
+        .tempfile_in(parent)
+        .map_err(path_error)?;
+    temp.write_all(body.as_bytes()).map_err(path_error)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Do not follow a link or copy special bits; retain ordinary access
+        // permissions for a regular config that is being replaced.
+        match fs::symlink_metadata(path) {
+            Ok(source) if source.is_file() => {
+                temp.as_file()
+                    .set_permissions(fs::Permissions::from_mode(
+                        source.permissions().mode() & 0o777,
+                    ))
+                    .map_err(path_error)?;
+            }
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(path_error(e)),
+            _ => {}
+        }
+    }
+    temp.as_file().sync_all().map_err(path_error)?;
+    Ok(temp)
 }
 
 fn toml_string(value: &str) -> String {
@@ -954,6 +1031,90 @@ pub fn action_name(action: Action) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_save_recovers_when_a_previous_writer_left_its_temp_file() {
+        let root = tempfile::tempdir().unwrap();
+        let config_path = root.path().join("clickless.toml");
+        fs::write(&config_path, b"[settings]\nhold_ms = 125\n").unwrap();
+        let stale = root.path().join("clickless.toml.tmp");
+        let backup = root.path().join("clickless.toml.bak");
+        fs::write(&backup, b"preserve existing backup").unwrap();
+        let orphan = b"partial bytes from another process";
+        fs::write(&stale, orphan).unwrap();
+
+        let saved = Config::parse("[settings]\nhold_ms = 350").unwrap();
+        saved.save_to_file(&config_path).unwrap();
+        assert_eq!(Config::load_from_file(&config_path).unwrap(), saved);
+        assert_eq!(fs::read(&stale).unwrap(), orphan);
+        assert_eq!(fs::read(&backup).unwrap(), b"preserve existing backup");
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn settings_save_rolls_back_a_failed_replace_without_leaving_its_temp_file() {
+        let root = tempfile::tempdir().unwrap();
+        let occupied = root.path().join("clickless.toml");
+        fs::create_dir(&occupied).unwrap();
+        let retained = occupied.join("owned-by-someone-else.txt");
+        fs::write(&retained, b"retain these bytes").unwrap();
+
+        assert!(Config::default().save_to_file(&occupied).is_err());
+        assert_eq!(fs::read(&retained).unwrap(), b"retain these bytes");
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn settings_save_creates_profile_directory_then_replaces_existing_config() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("new profile");
+        let path = profile.join("clickless.toml");
+        let first = Config::parse("[settings]\nhold_ms = 270").unwrap();
+        let later = Config::parse("[settings]\nhold_ms = 420").unwrap();
+
+        first.save_to_file(&path).unwrap();
+        assert_eq!(Config::load_from_file(&path).unwrap(), first);
+        later.save_to_file(&path).unwrap();
+        assert_eq!(Config::load_from_file(&path).unwrap(), later);
+        assert_eq!(fs::read_dir(&profile).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn settings_save_stages_unique_temp_bytes_inside_the_config_directory_only() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("profile");
+        let path = profile.join("clickless.toml");
+        let first = stage_config_write(&path, "first staging contents").unwrap();
+        let second = stage_config_write(&path, "second staging contents").unwrap();
+        assert_eq!(first.path().parent(), Some(profile.as_path()));
+        assert_eq!(second.path().parent(), Some(profile.as_path()));
+        assert_ne!(first.path(), second.path());
+        assert_eq!(fs::read(first.path()).unwrap(), b"first staging contents");
+        assert_eq!(fs::read(second.path()).unwrap(), b"second staging contents");
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+        assert!(!path.exists(), "staging changed the real config");
+        drop((first, second));
+        assert_eq!(fs::read_dir(&profile).unwrap().count(), 0);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn settings_save_keeps_existing_owner_and_group_access_bits() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let config_path = root.path().join("clickless.toml");
+        let initial = Config::default();
+        initial.save_to_file(&config_path).unwrap();
+        fs::set_permissions(&config_path, fs::Permissions::from_mode(0o640)).unwrap();
+        let next = Config::parse("[settings]\nhold_ms = 350").unwrap();
+        next.save_to_file(&config_path).unwrap();
+        assert_eq!(
+            fs::metadata(&config_path).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        assert_eq!(Config::load_from_file(&config_path).unwrap(), next);
+    }
 
     #[test]
     fn t01_parse_valid_full_config_with_custom_grid() {
@@ -1124,5 +1285,23 @@ space = "enter_grid"
             Some(DeepLinkCommand::Settings)
         );
         assert_eq!(parse_deep_link("invalid://something"), None);
+    }
+
+    #[test]
+    fn t07_parse_bom_and_crlf() {
+        let toml_str = "\u{FEFF}[settings]\r\nhold_ms = 275\r\n";
+        let cfg = Config::parse(toml_str).expect("BOM and CRLF TOML should parse");
+        assert_eq!(cfg.settings.hold_ms, 275);
+    }
+
+    #[test]
+    fn t08_parse_error_redacts_source_values() {
+        let err = Config::parse("[settings]\nleader = \"super-secret-token\"\nbad = [\n")
+            .expect_err("unterminated array must fail");
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("super-secret-token"),
+            "TOML parse error leaked source string: {msg}"
+        );
     }
 }

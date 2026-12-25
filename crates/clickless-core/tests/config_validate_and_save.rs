@@ -1,5 +1,14 @@
 use clickless_core::config::{Config, ConfigError};
-use std::fs;
+use std::{fs, path::Path};
+
+fn directory_entries(path: &Path) -> Vec<String> {
+    let mut entries: Vec<_> = fs::read_dir(path)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    entries.sort();
+    entries
+}
 
 /// Every acceptance gate a draft must pass before Apply, in one call.
 #[test]
@@ -135,31 +144,50 @@ fn t09b_save_creates_missing_parent_directory() {
     let _ = fs::remove_dir_all(root);
 }
 
-/// A failed write must leave the previous file untouched. On Windows a
-/// directory at the target path makes the write fail.
+/// Force an actual atomic replacement failure after the temporary file is
+/// staged: a regular file cannot replace a directory containing user data.
 #[test]
 fn t10_failed_save_preserves_previous_file() {
-    let dir = std::env::temp_dir().join("clickless-save-fail-test");
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("config.toml");
-
+    let dir = tempfile::tempdir().unwrap();
+    let occupied_target = dir.path().join("config.toml");
+    fs::create_dir(&occupied_target).unwrap();
+    let original_file = occupied_target.join("existing.toml");
     let original = Config::parse("[grid]\nnudge_step_px = 11\n").unwrap();
-    original.save_to_file(&path).unwrap();
-
-    // Block the replacement: a directory where the temp file must land.
-    let tmp_sibling = dir.join("config.toml.tmp");
-    fs::create_dir_all(&tmp_sibling).unwrap();
+    original.save_to_file(&original_file).unwrap();
+    let before = fs::read(&original_file).unwrap();
 
     let updated = Config::parse("[grid]\nnudge_step_px = 12\n").unwrap();
     assert!(
-        updated.save_to_file(&path).is_err(),
-        "save must fail when the temp path is blocked"
+        updated.save_to_file(&occupied_target).is_err(),
+        "a regular file must not replace a populated directory"
     );
-    let after = Config::load_from_file(&path).unwrap();
-    assert_eq!(after, original, "old file must survive a failed save");
+    assert_eq!(fs::read(&original_file).unwrap(), before);
+    assert_eq!(directory_entries(&occupied_target), ["existing.toml"]);
+    assert_eq!(
+        directory_entries(dir.path()),
+        ["config.toml"],
+        "the failed replacement must clean up its newly staged temporary file"
+    );
+}
 
-    let _ = fs::remove_dir_all(&dir);
+#[test]
+fn old_temporary_directory_and_its_contents_do_not_block_a_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let orphan = dir.path().join("config.toml.tmp");
+    fs::create_dir(&orphan).unwrap();
+    let marker = orphan.join("previous-writer");
+    fs::write(&marker, b"do not overwrite").unwrap();
+
+    let updated = Config::parse("[grid]\nnudge_step_px = 12\n").unwrap();
+    updated.save_to_file(&path).unwrap();
+    assert_eq!(Config::load_from_file(&path).unwrap(), updated);
+    assert_eq!(fs::read(marker).unwrap(), b"do not overwrite");
+    assert_eq!(directory_entries(&orphan), ["previous-writer"]);
+    assert_eq!(
+        directory_entries(dir.path()),
+        ["config.toml", "config.toml.tmp"]
+    );
 }
 
 // --- appearance: the [theme] table ---
@@ -261,10 +289,8 @@ fn t15_validate_rejects_zero_hold_ms_and_scroll_step() {
 #[test]
 #[cfg(windows)]
 fn t16_read_only_target_save_fails_and_preserves_bytes() {
-    let dir = std::env::temp_dir().join("clickless-save-readonly-test");
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("config.toml");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
 
     let original = Config::parse("[grid]\nnudge_step_px = 21\n").unwrap();
     original.save_to_file(&path).unwrap();
@@ -282,11 +308,11 @@ fn t16_read_only_target_save_fails_and_preserves_bytes() {
 
     assert!(result.is_err(), "rename over a read-only file must fail");
     assert_eq!(fs::read(&path).unwrap(), before, "bytes must survive");
-    assert!(
-        !dir.join("config.toml.tmp").exists(),
-        "temp sibling must be cleaned up"
+    assert_eq!(
+        directory_entries(dir.path()),
+        ["config.toml"],
+        "failed save leaked a staged temporary file"
     );
-    let _ = fs::remove_dir_all(&dir);
 }
 
 /// Ticket 030: one local completion-version field for first-run practice.
@@ -300,18 +326,20 @@ fn t17_practice_version_defaults_zero_and_round_trips() {
 }
 
 #[test]
-fn existing_temp_file_preserves_both_files() {
-    let dir = std::env::temp_dir().join(format!("clickless-save-owner-{}", std::process::id()));
-    let _ = fs::remove_file(dir.join("config.toml.tmp"));
-    fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("config.toml");
-    let tmp = dir.join("config.toml.tmp");
-    fs::write(&path, "original").unwrap();
-    fs::write(&tmp, "other writer").unwrap();
-    assert!(Config::default().save_to_file(&path).is_err());
-    assert_eq!(fs::read_to_string(&path).unwrap(), "original");
-    assert_eq!(fs::read_to_string(&tmp).unwrap(), "other writer");
-    fs::remove_file(tmp).unwrap();
-    fs::remove_file(path).unwrap();
-    fs::remove_dir(dir).unwrap();
+fn existing_temp_file_preserves_orphan_while_saving_new_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let tmp = dir.path().join("config.toml.tmp");
+    let original = Config::parse("[grid]\nnudge_step_px = 10\n").unwrap();
+    original.save_to_file(&path).unwrap();
+    fs::write(&tmp, b"other writer").unwrap();
+
+    let updated = Config::parse("[grid]\nnudge_step_px = 12\n").unwrap();
+    updated.save_to_file(&path).unwrap();
+    assert_eq!(Config::load_from_file(&path).unwrap(), updated);
+    assert_eq!(fs::read(&tmp).unwrap(), b"other writer");
+    assert_eq!(
+        directory_entries(dir.path()),
+        ["config.toml", "config.toml.tmp"]
+    );
 }

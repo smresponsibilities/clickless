@@ -1,0 +1,8 @@
+# Offline editable alias draft. The validator never applies it.
+version = 1
+
+[[labels]]
+scope = { app = "org.example.editor", profile = "personal", build = "v2.1" }
+route = ["PreferencesWindow", "GeneralGroup", "SaveButton"]
+role = "button"
+label = "asd"
