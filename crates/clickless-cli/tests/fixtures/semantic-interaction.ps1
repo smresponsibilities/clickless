@@ -125,6 +125,24 @@ function Test-BadgePanel($bitmap, $control) {
             [Math]::Abs([int]$pixel.G - 28) -le 3 -and
             [Math]::Abs([int]$pixel.B - 38) -le 3)
 }
+function Test-FocusedBadge($bitmap, $control) {
+    # The opaque 4 px amber focus border is painted only around a real badge.
+    $pixel = $bitmap.GetPixel($control.Left + 2, $control.Top + 2)
+    return ([Math]::Abs([int]$pixel.R - 255) -le 3 -and
+            [Math]::Abs([int]$pixel.G - 196) -le 3 -and
+            [Math]::Abs([int]$pixel.B - 64) -le 3)
+}
+function Get-FocusedButton {
+    $image = Capture-Fixture
+    try {
+        $targetFocused = Test-FocusedBadge $image $button
+        $otherFocused = Test-FocusedBadge $image $other
+        if ($targetFocused -and $otherFocused) { throw 'Search rendered two simultaneous focus borders' }
+        if ($targetFocused) { return 'target' }
+        if ($otherFocused) { return 'other' }
+        return 'neither'
+    } finally { $image.Dispose() }
+}
 function Test-DoubleGlyph($bitmap, $control, [string]$code) {
     $glyphs = @{
         l = @(12, 4, 4, 4, 4, 14, 0)
@@ -266,13 +284,49 @@ try {
             finally { $image.Dispose() }
         }
         Save-Fixture 'parity-two-labels.png'
-        [SemanticOracle]::Key($form.Handle, 0x76, $nonce)
-        Until 'search entry replaces labels' 1000 {
-            if (-not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) { return $false }
+        # Both names contain the literal 'st' regardless of the e variants.
+        foreach ($vk in @(0x76, 0x53, 0x54, 0x0d)) {
+            [SemanticOracle]::Key($form.Handle, [byte]$vk, $nonce)
+            Pump 100
+        }
+        Until 'two search matches, no implicit focus' 2000 {
+            if (-not (Has-Label)) { return $false }
             $image = Capture-Fixture
-            try { return (-not (Test-BadgePanel $image $button) -and -not (Test-BadgePanel $image $other)) }
+            try { return ((Test-BadgePanel $image $other) -and (Test-BadgePanel $image $button)) }
             finally { $image.Dispose() }
         }
+        [SemanticOracle]::Key($form.Handle, 0x09, $nonce)
+        Until 'Tab visibly focuses a match' 1500 { (Get-FocusedButton) -ne 'neither' }
+        $firstFocus = Get-FocusedButton
+        Assert-Cursor $start.X $start.Y
+        [SemanticOracle]::Key($form.Handle, 0x28, $nonce)
+        Until 'Down visibly focuses the next match' 1500 {
+            $focused = Get-FocusedButton
+            $focused -ne 'neither' -and $focused -ne $firstFocus
+        }
+        Assert-Cursor $start.X $start.Y
+        [SemanticOracle]::Key($form.Handle, 0x26, $nonce)
+        Until 'Up returns to the original visibly focused match' 1500 {
+            (Get-FocusedButton) -eq $firstFocus
+        }
+        Assert-Cursor $start.X $start.Y
+        Save-Fixture 'parity-ranked-focus.png'
+        # Edit the current query, then clear it before the existing typo test.
+        [SemanticOracle]::Key($form.Handle, 0x76, $nonce)
+        Pump 100
+        [SemanticOracle]::Key($form.Handle, 0x76, $nonce)
+        Pump 100
+        Until 'query editor clears actionable badges and focus' 1000 {
+            if (-not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) { return $false }
+            $image = Capture-Fixture
+            try {
+                return (-not (Test-BadgePanel $image $button) -and
+                        -not (Test-BadgePanel $image $other) -and
+                        -not (Test-FocusedBadge $image $button) -and
+                        -not (Test-FocusedBadge $image $other))
+            } finally { $image.Dispose() }
+        }
+        Assert-Cursor $start.X $start.Y
         # “tesx” does not match. Correct it in the same window and generation.
         foreach ($vk in @(0x54, 0x45, 0x53, 0x58)) {
             [SemanticOracle]::Key($form.Handle, [byte]$vk, $nonce)
@@ -366,7 +420,12 @@ try {
         Pump 150
         if (-not (Has-Label)) { throw 'Explicit click mode lost the matching label' }
         Assert-Cursor $start.X $start.Y
-        [SemanticOracle]::Key($form.Handle, 0x41, $nonce)
+        [SemanticOracle]::Key($form.Handle, 0x09, $nonce)
+        Until 'only the matching button visibly focused before dispatch' 1500 {
+            (Get-FocusedButton) -eq 'target'
+        }
+        Assert-Cursor $start.X $start.Y
+        [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
         Until 'one actual click on the matching button' 2000 {
             $point = [SemanticOracle]::Cursor()
             $point.X -eq $expectedX -and $point.Y -eq $expectedY -and $button.ClickCount -eq 1
@@ -392,6 +451,9 @@ try {
             search_filtered_native_name = $true
             ordered_word_search_corrected_with_f2 = $true
             initials_filtered_without_moving_or_clicking = $true
+            ranked_focus_cycled_with_no_cursor_or_click = $true
+            query_editor_cleared_result_focus = $true
+            focused_enter_clicked_once_after_explicit_arming = $true
             hidden_label_no_action = $true
             target_clicks = $button.ClickCount
             target_down = $button.MouseDownCount

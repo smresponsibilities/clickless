@@ -228,6 +228,34 @@ impl Controller {
         };
         let generation = active.snapshot.generation();
         let outcome = active.session.press(key, generation);
+        self.record_outcome(outcome, scope, now_ms)
+    }
+
+    /// Select the explicitly focused result without replaying label keystrokes.
+    /// The caller must first confirm this ID is visibly focused in the acknowledged
+    /// frame. This independently enforces generation, filter, and prefix scope.
+    pub fn select_focused(&mut self, id: u64, scope: Scope, now_ms: u64) -> Outcome {
+        self.invalidate_if_changed(scope, now_ms);
+        let Some(active) = &self.active else {
+            return Outcome::Closed;
+        };
+        let Some(hint) = active.session.visible().find(|hint| hint.target.id == id) else {
+            return Outcome::NoMatch;
+        };
+        self.record_outcome(
+            Outcome::Selected {
+                target: hint.target,
+                generation: active.snapshot.generation(),
+            },
+            scope,
+            now_ms,
+        )
+    }
+
+    fn record_outcome(&mut self, outcome: Outcome, scope: Scope, now_ms: u64) -> Outcome {
+        let Some(active) = &mut self.active else {
+            return Outcome::Closed;
+        };
         if matches!(outcome, Outcome::Pending | Outcome::Selected { .. }) {
             let Some(expiry) = now_ms.checked_add(active.idle_ms) else {
                 self.cancel();
@@ -235,7 +263,7 @@ impl Controller {
             };
             active.expires_ms = expiry;
         }
-        if let Outcome::Selected { target, .. } = outcome {
+        if let Outcome::Selected { target, generation } = outcome {
             let candidate = active
                 .snapshot
                 .candidates()
@@ -377,6 +405,51 @@ mod tests {
         ));
         assert!(controller.snapshot().is_none());
         assert!(controller.selection().is_none());
+    }
+
+    #[test]
+    fn focused_selection_requires_filter_scope_and_matching_one_shot_native_reply() {
+        let mut c = Controller::default();
+        let request = c.begin(SCOPE, 0, 10, 100).unwrap();
+        c.accept(request, SCOPE, 1, snapshot(request, SCOPE))
+            .unwrap();
+        assert!(c.filter(&[], SCOPE, 2));
+        assert_eq!(
+            c.select_focused(CANDIDATE.target.id, SCOPE, 3),
+            Outcome::NoMatch
+        );
+        assert!(c.selection().is_none());
+        assert!(c.filter(&[CANDIDATE.target.id], SCOPE, 4));
+        assert_eq!(c.select_focused(901, SCOPE, 5), Outcome::NoMatch);
+        assert!(matches!(
+            c.select_focused(CANDIDATE.target.id, SCOPE, 6),
+            Outcome::Selected { .. }
+        ));
+        let token = c.selection().unwrap();
+        assert_eq!(token.candidate, CANDIDATE);
+        assert_eq!(c.take_verified(token, SCOPE, 7, Some(token)), Some(token));
+        assert_eq!(c.take_verified(token, SCOPE, 8, Some(token)), None);
+
+        for (changed, began_at, choose_at) in [
+            (
+                Scope {
+                    worker_epoch: SCOPE.worker_epoch + 1,
+                    ..SCOPE
+                },
+                10,
+                12,
+            ),
+            (SCOPE, 20, 200),
+        ] {
+            let request = c.begin(SCOPE, began_at, 10, 100).unwrap();
+            c.accept(request, SCOPE, began_at + 1, snapshot(request, SCOPE))
+                .unwrap();
+            assert_eq!(
+                c.select_focused(CANDIDATE.target.id, changed, choose_at),
+                Outcome::Closed
+            );
+            assert!(c.selection().is_none());
+        }
     }
 
     #[test]

@@ -36,6 +36,9 @@ fn activation_vk(hotkey: SemanticHotkey) -> u32 {
 const ESC: u32 = 0x1b;
 const BACKSPACE: u32 = 0x08;
 const ENTER: u32 = 0x0d;
+const TAB: u32 = 0x09;
+const UP: u32 = 0x26;
+const DOWN: u32 = 0x28;
 const ERASE_WORD: u32 = 0x71; // F2, scoped to the active search editor.
 const UNICODE: u32 = 0x72; // F3, only inside the search editor.
 const HALF_UP: u32 = 0x73; // F4, only in scroll mode.
@@ -57,6 +60,8 @@ enum Intent {
     UnicodeEntry,
     EraseWord,
     SubmitSearch,
+    NavigateResults { backward: bool },
+    ActivateResult,
     StartScroll,
     ScrollDirection(ScrollDirection),
 }
@@ -84,6 +89,8 @@ struct Capture {
     ready: bool,
     cancelled: bool,
     query_mode: bool,
+    search_results: bool,
+    result_focused: bool,
     scroll_mode: bool,
 }
 
@@ -97,6 +104,8 @@ impl Capture {
             ready: false,
             cancelled: false,
             query_mode: false,
+            search_results: false,
+            result_focused: false,
             scroll_mode: false,
         }
     }
@@ -108,8 +117,14 @@ impl Capture {
         self.active = false;
         self.ready = false;
         self.query_mode = false;
+        self.clear_results();
         self.scroll_mode = false;
         self.queue.clear();
+    }
+
+    fn clear_results(&mut self) {
+        self.search_results = false;
+        self.result_focused = false;
     }
 
     fn pending_matches_presentation(&self, search_editor_open: bool) -> bool {
@@ -200,10 +215,15 @@ impl Capture {
         } else {
             None
         };
+        let result_navigation = self.search_results
+            && !self.query_mode
+            && !self.scroll_mode
+            && matches!(key.vk, TAB | UP | DOWN);
         let semantic_key = self.active
             && (key.vk == self.activation
                 || matches!(key.vk, ESC | BACKSPACE | ENTER | SEARCH | SCROLL)
                 || direction.is_some()
+                || result_navigation
                 || (self.query_mode && matches!(key.vk, UNICODE | ERASE_WORD))
                 || if self.query_mode {
                     query_char.is_some()
@@ -247,9 +267,15 @@ impl Capture {
                 Intent::ScrollDirection(direction)
             } else if key.vk == SEARCH {
                 Intent::StartSearch
+            } else if result_navigation {
+                Intent::NavigateResults {
+                    backward: key.vk == UP,
+                }
             } else if key.vk == ENTER {
                 if self.query_mode {
                     Intent::SubmitSearch
+                } else if self.search_results && self.result_focused && !self.scroll_mode {
+                    Intent::ActivateResult
                 } else {
                     Intent::ToggleClick
                 }
@@ -403,6 +429,8 @@ struct Session {
     query: Option<String>,
     unicode_entry: Option<UnicodeEntry>,
     submitted_query: Option<String>,
+    ranked_matches: Vec<u64>,
+    focused_match: Option<u64>,
     search_until: Option<Instant>,
     scroll_mode: bool,
     scroll_direction: Option<ScrollDirection>,
@@ -829,6 +857,8 @@ impl Runtime {
             query: None,
             unicode_entry: None,
             submitted_query: None,
+            ranked_matches: Vec::new(),
+            focused_match: None,
             search_until: None,
             scroll_mode: false,
             scroll_direction: None,
@@ -848,7 +878,7 @@ impl Runtime {
             .ok_or("No active semantic snapshot")?;
         let monitors: Vec<_> = snapshot.monitors().iter().map(|m| m.bounds).collect();
         let session = self.session.as_ref().ok_or("No semantic session")?;
-        let frame = if session.scroll_mode {
+        let mut frame = if session.scroll_mode {
             semantic_frame_with_status(
                 self.controller.visible(),
                 &monitors,
@@ -860,13 +890,24 @@ impl Runtime {
             )?
         } else {
             let filtered = session.submitted_query.is_some();
-            let text = match (session.click_armed, filtered, snapshot.truncated()) {
-                (true, _, true) => "click / partial / enter move / esc",
-                (true, _, false) => "click / enter move / f7 search / esc",
-                (false, true, true) => "matches / partial / f7 edit / enter click / esc",
-                (false, true, false) => "matches / f7 edit / enter click / esc",
-                (false, false, true) => "move / partial / f7 search / f6 scroll / esc",
-                (false, false, false) => "move / enter click / f7 search / f6 scroll / esc",
+            let text = match (
+                session.click_armed,
+                filtered,
+                snapshot.truncated(),
+                session.focused_match.is_some(),
+            ) {
+                (true, true, true, true) => "partial / tab / enter clicks / f7",
+                (true, true, false, true) => "tab or arrows / enter clicks / f7",
+                (false, true, true, true) => "partial / tab / enter moves / f7",
+                (false, true, false, true) => "tab or arrows / enter moves / f7",
+                (true, true, true, false) => "click / partial / tab / enter move",
+                (true, true, false, false) => "click / tab or label / enter move / f7",
+                (false, true, true, false) => "partial / tab or label / enter arms click / f7",
+                (false, true, false, false) => "tab or label / f7 edit / enter arms click",
+                (true, false, true, _) => "click / partial / enter move / esc",
+                (true, false, false, _) => "click / enter move / f7 search / esc",
+                (false, false, true, _) => "move / partial / f7 search / f6 scroll / esc",
+                (false, false, false, _) => "move / enter click / f7 search / f6 scroll / esc",
             };
             semantic_frame_with_status(
                 self.controller.visible(),
@@ -875,11 +916,30 @@ impl Runtime {
                 Some(text),
             )?
         };
+        if let Some(focused) = session.focused_match
+            && (!session.ranked_matches.contains(&focused) || !frame.focus(focused))
+        {
+            return Err("Focused semantic result is no longer directly visible".into());
+        }
+        let search_results = !session.scroll_mode
+            && session.submitted_query.is_some()
+            && frame.step_ranked(&session.ranked_matches, false).is_some();
+        let result_focused = frame.focused_target().is_some();
+        // Until the new focus has actually painted, an action belongs to no
+        // current results frame. Keep the hook's one-event boundary intact.
+        if session.submitted_query.is_some() {
+            self.capture.ready = false;
+        }
         self.show(&frame)?;
+        if !self.capture.active || self.capture.cancelled {
+            return Err("Semantic presentation interrupted".into());
+        }
         self.session
             .as_mut()
             .ok_or("No semantic session")?
             .presentation = Some(frame);
+        self.capture.search_results = search_results;
+        self.capture.result_focused = result_focused;
         self.capture.ready = true;
         #[cfg(feature = "test-fixture-target")]
         if self.fixture_input.is_some() {
@@ -907,6 +967,9 @@ impl Runtime {
             session.click_armed = false;
             session.scroll_mode = true;
             session.submitted_query = None;
+            session.ranked_matches.clear();
+            session.focused_match = None;
+            self.capture.clear_results();
             session.scroll_direction = None;
             self.capture.scroll_mode = true;
             self.capture.ready = false;
@@ -947,6 +1010,9 @@ impl Runtime {
                 return Err("Search generation expired".into());
             }
             session.click_armed = false;
+            session.ranked_matches.clear();
+            session.focused_match = None;
+            self.capture.clear_results();
             session.presentation = None;
             // F7 opens the most recent query from results. In the editor,
             // F7 clears it without requiring repeated backspace presses.
@@ -1062,8 +1128,42 @@ impl Runtime {
             return Ok(());
         }
         let outcome = match intent {
-            Intent::Letter(key) => self.controller.press(key, scope, now),
-            Intent::Backspace => self.controller.backspace(scope, now),
+            Intent::NavigateResults { backward } => {
+                if !self.capture.search_results || !self.controller.touch(scope, now) {
+                    return Err("Search results unavailable".into());
+                }
+                let frame = session
+                    .presentation
+                    .as_ref()
+                    .ok_or("Results not presented")?;
+                session.focused_match = Some(
+                    frame
+                        .step_ranked(&session.ranked_matches, backward)
+                        .ok_or("No directly visible search results")?,
+                );
+                return self.redraw();
+            }
+            Intent::ActivateResult => {
+                let focused = session
+                    .presentation
+                    .as_ref()
+                    .and_then(SemanticFrame::focused_target)
+                    .filter(|id| {
+                        !session.scroll_mode
+                            && session.focused_match == Some(*id)
+                            && session.ranked_matches.contains(id)
+                    })
+                    .ok_or("Search result not visibly focused")?;
+                self.controller.select_focused(focused, scope, now)
+            }
+            Intent::Letter(key) => {
+                session.focused_match = None;
+                self.controller.press(key, scope, now)
+            }
+            Intent::Backspace => {
+                session.focused_match = None;
+                self.controller.backspace(scope, now)
+            }
             Intent::Activate => return Err("Unexpected semantic activation".into()),
             Intent::ToggleClick => {
                 session.click_armed = !session.click_armed;
@@ -1179,7 +1279,9 @@ impl Runtime {
             if session.submitted_query.is_none() {
                 return Err("Unexpected semantic search result".into());
             }
-            if ids.is_empty() {
+            session.ranked_matches = ids;
+            session.focused_match = None;
+            if session.ranked_matches.is_empty() {
                 let query = session
                     .submitted_query
                     .take()
@@ -1744,6 +1846,66 @@ mod tests {
             Some(true)
         );
         assert!(capture.owners.is_empty());
+    }
+
+    #[test]
+    fn result_navigation_consumes_only_ready_search_keys_and_requires_a_visible_focus() {
+        for (result_focused, vk, expected) in [
+            (false, TAB, Intent::NavigateResults { backward: false }),
+            (false, DOWN, Intent::NavigateResults { backward: false }),
+            (false, UP, Intent::NavigateResults { backward: true }),
+            (false, ENTER, Intent::ToggleClick),
+            (true, ENTER, Intent::ActivateResult),
+        ] {
+            let mut capture = Capture::new(ACTIVATION);
+            capture.active = true;
+            capture.ready = true;
+            capture.search_results = true;
+            capture.result_focused = result_focused;
+            for down in [true, true, false] {
+                assert_eq!(
+                    capture.key(key(vk, down, false), true, false, false),
+                    Some(true)
+                );
+            }
+            assert_eq!(capture.queue.pop_front(), Some(expected));
+            assert!(capture.queue.is_empty());
+            assert!(capture.owners.is_empty());
+        }
+
+        for (active, query_mode) in [(false, false), (true, false), (true, true)] {
+            let mut capture = Capture::new(ACTIVATION);
+            capture.active = active;
+            capture.ready = true;
+            capture.query_mode = query_mode;
+            assert_eq!(capture.key(key(TAB, true, false), true, false, false), None);
+            assert_eq!(
+                capture.key(key(TAB, false, false), true, false, false),
+                None
+            );
+            assert!(capture.queue.is_empty());
+        }
+        // Do not act on a key queued ahead of the frame it depends on.
+        let mut capture = Capture::new(ACTIVATION);
+        capture.active = true;
+        capture.ready = true;
+        capture.search_results = true;
+        capture.result_focused = true;
+        capture
+            .queue
+            .push_back(Intent::NavigateResults { backward: false });
+        capture.queue.push_back(Intent::ActivateResult);
+        assert!(!capture.pending_matches_presentation(false));
+        // Shift+Tab is intentionally not a navigation chord. Up is the
+        // backward alternative and Shift still cancels pending action.
+        assert_eq!(
+            capture.key(key(0xa0, true, false), true, false, false),
+            None
+        );
+        assert_eq!(capture.key(key(TAB, true, false), true, false, true), None);
+        assert!(capture.queue.is_empty());
+        assert!(capture.cancelled);
+        assert!(!capture.result_focused);
     }
 
     #[test]

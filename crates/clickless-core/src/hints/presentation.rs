@@ -29,6 +29,48 @@ impl SemanticFrame {
     pub fn overflow(&self) -> &[String] {
         &self.overflow
     }
+
+    /// Focus is a presentation property, not a selection or pointer target.
+    /// Direct badges are placed first; the status and overflow cells never focus.
+    pub fn focus(&mut self, target_id: u64) -> bool {
+        let Some(index) = self.direct.iter().position(|id| *id == target_id) else {
+            return false;
+        };
+        self.frame.highlight = Some(self.frame.cells[index].rect);
+        true
+    }
+
+    pub fn focused_target(&self) -> Option<u64> {
+        let highlighted = self.frame.highlight?;
+        self.direct
+            .iter()
+            .zip(&self.frame.cells)
+            .find_map(|(id, cell)| (cell.rect == highlighted).then_some(*id))
+    }
+
+    /// Step through only directly rendered, ranked matches, wrapping in either
+    /// direction. An overflow label, stale ID, or previous prefix is not a focus.
+    pub fn step_ranked(&self, ranked: &[u64], backward: bool) -> Option<u64> {
+        let current = self
+            .focused_target()
+            .and_then(|id| ranked.iter().position(|&ranked_id| ranked_id == id));
+        if backward {
+            let (before, from) = ranked.split_at(current.unwrap_or(0));
+            before
+                .iter()
+                .rev()
+                .chain(from.iter().rev())
+                .copied()
+                .find(|&id| self.directly_visible(id))
+        } else {
+            let (through, after) = ranked.split_at(current.map_or(0, |i| i + 1));
+            after
+                .iter()
+                .chain(through)
+                .copied()
+                .find(|&id| self.directly_visible(id))
+        }
+    }
 }
 
 fn valid_monitor(rect: Rect) -> bool {
@@ -472,6 +514,56 @@ mod tests {
                     .all(|other| intersection(cell.rect, other.rect).is_none())
             );
         }
+    }
+
+    #[test]
+    fn ranked_focus_wraps_with_exact_badge_pixels_and_skips_overflow() {
+        let monitor = Rect::new(0, 0, 1280, 720);
+        let session = HintSession::new(
+            1,
+            (1..=24)
+                .map(|id| Target {
+                    id,
+                    bounds: Rect::new(500, 300, 20, 20),
+                })
+                .collect(),
+        )
+        .unwrap();
+        let mut frame = semantic_frame(session.visible(), &[monitor], false).unwrap();
+        let hidden = session
+            .visible()
+            .find(|hint| !frame.directly_visible(hint.target.id))
+            .unwrap()
+            .target
+            .id;
+        let mut direct = session
+            .visible()
+            .filter(|hint| frame.directly_visible(hint.target.id));
+        let first = direct.next().unwrap().target.id;
+        let second = direct.next().unwrap().target.id;
+        // Reverse the spatial rank and insert a hidden/unknown ID.
+        let rank = [hidden, second, 9000, first];
+        assert_eq!(frame.focused_target(), None);
+        assert!(!frame.focus(hidden));
+        assert_eq!(frame.step_ranked(&[hidden, 9000], false), None);
+        assert_eq!(frame.step_ranked(&rank, false), Some(second));
+        assert_eq!(frame.step_ranked(&rank, true), Some(first));
+        assert!(frame.focus(second));
+        assert_eq!(frame.focused_target(), Some(second));
+        assert_eq!(frame.step_ranked(&rank, false), Some(first));
+        assert!(frame.focus(first));
+        assert_eq!(frame.step_ranked(&rank, false), Some(second));
+        assert_eq!(frame.step_ranked(&rank, true), Some(second));
+        let highlight = frame.frame().highlight.unwrap();
+        let rendered = crate::backend::overlay::render_frame(frame.frame()).unwrap();
+        let i = ((highlight.y - rendered.origin.1) * i64::from(rendered.width) + highlight.x
+            - rendered.origin.0) as usize
+            * 4;
+        assert_eq!(&rendered.pixels[i..i + 4], &[64, 196, 255, 255]);
+        assert!(frame.frame().pointer.is_none());
+
+        let edit = search_frame(&[monitor], "target", SearchPanel::Edit).unwrap();
+        assert_eq!(edit.step_ranked(&rank, false), None);
     }
 
     #[test]
