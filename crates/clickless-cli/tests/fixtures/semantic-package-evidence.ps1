@@ -30,3 +30,36 @@ function Read-SemanticPackageEvidence([string]$Evidence,[string]$ArchiveHash) {
     Assert-SemanticPackageEvidence $report $env:GITHUB_SHA $ArchiveHash
     return $report
 }
+
+# Inspect every independently attested member before launching any installed file.
+# The caller must first validate the archive member list and its source identity.
+function Read-SemanticInstalledMembers([string]$Directory, $Members, [scriptblock]$ReadZone) {
+    foreach ($member in $Members) {
+        $path = Join-Path $Directory $member.name
+        $bytes = $null
+        $sha = $null
+        $zone = @{status='not-inspected'; zone_id=$null}
+        $issues = @()
+        try {
+            $item = Get-Item -LiteralPath $path -ErrorAction Stop
+            if ($item -isnot [IO.FileInfo]) {
+                $issues += 'not-file'
+            } else {
+                $bytes = $item.Length
+                if ($bytes -ne $member.bytes) { $issues += 'length-mismatch' }
+                $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $path -ErrorAction Stop).Hash.ToLowerInvariant()
+                if ($sha -ine $member.sha256) { $issues += 'sha256-mismatch' }
+                if ($ReadZone) { $zone = & $ReadZone $path }
+            }
+        } catch [System.Management.Automation.ItemNotFoundException] {
+            $issues += 'missing'
+        } catch {
+            $issues += 'unreadable'
+        }
+        [pscustomobject]@{
+            member=$member.name; expected_bytes=$member.bytes; installed_bytes=$bytes
+            expected_sha256=$member.sha256; installed_sha256=$sha
+            matched=($issues.Count -eq 0); issues=$issues; zone=$zone
+        }
+    }
+}

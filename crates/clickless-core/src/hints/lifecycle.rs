@@ -185,6 +185,38 @@ impl Controller {
         self.active.iter().flat_map(|a| a.session.visible())
     }
 
+    pub fn filter(&mut self, ids: &[u64], scope: Scope, now_ms: u64) -> bool {
+        self.invalidate_if_changed(scope, now_ms);
+        let Some(active) = &mut self.active else {
+            return false;
+        };
+        let Some(expiry) = now_ms.checked_add(active.idle_ms) else {
+            self.cancel();
+            return false;
+        };
+        if !active.session.filter(ids) {
+            self.cancel();
+            return false;
+        }
+        active.expires_ms = expiry;
+        true
+    }
+
+    /// Refresh only the current active generation's idle deadline.
+    /// No selection or new scope is authorized by typing a search query.
+    pub fn touch(&mut self, scope: Scope, now_ms: u64) -> bool {
+        self.invalidate_if_changed(scope, now_ms);
+        let Some(active) = &mut self.active else {
+            return false;
+        };
+        let Some(expiry) = now_ms.checked_add(active.idle_ms) else {
+            self.cancel();
+            return false;
+        };
+        active.expires_ms = expiry;
+        true
+    }
+
     pub fn snapshot(&self) -> Option<&DiscoverySnapshot> {
         self.active.as_ref().map(|a| &a.snapshot)
     }
@@ -320,6 +352,34 @@ mod tests {
     }
 
     #[test]
+    fn empty_search_can_restore_existing_labels_but_not_in_a_new_scope() {
+        let mut controller = Controller::default();
+        let req = controller.begin(SCOPE, 0, 10, 100).unwrap();
+        controller
+            .accept(req, SCOPE, 1, snapshot(req, SCOPE))
+            .unwrap();
+        let initial = controller.visible().cloned().collect::<Vec<_>>();
+
+        assert!(controller.filter(&[], SCOPE, 2));
+        assert_eq!(controller.press('a', SCOPE, 3), Outcome::NoMatch);
+        assert!(controller.selection().is_none());
+        assert!(controller.filter(&[CANDIDATE.target.id], SCOPE, 4));
+        assert_eq!(controller.visible().cloned().collect::<Vec<_>>(), initial);
+
+        assert!(controller.filter(&[], SCOPE, 5));
+        assert!(!controller.filter(
+            &[CANDIDATE.target.id],
+            Scope {
+                worker_epoch: SCOPE.worker_epoch + 1,
+                ..SCOPE
+            },
+            6
+        ));
+        assert!(controller.snapshot().is_none());
+        assert!(controller.selection().is_none());
+    }
+
+    #[test]
     fn late_scan_does_not_replace_new_generation() {
         let mut c = Controller::default();
         let old = c.begin(SCOPE, 0, 10, 100).unwrap();
@@ -376,6 +436,29 @@ mod tests {
             c.accept(r, SCOPE, 11, snapshot(r, SCOPE)),
             Err(Failure::Expired)
         );
+    }
+
+    #[test]
+    fn query_touch_renews_idle_but_never_revives_stale_scope() {
+        let mut c = Controller::default();
+        let request = c.begin(SCOPE, 0, 10, 100).unwrap();
+        c.accept(request, SCOPE, 1, snapshot(request, SCOPE))
+            .unwrap();
+        assert!(c.touch(SCOPE, 90));
+        assert!(c.touch(SCOPE, 180));
+        assert!(c.selection().is_none());
+        assert_eq!(c.visible().count(), 1);
+        assert!(!c.touch(SCOPE, 280));
+        assert!(c.snapshot().is_none());
+        let request = c.begin(SCOPE, 281, 10, 100).unwrap();
+        c.accept(request, SCOPE, 282, snapshot(request, SCOPE))
+            .unwrap();
+        let changed = Scope {
+            worker_epoch: 4,
+            ..SCOPE
+        };
+        assert!(!c.touch(changed, 283));
+        assert!(c.snapshot().is_none());
     }
 
     #[test]

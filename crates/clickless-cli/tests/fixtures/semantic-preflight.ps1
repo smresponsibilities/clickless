@@ -152,6 +152,38 @@ $report.version = 'unknown'
 Assert-RejectsReport $report 'invalid version'
 Write-Host 'Package evidence validator preflight passed: 1 valid and 11 invalid reports'
 
+
+# Real file reads, synthetic bytes. Require the report to keep all failures
+# instead of quitting at the first one, including an unmodified control.
+$installFixture = Join-Path $env:RUNNER_TEMP ('semantic-installed-members-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $installFixture | Out-Null
+try {
+    $members = (New-TestPackageReport).members
+    foreach ($member in $members) {
+        $file = Join-Path $installFixture $member.name
+        [IO.File]::WriteAllBytes($file,[byte[]]@(42,43,44))
+        $member.bytes = 3
+        $member.sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash
+    }
+    $control = @(Read-SemanticInstalledMembers $installFixture $members)
+    if ($control.Count -ne 6 -or @($control | Where-Object { -not $_.matched }).Count -ne 0) {
+        throw 'Exact installed member control rejected'
+    }
+    Remove-Item -LiteralPath (Join-Path $installFixture 'clickless.exe')
+    [IO.File]::WriteAllBytes((Join-Path $installFixture 'clicklessctl.exe'),[byte[]]@(1))
+    [IO.File]::WriteAllBytes((Join-Path $installFixture 'clickless-settings.exe'),[byte[]]@(1,2,3))
+    $records = @(Read-SemanticInstalledMembers $installFixture $members)
+    if ($records.Count -ne 6 -or @($records | Where-Object { -not $_.matched }).Count -ne 3 -or
+        ($records[0].issues -join ',') -cne 'missing' -or
+        ($records[1].issues -join ',') -cne 'length-mismatch,sha256-mismatch' -or
+        ($records[2].issues -join ',') -cne 'sha256-mismatch') {
+        throw 'Simultaneous installed member failures not reported independently'
+    }
+    Write-Host 'Installed evidence preflight passed: six exact members, then all three independent failures'
+} finally {
+    Remove-Item -LiteralPath $installFixture -Recurse -Force
+}
+
 # Synthetic contract checks only, not a substitute for UIA or TOML validation.
 . (Join-Path $PSScriptRoot 'semantic-settings-evidence.ps1')
 if (-not (Test-SemanticSerializedMode 'semantic_hotkey = "off"' 'Off')) { throw 'Explicit off not recognized' }

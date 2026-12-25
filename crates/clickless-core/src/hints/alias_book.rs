@@ -1,0 +1,507 @@
+//! Editable, offline semantic-label drafts. No UIA access or action authority.
+//! A later provider integration must separately attest app/build/profile
+//! scope and a complete, non-ambiguous survey of app-owned control routes.
+use super::snapshot::{DiscoverySnapshot, PointOrigin, SemanticRole, WindowIdentity};
+use super::{ALPHABET, MAX_TARGETS};
+use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const MAX_ALIAS_FILE_BYTES: usize = 16_384;
+const MAX_RULES: usize = 64;
+const MAX_SEGMENTS: usize = 8;
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppScope {
+    app: String,
+    profile: String,
+    build: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Role {
+    Button,
+    Link,
+    Toggle,
+    MenuItem,
+    Tab,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rule {
+    scope: AppScope,
+    route: Vec<String>,
+    role: Role,
+    label: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AliasBook {
+    version: u8,
+    labels: Vec<Rule>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DraftError {
+    TooLarge,
+    BadFormat,
+    UnsupportedVersion,
+    TooManyRules,
+    InvalidSelector,
+    InvalidLabel,
+    DuplicateSelector,
+    LabelConflict,
+}
+
+fn identifier(s: &str) -> bool {
+    s.len() <= 96
+        && s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
+impl AppScope {
+    /// Values for a provider to corroborate, not proof of native identity.
+    pub fn new(app: &str, profile: &str, build: &str) -> Option<Self> {
+        [app, profile, build]
+            .into_iter()
+            .all(identifier)
+            .then(|| Self {
+                app: app.to_owned(),
+                profile: profile.to_owned(),
+                build: build.to_owned(),
+            })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FreshGeneration {
+    pub worker_epoch: u64,
+    pub generation: u64,
+    pub window: WindowIdentity,
+}
+
+/// Dynamic IDs cannot act as a durable selector, even if a product falsely
+/// finds their string value in a later provider traversal.
+pub enum ObservedSelector<'a> {
+    AppOwnedRoute(&'a [&'a str]),
+    SessionLocalOnly,
+    Missing,
+}
+
+pub struct Observation<'a> {
+    pub target_id: u64,
+    pub selector: ObservedSelector<'a>,
+    /// True only when fresh provider evidence explicitly says non-password.
+    pub explicitly_unprotected: bool,
+}
+
+pub struct Survey<'a> {
+    /// Must originate with the native observer, not the editable draft.
+    pub scope: &'a AppScope,
+    pub snapshot: &'a DiscoverySnapshot,
+    pub observations: &'a [Observation<'a>],
+    /// False if any part of the same-window selector survey was not read.
+    pub complete: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EvidenceError {
+    Stale,
+    Incomplete,
+    InvalidRows,
+}
+
+/// A suggestion carries only the current snapshot ID and display text.
+/// It is intentionally not a SelectionToken or callable native action.
+pub struct LabelSuggestions<'a> {
+    pub labels: Vec<(u64, &'a str)>,
+    pub ambiguous_rules: usize,
+}
+
+impl AliasBook {
+    pub fn parse(text: &str) -> Result<Self, DraftError> {
+        if text.len() > MAX_ALIAS_FILE_BYTES {
+            return Err(DraftError::TooLarge);
+        }
+        // Never propagate source rows because selectors come from user input.
+        let book: Self = toml::from_str(text).map_err(|_| DraftError::BadFormat)?;
+        if book.version != 1 {
+            return Err(DraftError::UnsupportedVersion);
+        }
+        if book.labels.len() > MAX_RULES {
+            return Err(DraftError::TooManyRules);
+        }
+        for (i, rule) in book.labels.iter().enumerate() {
+            if AppScope::new(&rule.scope.app, &rule.scope.profile, &rule.scope.build).is_none()
+                || !(2..=MAX_SEGMENTS).contains(&rule.route.len())
+                || !rule.route.iter().all(|segment| identifier(segment))
+            {
+                return Err(DraftError::InvalidSelector);
+            }
+            if !(1..=3).contains(&rule.label.len())
+                || !rule.label.bytes().all(|key| ALPHABET.contains(&key))
+            {
+                return Err(DraftError::InvalidLabel);
+            }
+            for previous in book.labels[..i].iter().filter(|p| p.scope == rule.scope) {
+                if previous.route == rule.route {
+                    return Err(DraftError::DuplicateSelector);
+                }
+                if previous.label.starts_with(&rule.label)
+                    || rule.label.starts_with(&previous.label)
+                {
+                    return Err(DraftError::LabelConflict);
+                }
+            }
+        }
+        Ok(book)
+    }
+
+    pub fn rule_count(&self) -> usize {
+        self.labels.len()
+    }
+
+    pub fn suggest<'a>(
+        &'a self,
+        expected: FreshGeneration,
+        survey: &Survey<'_>,
+    ) -> Result<LabelSuggestions<'a>, EvidenceError> {
+        let snap = survey.snapshot;
+        if snap.generation() != expected.generation
+            || snap.worker_epoch() != expected.worker_epoch
+            || snap.window() != expected.window
+        {
+            return Err(EvidenceError::Stale);
+        }
+        if !survey.complete
+            || snap.truncated()
+            || survey.observations.len() != snap.candidates().len()
+        {
+            return Err(EvidenceError::Incomplete);
+        }
+        if survey.observations.len() > MAX_TARGETS {
+            return Err(EvidenceError::InvalidRows);
+        }
+        let by_id: BTreeMap<_, _> = snap.candidates().iter().map(|c| (c.target.id, c)).collect();
+        let mut ids = BTreeSet::new();
+        for observed in survey.observations {
+            if !by_id.contains_key(&observed.target_id) || !ids.insert(observed.target_id) {
+                return Err(EvidenceError::InvalidRows);
+            }
+            if let ObservedSelector::AppOwnedRoute(route) = observed.selector
+                && (!(2..=MAX_SEGMENTS).contains(&route.len())
+                    || !route.iter().all(|id| identifier(id)))
+            {
+                return Err(EvidenceError::InvalidRows);
+            }
+        }
+        let mut resolved = LabelSuggestions {
+            labels: Vec::new(),
+            ambiguous_rules: 0,
+        };
+        for rule in self.labels.iter().filter(|r| &r.scope == survey.scope) {
+            // Check even candidates with the wrong role/protection. Reusing
+            // the same route is ambiguous before applying eligibility.
+            let mut matches = survey.observations.iter().filter(|row| {
+                matches!(row.selector, ObservedSelector::AppOwnedRoute(route)
+                    if rule.route.len() == route.len()
+                        && rule.route.iter().zip(route).all(|(a, b)| a.as_str() == *b))
+            });
+            let Some(row) = matches.next() else { continue };
+            if matches.next().is_some() {
+                resolved.ambiguous_rules += 1;
+                continue;
+            }
+            let candidate = by_id[&row.target_id];
+            let role_ok = matches!(
+                (rule.role, candidate.role),
+                (Role::Button, SemanticRole::Button)
+                    | (Role::Link, SemanticRole::Link)
+                    | (Role::Toggle, SemanticRole::Toggle)
+                    | (Role::MenuItem, SemanticRole::MenuItem)
+                    | (Role::Tab, SemanticRole::Tab)
+            );
+            if role_ok
+                && row.explicitly_unprotected
+                && !candidate.prohibits_future_name_index()
+                && candidate.point_origin == PointOrigin::ProviderPoint
+            {
+                resolved.labels.push((row.target_id, &rule.label));
+            }
+        }
+        Ok(resolved)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        grid::Rect,
+        hints::{
+            Target,
+            snapshot::{Candidate, CoordinateSpace, Monitor},
+        },
+    };
+
+    const RULE: &str = r#"
+version = 1
+[[labels]]
+scope = { app = "org.example.editor", profile = "lab", build = "v2.1" }
+route = ["PreferencesWindow", "GeneralGroup", "SaveButton"]
+role = "button"
+label = "asd"
+"#;
+
+    fn scope(profile: &str, build: &str) -> AppScope {
+        AppScope::new("org.example.editor", profile, build).unwrap()
+    }
+
+    fn snapshot(session: u64, ids: &[(u64, bool)]) -> DiscoverySnapshot {
+        DiscoverySnapshot::new(
+            session,
+            session,
+            WindowIdentity {
+                token: session,
+                process_id: session as u32,
+                process_creation: session,
+                revision: 1,
+            },
+            CoordinateSpace::WindowsPhysicalPixels,
+            vec![Monitor {
+                bounds: Rect::new(0, 0, 200, 200),
+                scale_percent: 100,
+            }],
+            ids.iter()
+                .map(|&(id, is_password)| Candidate {
+                    target: Target {
+                        id,
+                        bounds: Rect::new(10, 10, 20, 20),
+                    },
+                    point: (15, 15),
+                    point_origin: PointOrigin::ProviderPoint,
+                    role: SemanticRole::Button,
+                    is_password,
+                })
+                .collect(),
+        )
+        .unwrap()
+    }
+
+    fn stamp(snap: &DiscoverySnapshot) -> FreshGeneration {
+        FreshGeneration {
+            worker_epoch: snap.worker_epoch(),
+            generation: snap.generation(),
+            window: snap.window(),
+        }
+    }
+
+    const SAVE: &[&str] = &["PreferencesWindow", "GeneralGroup", "SaveButton"];
+
+    #[test]
+    fn edited_label_persists_in_toml_and_resolves_only_against_fresh_exact_scope() {
+        let book = AliasBook::parse(&RULE.replace("asd", "fgh")).unwrap();
+        for (session, id) in [(4, 47), (5, 21)] {
+            let snap = snapshot(session, &[(id, false)]);
+            let observations = [Observation {
+                target_id: id,
+                selector: ObservedSelector::AppOwnedRoute(SAVE),
+                explicitly_unprotected: true,
+            }];
+            let allow = scope("lab", "v2.1");
+            let survey = Survey {
+                scope: &allow,
+                snapshot: &snap,
+                observations: &observations,
+                complete: true,
+            };
+            assert_eq!(
+                book.suggest(stamp(&snap), &survey).unwrap().labels,
+                [(id, "fgh")]
+            );
+            for denied in [
+                scope("other", "v2.1"),
+                scope("lab", "v2.2"),
+                AppScope::new("org.example.other", "lab", "v2.1").unwrap(),
+            ] {
+                let survey = Survey {
+                    scope: &denied,
+                    snapshot: &snap,
+                    observations: &observations,
+                    complete: true,
+                };
+                assert!(
+                    book.suggest(stamp(&snap), &survey)
+                        .unwrap()
+                        .labels
+                        .is_empty()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn refuses_stale_truncated_duplicate_and_dynamic_only_inputs() {
+        let book = AliasBook::parse(RULE).unwrap();
+        let allow = scope("lab", "v2.1");
+        let snap = snapshot(4, &[(47, false), (48, true)]);
+        let routes = [
+            Observation {
+                target_id: 47,
+                selector: ObservedSelector::AppOwnedRoute(SAVE),
+                explicitly_unprotected: true,
+            },
+            Observation {
+                target_id: 48,
+                selector: ObservedSelector::AppOwnedRoute(SAVE),
+                explicitly_unprotected: true,
+            },
+        ];
+        let mut survey = Survey {
+            scope: &allow,
+            snapshot: &snap,
+            observations: &routes,
+            complete: true,
+        };
+        let result = book.suggest(stamp(&snap), &survey).unwrap();
+        assert!(result.labels.is_empty());
+        assert_eq!(
+            result.ambiguous_rules, 1,
+            "a protected duplicate does not make a route unique"
+        );
+        assert_eq!(
+            book.suggest(
+                FreshGeneration {
+                    generation: 3,
+                    ..stamp(&snap)
+                },
+                &survey
+            )
+            .err(),
+            Some(EvidenceError::Stale)
+        );
+        survey.complete = false;
+        assert_eq!(
+            book.suggest(stamp(&snap), &survey).err(),
+            Some(EvidenceError::Incomplete)
+        );
+        survey.complete = true;
+        let dynamic = [
+            Observation {
+                target_id: 47,
+                selector: ObservedSelector::SessionLocalOnly,
+                explicitly_unprotected: true,
+            },
+            Observation {
+                target_id: 48,
+                selector: ObservedSelector::Missing,
+                explicitly_unprotected: true,
+            },
+        ];
+        survey.observations = &dynamic;
+        assert!(
+            book.suggest(stamp(&snap), &survey)
+                .unwrap()
+                .labels
+                .is_empty()
+        );
+        let malformed = [
+            Observation {
+                target_id: 47,
+                selector: ObservedSelector::AppOwnedRoute(SAVE),
+                explicitly_unprotected: true,
+            },
+            Observation {
+                target_id: 47,
+                selector: ObservedSelector::Missing,
+                explicitly_unprotected: true,
+            },
+        ];
+        survey.observations = &malformed;
+        assert_eq!(
+            book.suggest(stamp(&snap), &survey).err(),
+            Some(EvidenceError::InvalidRows)
+        );
+    }
+
+    #[test]
+    fn unique_protected_target_or_truncated_snapshot_never_suggests_alias() {
+        let book = AliasBook::parse(RULE).unwrap();
+        let scope = scope("lab", "v2.1");
+        let observations = [Observation {
+            target_id: 47,
+            selector: ObservedSelector::AppOwnedRoute(SAVE),
+            explicitly_unprotected: true,
+        }];
+        let protected = snapshot(4, &[(47, true)]);
+        let exposed = Survey {
+            scope: &scope,
+            snapshot: &protected,
+            observations: &observations,
+            complete: true,
+        };
+        assert!(
+            book.suggest(stamp(&protected), &exposed)
+                .unwrap()
+                .labels
+                .is_empty()
+        );
+        let unknown_status = snapshot(5, &[(47, false)]);
+        let unconfirmed = [Observation {
+            target_id: 47,
+            selector: ObservedSelector::AppOwnedRoute(SAVE),
+            explicitly_unprotected: false,
+        }];
+        let insufficient = Survey {
+            scope: &scope,
+            snapshot: &unknown_status,
+            observations: &unconfirmed,
+            complete: true,
+        };
+        assert!(
+            book.suggest(stamp(&unknown_status), &insufficient)
+                .unwrap()
+                .labels
+                .is_empty()
+        );
+        let truncated = snapshot(5, &[(47, false)]).with_truncated(true);
+        let claimed_complete = Survey {
+            scope: &scope,
+            snapshot: &truncated,
+            observations: &observations,
+            complete: true,
+        };
+        assert_eq!(
+            book.suggest(stamp(&truncated), &claimed_complete).err(),
+            Some(EvidenceError::Incomplete)
+        );
+    }
+
+    #[test]
+    fn parser_refuses_persisted_dynamic_fields_and_same_scope_prefix_conflicts() {
+        assert_eq!(
+            AliasBook::parse(&(RULE.to_owned() + "runtime_id = 17\n")).err(),
+            Some(DraftError::BadFormat)
+        );
+        assert_eq!(
+            AliasBook::parse(&RULE.replace("PreferencesWindow", "9421335")).err(),
+            Some(DraftError::InvalidSelector)
+        );
+        let tail = RULE.split_once("[[labels]]").unwrap().1;
+        let collision = format!(
+            "{RULE}[[labels]]{}",
+            tail.replace("SaveButton", "OpenButton")
+                .replace("asd", "as")
+        );
+        assert_eq!(
+            AliasBook::parse(&collision).err(),
+            Some(DraftError::LabelConflict)
+        );
+        let independent = collision.replacen("profile = \"lab\"", "profile = \"other\"", 1);
+        assert_eq!(AliasBook::parse(&independent).unwrap().rule_count(), 2);
+    }
+}
