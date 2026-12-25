@@ -42,6 +42,7 @@ pub mod daemon_scope;
 pub mod fixture_validation;
 mod foreground;
 mod integrity;
+mod keyboard_layout;
 mod occlusion;
 mod saved_labels;
 pub mod transport;

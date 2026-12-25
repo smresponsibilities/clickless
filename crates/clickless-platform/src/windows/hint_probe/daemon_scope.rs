@@ -1,6 +1,9 @@
 //! Daemon-owned foreground evidence. Worker and daemon revisions are
 //! process-local counters, never interchangeable.
-use super::{DpiContext, WindowIdentity, foreground, integrity, occlusion, window_bounds};
+use super::{
+    DpiContext, WindowIdentity, foreground, integrity, keyboard_layout::HintKeyboardLayout,
+    occlusion, window_bounds,
+};
 use crate::display::{Display, displays};
 use ::windows::Win32::Foundation::HWND;
 use ::windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
@@ -14,7 +17,6 @@ use windows_sys::Win32::System::StationsAndDesktops::{
     GetThreadDesktop, GetUserObjectInformationW, UOI_IO,
 };
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GetAncestor, IsIconic, IsWindowVisible, WindowFromPoint,
 };
@@ -29,7 +31,7 @@ pub struct DaemonScope {
     hwnd: usize,
     identity: WindowIdentity,
     local_revision: u64,
-    keyboard_layout: usize,
+    keyboard_layout: HintKeyboardLayout,
     bounds: Rect,
     displays: Vec<Display>,
 }
@@ -87,10 +89,8 @@ impl DaemonWatch {
             return Err("Foreground window unavailable".into());
         }
         let identity = WindowIdentity::capture(window)?;
-        let keyboard_layout = unsafe { GetKeyboardLayout(identity.thread) } as usize;
-        if keyboard_layout == 0 || keyboard_layout & 0x3ff != 9 {
-            return Err("Semantic hints currently require an English keyboard layout".into());
-        }
+        let keyboard_layout = HintKeyboardLayout::capture(identity.thread)
+            .ok_or("Semantic hints need the unmodified letters asdfghjkl in this layout")?;
         if !input_desktop(unsafe { GetCurrentThreadId() }) || !input_desktop(identity.thread) {
             return Err("Input desktop changed or unavailable".into());
         }
@@ -103,6 +103,7 @@ impl DaemonWatch {
             || self.watch.revision()? != local_revision
             || unsafe { GetForegroundWindow() } != window
             || WindowIdentity::capture(window)? != identity
+            || !keyboard_layout.matches_thread(identity.thread)
         {
             return Err("Foreground scope changed".into());
         }
@@ -209,6 +210,23 @@ impl DaemonScope {
         }
     }
 
+    /// Check only the already witnessed thread's layout on key down. No
+    /// translation, provider queries or input queue attachment in the hook.
+    pub fn input_layout_current(&self) -> bool {
+        self.keyboard_layout.matches_thread(self.identity.thread)
+    }
+
+    pub fn search_character(&self, vk: u8) -> Result<Option<char>, String> {
+        if !self.input_layout_current() {
+            return Err("Semantic input layout changed".into());
+        }
+        let translated = self.keyboard_layout.query_character(vk);
+        if !self.input_layout_current() {
+            return Err("Semantic input layout changed".into());
+        }
+        Ok(translated)
+    }
+
     pub fn monitor_rects(&self) -> Vec<Rect> {
         self.displays.iter().map(|display| display.rect).collect()
     }
@@ -236,7 +254,7 @@ mod tests {
                 root: 100,
             },
             local_revision: 99,
-            keyboard_layout: 0x409,
+            keyboard_layout: HintKeyboardLayout::synthetic(0x409),
             bounds: Rect::new(0, 0, 100, 100),
             displays: vec![],
         };

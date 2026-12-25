@@ -14,6 +14,15 @@ public sealed class SemanticFixtureHost : IDisposable {
     [DllImport("user32.dll", SetLastError=true)] private static extern bool GetClientRect(IntPtr hwnd, out RECT rect);
     [DllImport("user32.dll", SetLastError=true)] private static extern bool ClientToScreen(IntPtr hwnd, ref POINT point);
 
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern IntPtr GetKeyboardLayout(uint thread);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    private static extern IntPtr LoadKeyboardLayout(string language, uint flags);
+    [DllImport("user32.dll", SetLastError=true)]
+    private static extern IntPtr ActivateKeyboardLayout(IntPtr layout, uint flags);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    private static extern uint MapVirtualKeyEx(uint key, uint type, IntPtr layout);
+
     private readonly Thread thread;
     private readonly ManualResetEventSlim ready = new ManualResetEventSlim(false);
     private Form form;
@@ -77,6 +86,38 @@ public sealed class SemanticFixtureHost : IDisposable {
     public int F12DownCount { get { return Volatile.Read(ref f12Down); } }
     public int F12UpCount { get { return Volatile.Read(ref f12Up); } }
     public void Activate() { OnUi(delegate { form.Activate(); }); }
+    public IntPtr KeyboardLayout {
+        get {
+            IntPtr current = IntPtr.Zero;
+            OnUi(delegate { current = GetKeyboardLayout(0); });
+            return current;
+        }
+    }
+
+    // This fixture is gated to an isolated GitHub Actions desktop; never
+    // load or activate a layout for any other window/process.
+    public IntPtr LoadFixtureLayout(string language) {
+        IntPtr layout = IntPtr.Zero;
+        OnUi(delegate {
+            if (GetForegroundWindow() != handle) throw new InvalidOperationException("Not fixture foreground");
+            layout = LoadKeyboardLayout(language, 0);
+            if (layout == IntPtr.Zero) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        });
+        return layout;
+    }
+    public void SetFixtureLayout(IntPtr layout) {
+        OnUi(delegate {
+            if (GetForegroundWindow() != handle) throw new InvalidOperationException("Not fixture foreground");
+            if (ActivateKeyboardLayout(layout, 0) == IntPtr.Zero || GetKeyboardLayout(0) != layout)
+                throw new InvalidOperationException("Fixture layout did not activate");
+        });
+    }
+    public static int FixtureDeadKey(IntPtr layout) {
+        foreach (uint vk in new uint[] {0xba, 0xbb, 0xbc, 0xbd, 0xbe, 0xbf, 0xc0, 0xdb, 0xdc, 0xdd, 0xde, 0xdf, 0xe2})
+            if ((MapVirtualKeyEx(vk, 2, layout) & 0x80000000u) != 0) return (int)vk;
+        throw new InvalidOperationException("Fixture layout has no expected OEM dead key");
+    }
+
     public Size ClientSize {
         get {
             RECT rect;

@@ -249,6 +249,7 @@ pub enum SearchPanel {
     Edit,
     NoMatches,
     Pending,
+    UnsupportedKey,
 }
 
 const QUERY_PREVIEW_WIDTH: usize = 43;
@@ -380,7 +381,9 @@ pub fn search_edit_frame(
     if panel == SearchPanel::Pending {
         return search_rows(monitors, "searching / esc", None);
     }
-    let title = if panel == SearchPanel::NoMatches {
+    let title = if panel == SearchPanel::UnsupportedKey {
+        "no direct letter / f3 unicode"
+    } else if panel == SearchPanel::NoMatches {
         "no matches"
     } else {
         "search / left right home end del"
@@ -446,6 +449,35 @@ pub fn status_frame(
 mod tests {
     use super::*;
     use crate::hints::{HintSession, Target};
+
+    #[test]
+    fn unsupported_native_key_keeps_the_draft_visible_and_has_no_selectable_target() {
+        let mut draft = QueryDraft::default();
+        assert!(draft.insert('é'));
+        let frame = search_edit_frame(
+            &[Rect::new(0, 0, 320, 240)],
+            &draft,
+            SearchPanel::UnsupportedKey,
+        )
+        .unwrap();
+        assert!(
+            frame
+                .frame()
+                .cells
+                .iter()
+                .any(|cell| cell.label.contains("f3 unicode"))
+        );
+        assert!(
+            frame
+                .frame()
+                .cells
+                .iter()
+                .any(|cell| cell.label.contains("u+00e9"))
+        );
+        assert!(frame.direct.is_empty());
+        assert!(frame.focused_target().is_none());
+        assert_eq!(draft.as_str(), "é");
+    }
 
     #[test]
     fn search_panels_have_no_targets_and_fit_small_negative_origin_monitor() {

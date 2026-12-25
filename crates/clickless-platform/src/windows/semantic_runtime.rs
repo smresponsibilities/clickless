@@ -76,7 +76,7 @@ enum Intent {
     ToggleFocus,
     StartSearch,
     OpenSavedLabels,
-    QueryChar(char),
+    QueryKey(u8),
     EditQuery(QueryEdit),
     UnicodeEntry,
     EraseWord,
@@ -93,6 +93,24 @@ fn label(vk: u32) -> Option<char> {
     }
     let key = char::from_u32(vk)?.to_ascii_lowercase();
     "asdfghjkl".contains(key).then_some(key)
+}
+
+fn query_virtual_key(vk: u32) -> Option<u8> {
+    match vk {
+        0x20 | 0x30..=0x39 | 0x41..=0x5a | 0x60..=0x69 | 0xba..=0xc0 | 0xdb..=0xdf | 0xe2 => {
+            Some(vk as u8)
+        }
+        _ => None,
+    }
+}
+
+fn hex_virtual_key(vk: u8) -> char {
+    match vk {
+        b'0'..=b'9' => char::from(vk),
+        0x60..=0x69 => char::from(vk - 0x60 + b'0'),
+        b'A'..=b'F' => char::from(vk.to_ascii_lowercase()),
+        _ => '!', // Invalid in UnicodeEntry; cannot submit an action.
+    }
 }
 
 struct HookKey {
@@ -159,7 +177,7 @@ impl Capture {
                 && self.queue.iter().all(|intent| {
                     matches!(
                         intent,
-                        Intent::QueryChar(_)
+                        Intent::QueryKey(_)
                             | Intent::EditQuery(_)
                             | Intent::Backspace
                             | Intent::EraseWord
@@ -212,13 +230,10 @@ impl Capture {
             && key.vk == self.activation
             && self.owners.is_empty()
             && !modifiers_held;
-        let query_char = if self.query_mode {
-            match key.vk {
-                0x41..=0x5a | 0x30..=0x39 | 0x20 => {
-                    char::from_u32(key.vk).map(|c| c.to_ascii_lowercase())
-                }
-                _ => None,
-            }
+        // Only collect an owned virtual key. Text translation runs off
+        // the hook, under the same visible draft and foreground scope.
+        let query_key = if self.query_mode {
+            query_virtual_key(key.vk)
         } else {
             None
         };
@@ -274,7 +289,7 @@ impl Capture {
                 || edit_query.is_some()
                 || (self.query_mode && matches!(key.vk, UNICODE | ERASE_WORD))
                 || if self.query_mode {
-                    query_char.is_some()
+                    query_key.is_some()
                 } else {
                     label(key.vk).is_some()
                 });
@@ -335,8 +350,8 @@ impl Capture {
                 }
             } else if let Some(edit) = edit_query {
                 Intent::EditQuery(edit)
-            } else if let Some(ch) = query_char {
-                Intent::QueryChar(ch)
+            } else if let Some(vk) = query_key {
+                Intent::QueryKey(vk)
             } else if let Some(letter) = label(key.vk) {
                 Intent::Letter(letter)
             } else {
@@ -663,6 +678,13 @@ impl Runtime {
                         as usize
                         == hwnd
             });
+        let allowed = allowed
+            && !(down
+                && self.capture.active
+                && self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| !session.local.input_layout_current()));
         let was_active = self.capture.active;
         let hook_key = HookKey {
             id: PhysicalKeyId::from_windows(scan, key.flags & 1 != 0, key.vkCode),
@@ -1239,11 +1261,11 @@ impl Runtime {
                     // The hex editor is not the name editor: F2 clears
                     // only hex input and can never change the query or submit.
                     Intent::EraseWord => session.unicode_entry = Some(UnicodeEntry::default()),
-                    Intent::QueryChar(ch) => session
+                    Intent::QueryKey(vk) => session
                         .unicode_entry
                         .as_mut()
                         .ok_or("Unicode editor unavailable")?
-                        .push(ch),
+                        .push(hex_virtual_key(vk)),
                     Intent::Backspace => session
                         .unicode_entry
                         .as_mut()
@@ -1270,9 +1292,14 @@ impl Runtime {
                 self.show(&frame)?;
                 return Ok(());
             }
+            let mut panel = SearchPanel::Edit;
             match intent {
-                Intent::QueryChar(ch) => {
-                    query.insert(ch);
+                Intent::QueryKey(vk) => {
+                    if let Some(ch) = session.local.search_character(vk)? {
+                        query.insert(ch);
+                    } else {
+                        panel = SearchPanel::UnsupportedKey;
+                    }
                 }
                 Intent::EditQuery(edit) => query.edit(edit),
                 Intent::EraseWord => query.erase_word(),
@@ -1320,8 +1347,7 @@ impl Runtime {
                 }
                 _ => return Err("Unexpected semantic search intent".into()),
             }
-            let frame =
-                search_edit_frame(&session.local.monitor_rects(), query, SearchPanel::Edit)?;
+            let frame = search_edit_frame(&session.local.monitor_rects(), query, panel)?;
             self.show(&frame)?;
             return Ok(());
         }
@@ -1373,7 +1399,7 @@ impl Runtime {
             }
             Intent::StartSearch
             | Intent::OpenSavedLabels
-            | Intent::QueryChar(_)
+            | Intent::QueryKey(_)
             | Intent::EditQuery(_)
             | Intent::UnicodeEntry
             | Intent::SubmitSearch
@@ -2011,6 +2037,34 @@ mod tests {
     }
 
     #[test]
+    fn native_oem_query_keys_are_owned_only_by_a_live_editor() {
+        const OEM: u32 = 0xba;
+        for (inside, ready) in [(false, true), (true, false), (true, true)] {
+            let mut capture = Capture::new(ACTIVATION);
+            capture.active = true;
+            capture.query_mode = inside;
+            capture.ready = ready;
+            let expected = inside.then_some(true);
+            assert_eq!(
+                capture.key(key(OEM, true, false), true, false, false),
+                expected
+            );
+            let intent = (inside && ready).then_some(Intent::QueryKey(OEM as u8));
+            assert_eq!(capture.queue.pop_front(), intent);
+            assert_eq!(
+                capture.key(key(OEM, false, false), true, false, false),
+                expected
+            );
+        }
+        assert_eq!(hex_virtual_key(0x62), '2');
+        assert_eq!(hex_virtual_key(b'F'), 'f');
+        assert!(!hex_virtual_key(OEM as u8).is_ascii_hexdigit());
+        assert_eq!(query_virtual_key(ENTER), None);
+        assert_eq!(query_virtual_key(0xe7), None); // VK_PACKET
+        assert_eq!(query_virtual_key(0xe5), None); // VK_PROCESSKEY
+    }
+
+    #[test]
     fn saved_board_key_needs_an_acknowledged_normal_hint_frame() {
         let key = HookKey {
             id: PhysicalKeyId::from_windows(0x57, false, SAVED),
@@ -2491,10 +2545,10 @@ mod tests {
         assert_eq!(
             capture.queue.iter().copied().collect::<Vec<_>>(),
             [
-                Intent::QueryChar('s'),
+                Intent::QueryKey(b'S'),
                 Intent::Backspace,
                 Intent::EraseWord,
-                Intent::QueryChar('t')
+                Intent::QueryKey(b'T')
             ]
         );
 
@@ -2538,7 +2592,7 @@ mod tests {
         capture.active = true;
         capture.ready = true;
         capture.query_mode = true;
-        capture.queue.push_back(Intent::QueryChar('t'));
+        capture.queue.push_back(Intent::QueryKey(b'T'));
         for intent in [
             Intent::ToggleClick(Button::Left),
             Intent::StartSearch,
@@ -2620,7 +2674,7 @@ mod tests {
             Some(true)
         );
         capture.key(key(0x5a, false, false), true, false, false);
-        assert_eq!(capture.queue.pop_front(), Some(Intent::QueryChar('z')));
+        assert_eq!(capture.queue.pop_front(), Some(Intent::QueryKey(b'Z')));
         capture.query_mode = false;
         capture.scroll_mode = true;
         assert_eq!(

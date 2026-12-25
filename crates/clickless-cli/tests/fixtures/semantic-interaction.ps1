@@ -626,6 +626,57 @@ label = "g"
         [SemanticOracle]::Key($form.Handle, 0x37, $nonce)
         Until 'ordinary OS key typed into the field after focus' 1500 { $field.Text -eq '7' }
         Save-Fixture 'parity-focus-and-type.png'
+        $originalLayout = $form.KeyboardLayout
+        $fixturePointer = [SemanticOracle]::Cursor()
+        $fixtureClicks = $form.ClickCount
+        try {
+            Assert-Foreground
+            $french = $form.LoadFixtureLayout('0000040C')
+            if ($french -eq $originalLayout) { throw 'French controls must run against a different starting layout' }
+            $form.SetFixtureLayout($french)
+            $deadKey = [SemanticFixtureHost]::FixtureDeadKey($french)
+            [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+            Until 'French layout admits visible hints with Latin key evidence' 2000 { Has-Label }
+            [SemanticOracle]::Key($form.Handle, 0x76, $nonce)
+            Pump 100
+            [SemanticOracle]::Key($form.Handle, [byte]$deadKey, $nonce)
+            Pump 100
+            # On AZERTY this unmodified virtual digit key is é, not 2. The
+            # matched target excludes the Cyrillic lookalike, and the dead
+            # key must not close, submit, alter the app, or compose text.
+            [SemanticOracle]::Key($form.Handle, 0x32, $nonce)
+            Pump 100
+            if ($field.Text -ne '7' -or $form.ClickCount -ne $fixtureClicks) {
+                throw 'Locale query input reached the foreground app or clicked'
+            }
+            [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
+            Until 'French direct accent yields only the expected native target' 2000 {
+                if (-not (Has-Label)) { return $false }
+                $image = Capture-Fixture
+                try { return ((Test-BadgePanel $image $button) -and -not (Test-BadgePanel $image $other)) }
+                finally { $image.Dispose() }
+            }
+            Save-Fixture 'parity-french-direct-accent.png'
+            [SemanticOracle]::Key($form.Handle, 0x09, $nonce)
+            Until 'localized result explicitly highlighted' 1500 { (Get-FocusedButton) -eq 'target' }
+            # Keep the exact foreground window, but invalidate its layout
+            # before the selected result can dispatch.
+            $form.SetFixtureLayout($originalLayout)
+            [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
+            Pump 120
+            Assert-Foreground
+            if (Has-Label) { throw 'A previously presented result survived changed layout' }
+            $observed = [SemanticOracle]::Cursor()
+            if ($observed.X -ne $fixturePointer.X -or $observed.Y -ne $fixturePointer.Y -or
+                $form.ClickCount -ne $fixtureClicks) {
+                throw 'A stale localized result moved or clicked after layout changed'
+            }
+        } finally {
+            if ($form.KeyboardLayout -ne $originalLayout) {
+                Assert-Foreground
+                $form.SetFixtureLayout($originalLayout)
+            }
+        }
         @{
             focus_armed_without_output = $true
             exact_focus_without_move_or_click = $true
@@ -640,6 +691,8 @@ label = "g"
             search_filtered_native_name = $true
             ordered_word_search_corrected_with_f2 = $true
             corrected_middle_with_caret_without_dispatch = $true
+            french_direct_accent_after_rejected_dead_key = $true
+            layout_change_before_selection_caused_zero_output = $true
             initials_filtered_without_moving_or_clicking = $true
             ranked_focus_cycled_with_no_cursor_or_click = $true
             query_editor_cleared_result_focus = $true
