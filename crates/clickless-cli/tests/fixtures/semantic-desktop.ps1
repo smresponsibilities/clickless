@@ -68,7 +68,9 @@ if ($Mode -eq 'native-scroll') {
     $outerBody = New-Object Windows.Controls.StackPanel
     $inner = New-ScrollRegion 'Inner fixture' 240 150
     $inner.HorizontalAlignment = 'Left'
-    $inner.Margin = New-Object Windows.Thickness(12,20,0,0)
+    # Leave a full badge-height gap from the outer region in the
+    # independent pixel oracle even at the desktop's default DPI.
+    $inner.Margin = New-Object Windows.Thickness(12,65,0,0)
     $innerContent = New-Object Windows.Controls.StackPanel
     foreach ($i in 1..24) {
         $text = New-Object Windows.Controls.TextBlock
@@ -92,10 +94,22 @@ if ($Mode -eq 'native-scroll') {
     [Windows.Controls.Canvas]::SetTop($sibling, 30)
     [void]$layout.Children.Add($outer)
     [void]$layout.Children.Add($sibling)
+    # A non-scroll control allows the real runtime to enter its initial
+    # Move hints before F6. It has no effect on the nested-scroll oracle.
+    $starter = New-Object Windows.Controls.Button
+    $starter.Content = 'Scroll fixture starter'
+    $starter.Width = 160
+    $starter.Height = 28
+    $script:scrollStarterClicks = 0
+    $starter.Add_Click({ $script:scrollStarterClicks++ })
+    [Windows.Controls.Canvas]::SetLeft($starter, 20)
+    [Windows.Controls.Canvas]::SetTop($starter, 335)
+    [void]$layout.Children.Add($starter)
     $timer = New-Object Windows.Threading.DispatcherTimer
     $timer.Interval = [TimeSpan]::FromMilliseconds(100)
     $end = [DateTime]::UtcNow.AddSeconds(45)
     $oraclePath = Join-Path $Directory 'scroll-oracle'
+    $starterOracle = Join-Path $Directory 'scroll-starter-oracle'
     $timer.Add_Tick({
         if ((Test-Path -LiteralPath $stop) -or [DateTime]::UtcNow -ge $end) {
             $timer.Stop()
@@ -116,6 +130,9 @@ if ($Mode -eq 'native-scroll') {
             [int]$inner.ViewportHeight)
         [IO.File]::WriteAllText($oraclePath + '.tmp', ($values -join ' '))
         Move-Item -LiteralPath ($oraclePath + '.tmp') -Destination $oraclePath -Force
+        $p = $starter.PointToScreen([Windows.Point]::new(0,0))
+        [IO.File]::WriteAllText($starterOracle + '.tmp', (@([int]$p.X, [int]$p.Y, $script:scrollStarterClicks) -join ' '))
+        Move-Item -LiteralPath ($starterOracle + '.tmp') -Destination $starterOracle -Force
     })
     $timer.Start()
     try { [void]$window.ShowDialog() } finally { $timer.Stop() }

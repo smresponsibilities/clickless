@@ -453,6 +453,31 @@ mod tests {
     }
 
     #[test]
+    fn continuing_a_session_never_recovers_or_replays_a_consumed_label() {
+        let mut control = Controller::default();
+        let first = select(&mut control, 0);
+        assert_eq!(
+            control.take_verified(first, SCOPE, 3, Some(first)),
+            Some(first)
+        );
+        let fresh = control.begin(SCOPE, 4, 10, 100).unwrap();
+        assert_eq!(control.press('a', SCOPE, 5), Outcome::Closed);
+        assert!(control.selection().is_none());
+        control
+            .accept(fresh, SCOPE, 6, snapshot(fresh, SCOPE))
+            .unwrap();
+        assert!(matches!(
+            control.press('a', SCOPE, 7),
+            Outcome::Selected { .. }
+        ));
+        let current = control.selection().unwrap();
+        assert_ne!(current.generation, first.generation);
+        assert_eq!(current.candidate, first.candidate);
+        assert_eq!(control.take_verified(current, SCOPE, 8, Some(first)), None);
+        assert!(control.selection().is_none());
+    }
+
+    #[test]
     fn late_scan_does_not_replace_new_generation() {
         let mut c = Controller::default();
         let old = c.begin(SCOPE, 0, 10, 100).unwrap();

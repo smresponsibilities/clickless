@@ -137,6 +137,8 @@ jobs:
         run: |
           cargo test -p clickless --no-default-features --features semantic-hints,test-fixture-target --locked --test semantic_worker native_nested_scroll_changes_only_selected_region -- --exact --ignored --show-output
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          powershell.exe -NoProfile -STA -File "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-scroll-chain.ps1" -Executable "$env:GITHUB_WORKSPACE\target\debug\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Edge semantic hook interaction oracle
         if: ${{ !cancelled() && steps.semantic_fixture_build.outcome == 'success' }}

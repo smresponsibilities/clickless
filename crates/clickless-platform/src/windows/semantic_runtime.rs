@@ -49,6 +49,16 @@ const SEARCH: u32 = 0x76; // F7, only while semantic labels are active.
 const QUEUE_CAP: usize = 16;
 const IPC_BUDGET: Duration = Duration::from_millis(500);
 const SESSION_BUDGET: Duration = Duration::from_secs(20);
+const MAX_SCROLL_STEPS: u8 = 12;
+
+fn scroll_followup_deadline(now: Instant, session_end: Instant, completed: u8) -> Option<Instant> {
+    // Do not create a sub-budget shorter than one normal discovery or
+    // extend the original session. At the cap, close without a queued repeat.
+    (completed < MAX_SCROLL_STEPS)
+        .then(|| now.checked_add(IPC_BUDGET))
+        .flatten()
+        .filter(|&until| until <= session_end)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Intent {
@@ -525,6 +535,7 @@ struct Session {
     search_until: Option<Instant>,
     scroll_mode: bool,
     scroll_direction: Option<ScrollDirection>,
+    completed_scroll_steps: u8,
 }
 
 pub(super) struct Runtime {
@@ -841,8 +852,13 @@ impl Runtime {
                             until,
                         } => {
                             let result = worker.scroll(token, direction, until);
-                            let _ = reply_tx.send(Reply::Scrolled(result));
-                            break;
+                            let failed = result.is_err();
+                            if reply_tx.send(Reply::Scrolled(result)).is_err() || failed {
+                                break;
+                            }
+                            // Retain the authenticated channel, not the
+                            // consumed native generation. Its only next
+                            // action can follow an explicit fresh scan.
                         }
                         Command::Search {
                             generation,
@@ -959,6 +975,7 @@ impl Runtime {
             search_until: None,
             scroll_mode: false,
             scroll_direction: None,
+            completed_scroll_steps: 0,
         });
         sent.map_err(|_| "Semantic discovery unavailable".to_string())?;
         #[cfg(feature = "test-fixture-target")]
@@ -976,14 +993,23 @@ impl Runtime {
         let monitors: Vec<_> = snapshot.monitors().iter().map(|m| m.bounds).collect();
         let session = self.session.as_ref().ok_or("No semantic session")?;
         let mut frame = if session.scroll_mode {
+            let direction = session.scroll_direction.map_or(
+                "arrows pgup pgdn home end / f4 f5 half",
+                ScrollDirection::status,
+            );
+            let status = format!(
+                "{}{direction}",
+                if snapshot.truncated() {
+                    "partial / "
+                } else {
+                    ""
+                }
+            );
             semantic_frame_with_status(
                 self.controller.visible(),
                 &monitors,
                 snapshot.truncated(),
-                Some(session.scroll_direction.map_or(
-                    "scroll arrows pgup pgdn home end / f4 f5 half",
-                    ScrollDirection::status,
-                )),
+                Some(&status),
             )?
         } else {
             let text = session.action.banner(
@@ -1492,7 +1518,20 @@ impl Runtime {
                     )
                     .map_err(|_| "Semantic discovery expired or stale")?;
                 session.scope = Some(scope);
-                self.redraw()
+                #[cfg(feature = "test-fixture-target")]
+                let scroll_step = session
+                    .scroll_mode
+                    .then_some(session.completed_scroll_steps);
+                self.redraw()?;
+                #[cfg(feature = "test-fixture-target")]
+                if self.fixture_input.is_some()
+                    && let Some(step) = scroll_step
+                {
+                    crate::gui_error::log_event(&format!(
+                        "semantic fixture: new scroll labels presented step={step}"
+                    ));
+                }
+                Ok(())
             }
             Reply::Searched(_) => unreachable!(),
             Reply::Scrolled(result) => {
@@ -1508,10 +1547,48 @@ impl Runtime {
                 self.controller
                     .take_verified(requested, scope, millis(clock), Some(observed))
                     .ok_or("Native scroll receipt did not match")?;
-                // The provider has already accepted the one explicit scroll.
-                // Do not move/click, retry, or infer that late cancellation
-                // can undo a remote action.
-                self.stop();
+                // This one native operation is already complete. Preserve
+                // the explicit direction, never its label, point or token.
+                // Arrows may still change direction before a fresh label.
+                session.completed_scroll_steps = session.completed_scroll_steps.saturating_add(1);
+                let now = Instant::now();
+                let Some(until) =
+                    scroll_followup_deadline(now, session.expires, session.completed_scroll_steps)
+                else {
+                    self.stop();
+                    return Ok(());
+                };
+                self.watch.still_current(&session.local)?;
+                let request = self
+                    .controller
+                    .begin(
+                        session.local.controller_scope(self.epoch),
+                        millis(clock),
+                        500,
+                        10_000,
+                    )
+                    .map_err(|_| "Cannot begin scroll generation")?;
+                session.request = request;
+                session.scope = None;
+                session.verify_until = None;
+                session.discovery_until = until;
+                let frame = status_frame(&session.local.monitor_rects(), SemanticStatus::Scanning)?;
+                self.show(&frame)?;
+                let session = self.session.as_ref().ok_or("No semantic session")?;
+                if !self.capture.active
+                    || self.capture.cancelled
+                    || !self.capture.queue.is_empty()
+                    || Instant::now() >= until
+                {
+                    return Err("Scroll continuation interrupted".into());
+                }
+                session
+                    .commands
+                    .try_send(Command::DiscoverScroll {
+                        generation: request.generation(),
+                        until,
+                    })
+                    .map_err(|_| "Semantic scroll discovery unavailable".to_string())?;
                 Ok(())
             }
             Reply::Focused(result) => {
@@ -1848,6 +1925,30 @@ mod tests {
         ] {
             assert!(!changed.permits(ReplyPhase::Discovery, now));
         }
+    }
+
+    #[test]
+    fn scroll_followup_never_extends_the_session_or_exceeds_its_action_cap() {
+        let now = Instant::now();
+        let end = now + SESSION_BUDGET;
+        assert_eq!(
+            scroll_followup_deadline(now, end, 1),
+            Some(now + IPC_BUDGET)
+        );
+        assert_eq!(
+            scroll_followup_deadline(now, end, MAX_SCROLL_STEPS - 1),
+            Some(now + IPC_BUDGET)
+        );
+        assert_eq!(scroll_followup_deadline(now, end, MAX_SCROLL_STEPS), None);
+        assert_eq!(
+            scroll_followup_deadline(end - IPC_BUDGET, end, 1),
+            Some(end)
+        );
+        assert_eq!(
+            scroll_followup_deadline(end - Duration::from_millis(499), end, 1),
+            None
+        );
+        assert_eq!(scroll_followup_deadline(end, end, 1), None);
     }
 
     #[test]

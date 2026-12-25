@@ -135,7 +135,7 @@ Owner role: Provider/QA engineer. 19 cases.
 | D-14 | In-flight timeout | Provider accepts then stalls | Uncertain; never retry |
 | D-15 | Read-only fixture | Try Scroll on read-only worker | Rejected |
 | D-16 | Replay | Reuse consumed scroll token | Rejected |
-| D-17 | Continuous | Future sequence of explicit commands | Fresh permit each; bounded queue |
+| D-17 | Repeated commands in one Scroll session | Choose a region, wait for new painted labels, then choose again | One native step per selection; no held-key repeat, stale token, pointer output or after-Escape scroll |
 | D-18 | Reflow | Region changes after action | Reverify or cancel |
 | D-19 | Browser split pane | Edge actual DOM counters | Only selected pane scrolls |
 

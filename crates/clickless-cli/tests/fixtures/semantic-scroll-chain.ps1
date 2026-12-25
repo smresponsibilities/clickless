@@ -1,0 +1,196 @@
+param(
+    [Parameter(Mandatory=$true)][string]$Executable,
+    [Parameter(Mandatory=$true)][string]$Evidence
+)
+$ErrorActionPreference = 'Stop'
+if ($env:GITHUB_ACTIONS -ne 'true') { throw 'Scroll chain requires an isolated CI desktop' }
+Add-Type -AssemblyName System.Drawing
+. (Join-Path $PSScriptRoot 'semantic-oracle-win32.ps1')
+$oldDpi = [SemanticOracle]::SetThreadDpiAwarenessContext([IntPtr](-4))
+if ($oldDpi -eq [IntPtr]::Zero) { throw 'Cannot establish physical-pixel fixture DPI' }
+$directory = Join-Path $env:RUNNER_TEMP ('clickless-scroll-chain-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $directory, $Evidence -Force | Out-Null
+$fixture = $null
+$daemon = $null
+$hwnd = [IntPtr]::Zero
+$savedCursor = [SemanticOracle]::Cursor()
+$nonce = [uint32](Get-Random -Minimum 1000000 -Maximum 2000000000)
+$savedEnv = @{}
+foreach ($name in @('CLICKLESS_SEMANTIC_HOTKEY','CLICKLESS_SEMANTIC_TEST_INPUT','LOCALAPPDATA','CLICKLESS_NO_DIALOG')) {
+    $savedEnv[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+}
+function Wait-For([string]$description, [int]$milliseconds, [scriptblock]$test) {
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        if (& $test) { return }
+        if ($fixture -and $fixture.HasExited) { throw "Fixture exited before $description" }
+        if ($daemon -and $daemon.HasExited) { throw "Daemon exited before $description" }
+        Start-Sleep -Milliseconds 25
+    } while ($watch.ElapsedMilliseconds -lt $milliseconds)
+    throw "Timed out: $description"
+}
+function Read-Numbers([string]$name, [int]$count) {
+    $file = Join-Path $directory $name
+    if (-not (Test-Path -LiteralPath $file)) { return }
+    try {
+        $parts = (Get-Content -LiteralPath $file -Raw -ErrorAction Stop).Trim().Split(' ')
+        if ($parts.Count -ne $count) { return }
+        $parts | ForEach-Object { [int]$_ }
+    } catch [System.IO.IOException] {
+        # The fixture replaces the oracle atomically on its own UI timer.
+        # A concurrent file-open error is no observation.
+    }
+}
+function Assert-Foreground {
+    if ([SemanticOracle]::GetForegroundWindow() -ne $hwnd) { throw 'Native scroll WPF window lost foreground' }
+}
+function Send-Key([byte]$vk) {
+    Assert-Foreground
+    [SemanticOracle]::Key($hwnd, $vk, $nonce)
+}
+function Overlay-Visible {
+    [SemanticOracle]::VisibleOverlay('Clickless semantic overlay', [uint32]$daemon.Id)
+}
+function Badge-Painted([int]$x, [int]$y, [int[]]$rows, [string]$screenshot = '') {
+    Assert-Foreground
+    if (-not (Overlay-Visible)) { return $false }
+    $bitmap = New-Object Drawing.Bitmap(64, 36)
+    $graphics = [Drawing.Graphics]::FromImage($bitmap)
+    try {
+        $dc = $graphics.GetHdc()
+        try { [SemanticOracle]::Capture($dc, $x, $y, 64, 36) }
+        finally { $graphics.ReleaseHdc($dc) }
+        Assert-Foreground
+        for ($row=0; $row -lt 7; $row++) {
+            for ($col=0; $col -lt 5; $col++) {
+                $pixel = $bitmap.GetPixel(26 + 3*$col, 9 + 3*$row)
+                $lit = $pixel.R -gt 220 -and $pixel.G -gt 220 -and $pixel.B -gt 220
+                $dark = $pixel.R -lt 65 -and $pixel.G -lt 65 -and $pixel.B -lt 65
+                $expected = ($rows[$row] -band (1 -shl (4 - $col))) -ne 0
+                if (($expected -and -not $lit) -or (-not $expected -and -not $dark)) { return $false }
+            }
+        }
+        if ($screenshot.Length -gt 0) {
+            $bitmap.Save((Join-Path $Evidence $screenshot), [Drawing.Imaging.ImageFormat]::Png)
+        }
+        return $true
+    } finally {
+        $graphics.Dispose()
+        $bitmap.Dispose()
+    }
+}
+function Assert-Offsets([int]$inner) {
+    $now = @(Read-Numbers 'scroll-oracle' 8)
+    if ($now.Count -ne 8 -or $now[4] -ne $inner -or $now[5] -ne $before[5] -or $now[6] -ne $before[6]) {
+        throw 'Offsets changed without a new explicit selection, or an unrelated region scrolled'
+    }
+    $start = @(Read-Numbers 'scroll-starter-oracle' 3)
+    $point = [SemanticOracle]::Cursor()
+    if ($start.Count -ne 3 -or $start[2] -ne 0 -or $point.X -ne $cursor.X -or $point.Y -ne $cursor.Y) {
+        throw 'Semantic scroll unexpectedly moved the cursor or clicked'
+    }
+}
+try {
+    $fixtureScript = Join-Path $PSScriptRoot 'semantic-desktop.ps1'
+    $fixture = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList @(
+        '-NoProfile', '-Sta', '-File', ('"' + $fixtureScript + '"'), '-Mode', 'native-scroll',
+        '-Directory', ('"' + $directory + '"')
+    ) -WindowStyle Hidden -PassThru
+    Wait-For 'independently observed WPF window and offsets' 15000 {
+        (Test-Path -LiteralPath (Join-Path $directory 'ready')) -and
+            @(Read-Numbers 'scroll-oracle' 8).Count -eq 8 -and
+            @(Read-Numbers 'scroll-starter-oracle' 3).Count -eq 3
+    }
+    $hwnd = [IntPtr]([long](Get-Content -LiteralPath (Join-Path $directory 'ready') -Raw))
+    Assert-Foreground
+    $before = @(Read-Numbers 'scroll-oracle' 8)
+    $starter = @(Read-Numbers 'scroll-starter-oracle' 3)
+    if ($before[4] -ne 0 -or $before[5] -ne 0 -or $before[6] -ne 0 -or $before[7] -le 0 -or $starter[2] -ne 0) {
+        throw 'WPF fixture offsets or click count did not start at baseline'
+    }
+    if (-not [SemanticOracle]::SetCursorPos(($starter[0]+90), ($starter[1]+12))) { throw 'Cannot establish test cursor' }
+    $cursor = [SemanticOracle]::Cursor()
+    $local = Join-Path $directory 'isolated-local'
+    New-Item -ItemType Directory -Path $local -Force | Out-Null
+    Remove-Item Env:CLICKLESS_SEMANTIC_HOTKEY -ErrorAction SilentlyContinue
+    $env:CLICKLESS_SEMANTIC_TEST_INPUT = "$($hwnd.ToInt64()):$nonce"
+    $env:CLICKLESS_NO_DIALOG = '1'
+    $env:LOCALAPPDATA = $local
+    $config = Join-Path $directory 'config.toml'
+    [IO.File]::WriteAllText($config, 'semantic_hotkey = "F8"')
+    $daemon = Start-Process -FilePath $Executable -ArgumentList @('--no-tray', '--config', ('"' + $config + '"')) -PassThru
+    $log = Join-Path $local 'clickless\clickless.log'
+    function Has-Marker([string]$marker) {
+        (Test-Path -LiteralPath $log) -and (Select-String -LiteralPath $log -SimpleMatch $marker -Quiet)
+    }
+    Wait-For 'authenticated daemon worker prepared' 10000 { Has-Marker 'semantic fixture: worker prepared' }
+    Send-Key 0x77
+    Wait-For 'starter badge from real Move hints' 2000 {
+        Badge-Painted $starter[0] $starter[1] @(0,14,1,15,17,15,0)
+    }
+    Send-Key 0x75
+    $d = @(1,1,13,19,17,15,0)
+    Wait-For 'first directly visible inner scroll badge' 2000 {
+        (Has-Marker 'semantic fixture: new scroll labels presented step=0') -and
+            (Badge-Painted $before[0] $before[1] $d)
+    }
+    Send-Key 0x28
+    Start-Sleep -Milliseconds 125
+    Assert-Offsets 0
+    Send-Key 0x44
+    Wait-For 'one real inner scroll and a fresh second-generation badge' 2000 {
+        $now = @(Read-Numbers 'scroll-oracle' 8)
+        $now.Count -eq 8 -and $now[4] -gt 0 -and
+            (Has-Marker 'semantic fixture: new scroll labels presented step=1') -and
+            (Badge-Painted $before[0] $before[1] $d 'scroll-chain-step1.png')
+    }
+    $first = @(Read-Numbers 'scroll-oracle' 8)
+    Start-Sleep -Milliseconds 250
+    Assert-Offsets $first[4]
+    # No second F8 or F6. Deliberately choose a different direction
+    # magnitude, wait for presentation, and explicitly select again.
+    Send-Key 0x74
+    Start-Sleep -Milliseconds 125
+    Assert-Offsets $first[4]
+    Send-Key 0x44
+    Wait-For 'explicit second effect and another fresh badge' 2000 {
+        $now = @(Read-Numbers 'scroll-oracle' 8)
+        $now.Count -eq 8 -and $now[4] -gt $first[4] -and
+            (Has-Marker 'semantic fixture: new scroll labels presented step=2') -and
+            (Badge-Painted $before[0] $before[1] $d 'scroll-chain-step2.png')
+    }
+    $second = @(Read-Numbers 'scroll-oracle' 8)
+    if ([Math]::Abs(2 * ($second[4] - $first[4]) - $before[7]) -gt 3) {
+        throw 'Second explicit scroll did not move half the independent viewport'
+    }
+    Assert-Offsets $second[4]
+    Send-Key 0x1b
+    Wait-For 'Escape hides the scroll chain' 1500 { -not (Overlay-Visible) }
+    Send-Key 0x44
+    Start-Sleep -Milliseconds 250
+    Assert-Offsets $second[4]
+    @{
+        single_activation = $true
+        first_offset = $first[4]
+        second_offset = $second[4]
+        independent_viewport = $before[7]
+        outer_offset = $second[5]
+        sibling_offset = $second[6]
+        no_output_without_next_label = $true
+        escape_closed_chain = $true
+        unchanged_cursor_and_zero_clicks = $true
+    } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'scroll-chain-result.json')
+} finally {
+    [IO.File]::WriteAllText((Join-Path $directory 'stop'), 'stop')
+    foreach ($process in @($daemon, $fixture)) {
+        if ($process) {
+            if (-not $process.WaitForExit(1500)) { Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue }
+            $process.Dispose()
+        }
+    }
+    foreach ($name in $savedEnv.Keys) {
+        [Environment]::SetEnvironmentVariable($name, $savedEnv[$name], 'Process')
+    }
+    [void][SemanticOracle]::SetCursorPos($savedCursor.X, $savedCursor.Y)
+    [void][SemanticOracle]::SetThreadDpiAwarenessContext($oldDpi)
+}
