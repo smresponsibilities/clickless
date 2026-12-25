@@ -361,6 +361,16 @@ label = "g"
             (Get-FocusedButton) -eq $firstFocus
         }
         Assert-Cursor $start.X $start.Y
+        [SemanticOracle]::Key($form.Handle, 0x28, $nonce)
+        Until 'Down moves to the second match before Shift+Tab' 1500 {
+            $focused = Get-FocusedButton
+            $focused -ne 'neither' -and $focused -ne $firstFocus
+        }
+        [SemanticOracle]::ShiftTab($form.Handle, $nonce)
+        Until 'Shift+Tab returns to the previous visible ranked target' 1500 {
+            (Get-FocusedButton) -eq $firstFocus
+        }
+        Assert-Cursor $start.X $start.Y
         Save-Fixture 'parity-ranked-focus.png'
         # Edit the current query, then clear it before the existing typo test.
         [SemanticOracle]::Key($form.Handle, 0x76, $nonce)
@@ -695,6 +705,7 @@ label = "g"
             layout_change_before_selection_caused_zero_output = $true
             initials_filtered_without_moving_or_clicking = $true
             ranked_focus_cycled_with_no_cursor_or_click = $true
+            reverse_tab_cycled_without_output = $true
             query_editor_cleared_result_focus = $true
             focused_enter_clicked_once_after_explicit_arming = $true
             hidden_label_no_action = $true

@@ -113,6 +113,22 @@ fn hex_virtual_key(vk: u8) -> char {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct Modifiers {
+    shift: bool,
+    other: bool,
+}
+
+impl Modifiers {
+    fn any(self) -> bool {
+        self.shift || self.other
+    }
+}
+
+fn is_shift(vk: u32) -> bool {
+    matches!(vk, 0x10 | 0xa0 | 0xa1)
+}
+
 struct HookKey {
     id: PhysicalKeyId,
     vk: u32,
@@ -131,6 +147,9 @@ struct Capture {
     search_results: bool,
     result_focused: bool,
     scroll_mode: bool,
+    // A suppressed physical Shift may not be visible to GetAsyncKeyState.
+    // Keep its ownership through cancel until the matching real release.
+    result_shifts: [Option<PhysicalKeyId>; 2],
 }
 
 impl Capture {
@@ -146,6 +165,7 @@ impl Capture {
             search_results: false,
             result_focused: false,
             scroll_mode: false,
+            result_shifts: [None; 2],
         }
     }
 
@@ -192,20 +212,39 @@ impl Capture {
         &mut self,
         key: HookKey,
         allowed: bool,
-        modifiers_held: bool,
+        modifiers: Modifiers,
     ) -> Option<bool> {
         if key.down && !key.injected {
             self.cancelled = true;
         }
-        self.key(key, allowed, false, modifiers_held)
+        self.key_with_modifiers(key, allowed, false, modifiers)
     }
 
+    #[cfg(test)]
     fn key(
         &mut self,
         key: HookKey,
         allowed: bool,
         can_start: bool,
         modifiers_held: bool,
+    ) -> Option<bool> {
+        self.key_with_modifiers(
+            key,
+            allowed,
+            can_start,
+            Modifiers {
+                shift: false,
+                other: modifiers_held,
+            },
+        )
+    }
+
+    fn key_with_modifiers(
+        &mut self,
+        key: HookKey,
+        allowed: bool,
+        can_start: bool,
+        modifiers: Modifiers,
     ) -> Option<bool> {
         if key.injected {
             if self.active {
@@ -214,14 +253,60 @@ impl Capture {
             }
             return None;
         }
-        // A modifier chord must not resolve a label, including when the
-        // modifier was held before the hook observed its down event.
-        // Cancelling does not discard ownership of previously held keys.
-        if !allowed || (key.down && modifiers_held) {
+        if !allowed {
             self.cancel();
         }
         if !key.down {
+            for slot in &mut self.result_shifts {
+                if *slot == Some(key.id) {
+                    *slot = None;
+                }
+            }
             return (self.owners.up(key.id) == Owner::Captured).then_some(true);
+        }
+        let owned_shift = self.result_shifts.iter().any(Option::is_some);
+        let ready_results = allowed
+            && self.active
+            && self.ready
+            && !self.cancelled
+            && self.search_results
+            && !self.query_mode
+            && !self.scroll_mode
+            && self.queue.is_empty();
+        let repeat_shift = self.result_shifts.contains(&Some(key.id));
+        if is_shift(key.vk) && repeat_shift {
+            return Some(true);
+        }
+        if is_shift(key.vk)
+            && ready_results
+            && !modifiers.other
+            && ((self.owners.is_empty() && !modifiers.shift) || owned_shift)
+            && let Some(slot) = self.result_shifts.iter_mut().find(|slot| slot.is_none())
+            && self.owners.down(key.id, Owner::Captured).owner == Owner::Captured
+        {
+            *slot = Some(key.id);
+            return Some(true);
+        }
+        if owned_shift {
+            let decision = self.owners.down(key.id, Owner::Captured);
+            let ours = decision.owner == Owner::Captured;
+            if key.vk == TAB && ours && !decision.fresh {
+                return Some(true); // Held-Tab repeats cannot step twice or cancel the paint.
+            }
+            if key.vk == TAB && ours && ready_results && !modifiers.other {
+                self.queue
+                    .push_back(Intent::NavigateResults { backward: true });
+                return Some(true);
+            }
+            // Never forward a transformed chord to the foreground app while
+            // our suppressed Shift is held. Cancel and drain both releases.
+            self.cancel();
+            return Some(ours);
+        }
+        // A modifier chord never resolves a label or invokes a result.
+        // Only our witnessed Shift+Tab above may navigate an acknowledged frame.
+        if modifiers.any() {
+            self.cancel();
         }
         let activation = allowed
             && can_start
@@ -229,7 +314,7 @@ impl Capture {
             && !self.cancelled
             && key.vk == self.activation
             && self.owners.is_empty()
-            && !modifiers_held;
+            && !modifiers.any();
         // Only collect an owned virtual key. Text translation runs off
         // the hook, under the same visible draft and foreground scope.
         let query_key = if self.query_mode {
@@ -526,7 +611,7 @@ impl Action {
     fn banner(self, filtered: bool, focused: bool, partial: bool) -> String {
         let qualifier = if partial { " / partial" } else { "" };
         let help = match (self, filtered, focused) {
-            (_, true, true) => " / enter acts / tab / f7",
+            (_, true, true) => " / enter acts / shift-tab / f7",
             (Self::Move, true, false) => " / tab / enter left / f10 focus",
             (Self::Move, false, _) if partial => " / enter / f4 f5 / f10 focus",
             (Self::Move, false, _) => " / enter left / f4 f5 / f10 focus / f7",
@@ -660,11 +745,16 @@ impl Runtime {
             self.capture.cancel();
             return Some(false);
         };
-        let modifiers = down
-            && (self.capture.active || key.vkCode == self.capture.activation)
-            && [0x10, 0x11, 0x12, 0x5b, 0x5c]
-                .iter()
-                .any(|vk| unsafe { GetAsyncKeyState(*vk) } < 0);
+        let modifiers = if down && (self.capture.active || key.vkCode == self.capture.activation) {
+            Modifiers {
+                shift: unsafe { GetAsyncKeyState(0x10) } < 0,
+                other: [0x11, 0x12, 0x5b, 0x5c]
+                    .iter()
+                    .any(|vk| unsafe { GetAsyncKeyState(*vk) } < 0),
+            }
+        } else {
+            Modifiers::default()
+        };
         let injected = key.flags & 0x10 != 0;
         // The separately compiled fixture binary can receive marked OS
         // synthetic key events ONLY while the exact fixture HWND is foreground.
@@ -695,7 +785,7 @@ impl Runtime {
         let outcome = if self.status_until.is_some() {
             self.capture.key_during_status(hook_key, allowed, modifiers)
         } else {
-            self.capture.key(
+            self.capture.key_with_modifiers(
                 hook_key,
                 allowed,
                 self.session.is_none() && self.retired.is_none(),
@@ -2251,19 +2341,19 @@ mod tests {
         capture.cancelled = false;
         assert!(!capture.active);
         assert_eq!(
-            capture.key_during_status(key(ACTIVATION, false, false), true, false),
+            capture.key_during_status(key(ACTIVATION, false, false), true, Modifiers::default()),
             Some(true)
         );
         assert!(!capture.cancelled);
         // A home-row letter must reach the foreground on its first press.
         assert_eq!(
-            capture.key_during_status(key(0x41, true, false), true, false),
+            capture.key_during_status(key(0x41, true, false), true, Modifiers::default()),
             None
         );
         assert!(capture.cancelled);
         assert!(capture.queue.is_empty());
         assert_eq!(
-            capture.key_during_status(key(0x41, false, false), true, false),
+            capture.key_during_status(key(0x41, false, false), true, Modifiers::default()),
             None
         );
         assert!(capture.owners.is_empty());
@@ -2355,8 +2445,8 @@ mod tests {
             .push_back(Intent::NavigateResults { backward: false });
         capture.queue.push_back(Intent::ActivateResult);
         assert!(!capture.pending_matches_presentation(false));
-        // Shift+Tab is intentionally not a navigation chord. Up is the
-        // backward alternative and Shift still cancels pending action.
+        // A Shift pressed while a different action is queued cannot
+        // borrow the next frame or make a pending selection actionable.
         assert_eq!(
             capture.key(key(0xa0, true, false), true, false, false),
             None
@@ -2365,6 +2455,88 @@ mod tests {
         assert!(capture.queue.is_empty());
         assert!(capture.cancelled);
         assert!(!capture.result_focused);
+    }
+
+    #[test]
+    fn owned_shift_tab_navigates_once_and_never_queues_an_activation() {
+        let mut capture = Capture::new(ACTIVATION);
+        capture.active = true;
+        capture.ready = true;
+        capture.search_results = true;
+        let mods = Modifiers::default();
+        assert_eq!(
+            capture.key_with_modifiers(key(0xa0, true, false), true, false, mods),
+            Some(true)
+        );
+        // An earlier hook may suppress Shift before it reaches async key
+        // state. The real owned press is sufficient, but only for Tab.
+        for down in [true, true, false] {
+            assert_eq!(
+                capture.key_with_modifiers(key(TAB, down, false), true, false, mods),
+                Some(true)
+            );
+        }
+        assert_eq!(
+            capture.queue.pop_front(),
+            Some(Intent::NavigateResults { backward: true })
+        );
+        assert_eq!(
+            capture.key_with_modifiers(key(0xa0, false, false), true, false, mods),
+            Some(true)
+        );
+        assert!(capture.owners.is_empty());
+        assert!(capture.queue.is_empty());
+    }
+
+    #[test]
+    fn no_shift_chord_can_approve_a_result_or_leak_an_unshifted_key() {
+        for (trigger, other, allowed) in
+            [(ENTER, false, true), (TAB, true, true), (TAB, false, false)]
+        {
+            let mut capture = Capture::new(ACTIVATION);
+            capture.active = true;
+            capture.ready = true;
+            capture.search_results = true;
+            capture.result_focused = true;
+            let mods = Modifiers::default();
+            assert_eq!(
+                capture.key_with_modifiers(key(0xa1, true, false), true, false, mods),
+                Some(true)
+            );
+            let chord = Modifiers {
+                shift: false,
+                other,
+            };
+            assert_eq!(
+                capture.key_with_modifiers(key(trigger, true, false), allowed, false, chord),
+                Some(true)
+            );
+            assert!(capture.cancelled && capture.queue.is_empty());
+            assert_eq!(
+                capture.key_with_modifiers(key(trigger, false, false), allowed, false, mods),
+                Some(true)
+            );
+            assert_eq!(
+                capture.key_with_modifiers(key(0xa1, false, false), allowed, false, mods),
+                Some(true)
+            );
+            assert!(capture.owners.is_empty());
+        }
+        // Preheld/external Shift has no ownership witness and cannot turn
+        // Tab into a Clickless command.
+        let mut capture = Capture::new(ACTIVATION);
+        capture.active = true;
+        capture.ready = true;
+        capture.search_results = true;
+        let external = Modifiers {
+            shift: true,
+            other: false,
+        };
+        assert_eq!(
+            capture.key_with_modifiers(key(TAB, true, false), true, false, external),
+            None
+        );
+        assert!(capture.cancelled && capture.queue.is_empty());
     }
 
     #[test]

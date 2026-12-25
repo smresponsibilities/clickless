@@ -93,6 +93,14 @@ public static class SemanticOracle {
         keybd_event(vk, scan, 0, new UIntPtr(nonce));
         keybd_event(vk, scan, 2, new UIntPtr(nonce));
     }
+    public static void ShiftTab(IntPtr hwnd, uint nonce) {
+        if (GetForegroundWindow() != hwnd) throw new InvalidOperationException("Fixture is not foreground");
+        const byte shift = 0xa0;
+        byte scan = (byte)MapVirtualKey(shift, 0);
+        keybd_event(shift, scan, 0, new UIntPtr(nonce));
+        try { Key(hwnd, 0x09, nonce); }
+        finally { keybd_event(shift, scan, 2, new UIntPtr(nonce)); }
+    }
     // One held key, repeated downs, one matching up. No sleep or focus
     // switch is allowed between events; release even if injection fails.
     public static void RepeatKey(IntPtr hwnd, byte vk, uint nonce) {
