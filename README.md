@@ -113,6 +113,11 @@ The grid selects screen coordinates, not buttons or text by their accessible nam
 
 Windows is the primary backend. macOS and X11 builds are available for testing; native Wayland and semantic UI targeting are not part of the current published release.
 
+
+### Experimental semantic hints (Windows P0 candidate, not in v0.1.3)
+
+The source-only semantic navigation MVP is available behind `--features semantic-hints` and is **Off** by default. Build and test it from the exact integration-branch commit, not from the published v0.1.3 packages. In standalone Settings, choose F8 or F9 only when the build supports this feature, save while Clickless is quit, and restart; the existing grid/free modes remain available. The semantic mode identifies accessibility targets with ephemeral labels and **moves the pointer only**—it never clicks automatically. Esc cancels. Experimental support is limited to verified Windows UI Automation targets and an English keyboard layout. Real-hardware acceptance and merge are still pending; see [`docs/semantic-physical-windows-acceptance.md`](docs/semantic-physical-windows-acceptance.md).
+
 ## Release verification
 
 The [v0.1.3 release workflow](https://github.com/smresponsibilities/clickless/actions/runs/48417259196) records native launch checks and screenshots on Windows x64, macOS Intel and Apple Silicon, and Linux X11. These checks do not establish complete platform feature parity or compatibility with every clean machine.
@@ -177,6 +182,7 @@ Presets live in `configs/`.
 
 - **Rust**: Stable toolchain (Rust 1.85+ recommended via `rustup`)
 - **OS**: Windows 10/11, Linux (X11), or macOS
+- **Windows runtime prerequisites**: Feature-enabled and normal native release builds can require the Microsoft Visual C++ v14 x64 Redistributable and a compatible Windows App SDK runtime; clean-machine support must be physically validated.
 
 ### Compilation & Building
 

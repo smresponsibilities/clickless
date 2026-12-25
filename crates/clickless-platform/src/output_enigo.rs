@@ -52,6 +52,35 @@ impl OutputBackend for EnigoAdapter {
             .map_err(|e| format!("{e}"))
     }
 
+    #[cfg(all(windows, feature = "semantic-hints"))]
+    fn move_abs_physical(&mut self, x: i32, y: i32) -> Result<(), String> {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetClipCursor, SetCursorPos};
+
+        // A move while any physical mouse button is down can be a drag.
+        // Reject clipped points rather than letting Windows clamp them.
+        let mut clip = RECT::default();
+        if unsafe { GetClipCursor(&mut clip) } == 0
+            || x < clip.left
+            || x >= clip.right
+            || y < clip.top
+            || y >= clip.bottom
+            || [1, 2, 4, 5, 6]
+                .iter()
+                .any(|vk| unsafe { GetAsyncKeyState(*vk) } < 0)
+        {
+            return Err("Physical pointer is clipped or a button is held".into());
+        }
+        // Enigo 0.6.1 normalizes against SM_CXSCREEN/SM_CYSCREEN without
+        // VIRTUALDESK. SetCursorPos uses signed virtual-screen coordinates.
+        // The daemon has already checked the input desktop and native hit.
+        if unsafe { SetCursorPos(x, y) } == 0 {
+            return Err("Physical pointer move failed".into());
+        }
+        Ok(())
+    }
+
     fn button(&mut self, b: Button, d: Dir) -> Result<(), String> {
         self.enigo
             .button(map_button(b), map_dir(d))

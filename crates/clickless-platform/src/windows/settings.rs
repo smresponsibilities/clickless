@@ -101,6 +101,7 @@ pub mod win {
     const SETTINGS_MIN_HEIGHT: i32 = 520;
     const ID_PRACTICE_AGAIN: i32 = 148;
     const ID_RESET_PAGE: i32 = 156;
+    const ID_SEMANTIC_HOTKEY: i32 = 157;
 
     // Search groups double as sidebar pages, in content order. Every
     // content child is tagged with its group at creation so page switching
@@ -199,6 +200,24 @@ pub mod win {
 
     const LAYOUT_TOKENS: [&str; 2] = ["dense", "simple"];
     const LAYOUT_LABELS: [&str; 2] = ["Dense", "Simple"];
+    const SEMANTIC_TOKENS: [&str; 3] = ["off", "F8", "F9"];
+    const SEMANTIC_LABELS: [&str; 3] = ["Off", "F8", "F9"];
+
+    fn standalone_settings() -> bool {
+        std::env::current_exe().ok().is_some_and(|path| {
+            path.file_stem()
+                .is_some_and(|name| name.eq_ignore_ascii_case("clickless-settings"))
+        }) && !std::env::args().any(|arg| arg == "--runtime")
+    }
+
+    fn semantic_access() -> (bool, &'static str) {
+        clickless_core::config::settings_model::semantic_activation_access(
+            true,
+            cfg!(feature = "semantic-hints"),
+            !standalone_settings(),
+            std::env::var_os("CLICKLESS_SEMANTIC_HOTKEY").is_some(),
+        )
+    }
 
     /// Token stored in the draft -> phrase shown in the dropdown. Unknown
     /// tokens pass through so foreign config values still display.
@@ -206,6 +225,7 @@ pub mod win {
         for (tokens, labels) in [
             (&ACTIONS[..], &ACTION_LABELS[..]),
             (&LAYOUT_TOKENS[..], &LAYOUT_LABELS[..]),
+            (&SEMANTIC_TOKENS[..], &SEMANTIC_LABELS[..]),
         ] {
             if let Some(index) = tokens.iter().position(|candidate| *candidate == token) {
                 return labels[index];
@@ -219,6 +239,7 @@ pub mod win {
         for (tokens, labels) in [
             (&ACTIONS[..], &ACTION_LABELS[..]),
             (&LAYOUT_TOKENS[..], &LAYOUT_LABELS[..]),
+            (&SEMANTIC_TOKENS[..], &SEMANTIC_LABELS[..]),
         ] {
             if let Some(index) = labels.iter().position(|candidate| *candidate == label) {
                 return tokens[index];
@@ -353,6 +374,17 @@ pub mod win {
         }
     }
 
+    // Help lives in the right-hand column of the content viewport. Its
+    // width must fit the actual client area, not the outer window width.
+    const HELP_X: i32 = 320;
+    const HELP_MARGIN: i32 = 12;
+
+    unsafe fn help_width(parent: HWND) -> i32 {
+        let mut rect = RECT::default();
+        unsafe { GetClientRect(parent, &mut rect) };
+        (rect.right - HELP_X - HELP_MARGIN).max(1)
+    }
+
     /// One labelled row: a static label plus an edit control.
     unsafe fn add_row(hwnd: HWND, id: i32, label: &str, y: i32) {
         unsafe {
@@ -371,8 +403,19 @@ pub mod win {
             if let Some(hint) = setting_hint(label) {
                 let help_id = id + 1500;
                 let short = setting_short(label).unwrap_or(hint);
-                create_child(hwnd, "STATIC", short, 0, help_id, 320, y, 350, 18);
-                create_child(hwnd, "STATIC", hint, 0, id + 2500, 320, y + 17, 350, 42);
+                let width = help_width(hwnd);
+                create_child(hwnd, "STATIC", short, 0, help_id, HELP_X, y, width, 32);
+                create_child(
+                    hwnd,
+                    "STATIC",
+                    hint,
+                    0,
+                    id + 2500,
+                    HELP_X,
+                    y + 32,
+                    width,
+                    38,
+                );
             }
         }
     }
@@ -393,14 +436,30 @@ pub mod win {
                 130,
                 140,
             );
-            for choice in LAYOUT_LABELS {
+            let choices: &[&str] = if id == ID_SEMANTIC_HOTKEY {
+                &SEMANTIC_LABELS
+            } else {
+                &LAYOUT_LABELS
+            };
+            for choice in choices {
                 SendMessageW(combo, CB_ADDSTRING, 0, wide(choice).as_ptr() as LPARAM);
             }
             if let Some(hint) = setting_hint(label) {
                 let help_id = id + 1500;
                 let short = setting_short(label).unwrap_or(hint);
-                create_child(hwnd, "STATIC", short, 0, help_id, 320, y, 350, 18);
-                create_child(hwnd, "STATIC", hint, 0, id + 2500, 320, y + 17, 350, 42);
+                let width = help_width(hwnd);
+                create_child(hwnd, "STATIC", short, 0, help_id, HELP_X, y, width, 32);
+                create_child(
+                    hwnd,
+                    "STATIC",
+                    hint,
+                    0,
+                    id + 2500,
+                    HELP_X,
+                    y + 32,
+                    width,
+                    38,
+                );
             }
         }
     }
@@ -640,6 +699,19 @@ pub mod win {
             y += 72;
             add_row(content, ID_HOLD_MS, "Hold (ms)", y);
             y += 72;
+            add_layout_row(content, ID_SEMANTIC_HOTKEY, "Semantic navigation", y);
+            create_child(
+                content,
+                "STATIC",
+                semantic_access().1,
+                0,
+                ID_SEMANTIC_HOTKEY + 2500,
+                HELP_X,
+                y,
+                help_width(content),
+                64,
+            );
+            y += 84;
             create_child(
                 content,
                 "STATIC",
@@ -1051,25 +1123,28 @@ pub mod win {
                 let delta = cursor - first;
                 for entry in entries.iter().filter(|entry| entry.group == group) {
                     ShowWindow(entry.hwnd, SW_SHOW);
-                    if delta != 0 {
-                        SetWindowPos(
-                            entry.hwnd,
-                            null_mut(),
-                            entry.x,
-                            entry.y + delta,
-                            0,
-                            0,
-                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
-                        );
-                    }
+                    // Coordinates are relative to the original registry,
+                    // not the last filtered layout. Always restore them,
+                    // including when the new offset is zero.
+                    SetWindowPos(
+                        entry.hwnd,
+                        null_mut(),
+                        entry.x,
+                        entry.y + delta,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+                    );
                 }
                 cursor += last - first + 8;
             }
             let viewport = VIEWPORT_WINDOW.with(Cell::get);
             let mut area = RECT::default();
             GetClientRect(viewport, &mut area);
-            set_scroll_content(top, cursor + 12, area.bottom);
+            // Move the actual content back before replacing the scroll
+            // range: SetScrollInfo resets nPos, but does not move a child.
             scroll_to(top, 0);
+            set_scroll_content(top, cursor + 12, area.bottom);
             // Synchronous repaint like scroll_to: hiding, showing and moving
             // native children must finish before the next update lands.
             RedrawWindow(
@@ -1364,6 +1439,11 @@ pub mod win {
     unsafe fn load_fields(hwnd: HWND, config: &clickless_core::config::Config) {
         unsafe {
             let fields = fields_from_config(config);
+            set_combo(hwnd, ID_SEMANTIC_HOTKEY, &fields.semantic_hotkey);
+            EnableWindow(
+                get_control(hwnd, ID_SEMANTIC_HOTKEY),
+                semantic_access().0 as i32,
+            );
             set_check(hwnd, ID_ENABLED, fields.enabled);
             set_text(hwnd, ID_LEADER, &fields.leader);
             set_text(hwnd, ID_START_SPEED, &fields.start_speed_px_s);
@@ -1409,6 +1489,7 @@ pub mod win {
         unsafe {
             Fields {
                 enabled: get_check(hwnd, ID_ENABLED),
+                semantic_hotkey: get_combo(hwnd, ID_SEMANTIC_HOTKEY),
                 leader: get_text(hwnd, ID_LEADER),
                 start_speed_px_s: get_text(hwnd, ID_START_SPEED),
                 max_speed_px_s: get_text(hwnd, ID_MAX_SPEED),
@@ -1459,6 +1540,27 @@ pub mod win {
                 if let Some(editor) = cell.borrow_mut().as_mut() {
                     message = match editor.edit(&fields) {
                         Err(e) => e,
+                        Ok(()) if standalone_settings() && save => {
+                            if editor.draft().semantic_hotkey != editor.applied().semantic_hotkey
+                                && !semantic_access().0
+                            {
+                                semantic_access().1.to_string()
+                            } else {
+                                save_target()
+                                    .and_then(|path| {
+                                        crate::lifecycle::save_standalone_config(
+                                            editor.draft(),
+                                            editor.applied(),
+                                            &path,
+                                        )
+                                    })
+                                    .and_then(|()| editor.apply().map(|_| ()))
+                                    .map(|()| {
+                                        "Saved for next launch. Restart Clickless.".to_string()
+                                    })
+                                    .unwrap_or_else(|e| e)
+                            }
+                        }
                         Ok(()) => ON_APPLY.with(|apply_cell| {
                             let mut apply = apply_cell.borrow_mut();
                             let Some(callback) = apply.as_mut() else {
@@ -1805,7 +1907,7 @@ pub mod win {
             });
             let page = CURRENT_PAGE.with(Cell::get);
             for (id, on) in [
-                (ID_APPLY, dirty),
+                (ID_APPLY, dirty && !standalone_settings()),
                 (ID_SAVE, dirty),
                 (ID_RESET_PAGE, page != GROUP_ABOUT),
             ] {
@@ -2007,7 +2109,16 @@ pub mod win {
                         if answer == IDYES {
                             handle_apply(hwnd, true);
                             refresh_footer(hwnd);
-                            ShowWindow(hwnd, SW_HIDE);
+                            // A failed standalone save leaves the draft dirty.
+                            // Keep the window open so it can be retried.
+                            let still_dirty = EDITOR.with(|cell| {
+                                cell.borrow()
+                                    .as_ref()
+                                    .is_some_and(|editor| editor.is_dirty())
+                            });
+                            if !still_dirty {
+                                ShowWindow(hwnd, SW_HIDE);
+                            }
                         } else if answer == IDNO {
                             let draft = EDITOR.with(|cell| {
                                 cell.borrow_mut().as_mut().map(|editor| {
@@ -2288,6 +2399,7 @@ pub mod win {
                     ID_MAX_SPEED,
                     ID_RAMP,
                     ID_HOLD_MS,
+                    ID_SEMANTIC_HOTKEY,
                     ID_SCROLL_STEP,
                     ID_RESET_SETTINGS,
                     ID_RESET_APPEARANCE,
@@ -2330,6 +2442,14 @@ pub mod win {
                     SendMessageW(control, BM_CLICK, 0, 0);
                     assert_eq!(get_check(window.hwnd, id), !was_checked, "toggle {id}");
                 }
+                assert_eq!(get_combo(window.hwnd, ID_SEMANTIC_HOTKEY), "off");
+                assert_eq!(
+                    IsWindowEnabled(get_control(window.hwnd, ID_SEMANTIC_HOTKEY)),
+                    0
+                );
+                set_combo(window.hwnd, ID_SEMANTIC_HOTKEY, "F9");
+                assert_eq!(read_fields(window.hwnd).semantic_hotkey, "F9");
+                set_combo(window.hwnd, ID_SEMANTIC_HOTKEY, "off");
                 assert_eq!(get_text(window.hwnd, ID_MOTION_LABEL), "General");
                 assert_eq!(get_text(window.hwnd, ID_APPEAR_LABEL), "Appearance");
                 let leader = get_control(window.hwnd, ID_LEADER);
@@ -2569,6 +2689,34 @@ pub mod win {
         }
 
         #[test]
+        fn general_help_stays_inside_content_viewport() {
+            let _lock = TEST_LOCK.lock().unwrap();
+            seed_settings(clickless_core::config::Config::default());
+            let window = SettingsWindow::new().expect("create Settings window");
+            unsafe {
+                let content = CONTENT_WINDOW.with(Cell::get);
+                let mut bounds = RECT::default();
+                assert_ne!(GetWindowRect(content, &mut bounds), 0);
+                for id in [
+                    ID_LEADER + 1500,
+                    ID_LEADER + 2500,
+                    ID_HOLD_MS + 1500,
+                    ID_HOLD_MS + 2500,
+                    ID_SEMANTIC_HOTKEY + 2500,
+                ] {
+                    let mut rect = RECT::default();
+                    assert_ne!(GetWindowRect(get_control(window.hwnd, id), &mut rect), 0);
+                    assert!(rect.left >= bounds.left, "help {id} starts outside content");
+                    assert!(
+                        rect.right <= bounds.right,
+                        "help {id} extends beyond content"
+                    );
+                    assert!(rect.right > rect.left, "help {id} has no width");
+                }
+            }
+        }
+
+        #[test]
         fn settings_rows_carry_persistent_help_and_focus_detail() {
             let _lock = TEST_LOCK.lock().unwrap();
             seed_settings(clickless_core::config::Config::default());
@@ -2720,6 +2868,41 @@ pub mod win {
                 GetScrollInfo(window.hwnd, SB_VERT, &mut after);
                 assert_eq!(after.nPos, 0, "reopen starts at the top");
                 assert_ne!(IsWindowVisible(window.hwnd), 0);
+            }
+        }
+
+        #[test]
+        fn switching_settings_pages_resets_content_position() {
+            let _lock = TEST_LOCK.lock().unwrap();
+            seed_settings(clickless_core::config::Config::default());
+            let window = SettingsWindow::new().expect("create Settings window");
+            unsafe {
+                window.show();
+                let viewport = VIEWPORT_WINDOW.with(Cell::get);
+                let content = CONTENT_WINDOW.with(Cell::get);
+                for page in [GROUP_GRID, GROUP_GENERAL, GROUP_MOVEMENT, GROUP_GENERAL] {
+                    // Force a scrolled content position, independent of DPI
+                    // and the number of controls on the current page.
+                    set_scroll_content(window.hwnd, 2_000, 200);
+                    scroll_to(window.hwnd, i32::MAX);
+                    let mut before = RECT::default();
+                    let mut area = RECT::default();
+                    assert_ne!(GetWindowRect(content, &mut before), 0);
+                    assert_ne!(GetWindowRect(viewport, &mut area), 0);
+                    assert!(before.top < area.top);
+
+                    show_page(window.hwnd, page);
+                    let mut after = RECT::default();
+                    assert_ne!(GetWindowRect(content, &mut after), 0);
+                    assert_eq!(after.top, area.top, "page {page} left content scrolled");
+                    let mut info = SCROLLINFO {
+                        cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+                        fMask: SIF_POS,
+                        ..Default::default()
+                    };
+                    assert_ne!(GetScrollInfo(window.hwnd, SB_VERT, &mut info), 0);
+                    assert_eq!(info.nPos, 0);
+                }
             }
         }
 

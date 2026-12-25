@@ -56,6 +56,38 @@ pub struct SettingDescriptor {
     pub kind: SettingKind,
 }
 
+/// Capability is supplied by the host, not inferred from saved TOML.
+pub fn semantic_activation_access(
+    windows: bool,
+    feature: bool,
+    attached: bool,
+    overridden: bool,
+) -> (bool, &'static str) {
+    if !windows {
+        (
+            false,
+            "Semantic navigation is unsupported on this platform.",
+        )
+    } else if !feature {
+        (false, "This build does not include semantic navigation.")
+    } else if overridden {
+        (
+            false,
+            "A developer environment override controls activation.",
+        )
+    } else if attached {
+        (
+            false,
+            "Move only. Quit Clickless, open standalone Settings, save and restart.",
+        )
+    } else {
+        (
+            true,
+            "Move only, never clicks. Quit Clickless before saving; restart to activate.",
+        )
+    }
+}
+
 pub const SETTINGS: &[SettingDescriptor] = &[
     SettingDescriptor {
         key: "enabled",
@@ -80,6 +112,14 @@ pub const SETTINGS: &[SettingDescriptor] = &[
         description: "Wait before pointer mode starts.",
         example: "200 ms",
         kind: SettingKind::Number,
+    },
+    SettingDescriptor {
+        key: "semantic_hotkey",
+        page: SettingsPage::General,
+        title: "Semantic navigation",
+        description: "Optional move-only hints, disabled by default. Changes require restart.",
+        example: "Off",
+        kind: SettingKind::Choice,
     },
     SettingDescriptor {
         key: "start_speed",
@@ -290,6 +330,15 @@ pub fn settings_for(page: SettingsPage) -> impl Iterator<Item = &'static Setting
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn semantic_access_requires_standalone_feature_enabled_windows() {
+        assert!(!semantic_activation_access(false, true, false, false).0);
+        assert!(!semantic_activation_access(true, false, false, false).0);
+        assert!(!semantic_activation_access(true, true, true, false).0);
+        assert!(!semantic_activation_access(true, true, false, true).0);
+        assert!(semantic_activation_access(true, true, false, false).0);
+    }
 
     #[test]
     fn every_descriptor_has_user_help_and_example() {
