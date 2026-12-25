@@ -28,7 +28,7 @@ use ::windows::Win32::UI::Accessibility::{
 use ::windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use clickless_core::grid::Rect;
 use clickless_core::hints::alias_book::{AliasPreview, ResolvedLabels};
-use clickless_core::hints::geometry::{provisional_center, visible_bounds};
+use clickless_core::hints::geometry::{provisional_center, reported_point_bounds, visible_bounds};
 use clickless_core::hints::scroll::ScrollDirection;
 use clickless_core::hints::snapshot::{
     Candidate, CoordinateSpace, DiscoverySnapshot, Monitor, PointOrigin, SelectionToken,
@@ -45,6 +45,7 @@ mod foreground;
 mod integrity;
 mod keyboard_layout;
 mod occlusion;
+mod point_budget;
 mod saved_labels;
 pub mod transport;
 use std::time::{Duration, Instant};
@@ -376,7 +377,7 @@ fn candidate(
     id: u64,
     is_password: bool,
     scroll_mode: bool,
-) -> Option<Candidate> {
+) -> Option<(Candidate, Rect)> {
     // All untrusted provider failures here mean omission, not permission
     // to dispatch an action. Only conservative control types are sampled.
     unsafe {
@@ -425,18 +426,26 @@ fn candidate(
                 PointOrigin::InferredCenter,
             ),
         };
-        let bounds = visible_bounds(bounds, window, monitors, (x, y))?;
+        let visible = visible_bounds(bounds, window, monitors, (x, y))?;
         // Provisional discovery only. Do not issue per-target hit-test RPCs.
         if occluders.iter().any(|rect| rect.contains(x, y)) {
             return None;
         }
-        Some(Candidate {
-            target: Target { id, bounds },
-            point: (x, y),
-            point_origin,
-            role,
-            is_password,
-        })
+        Some((
+            Candidate {
+                target: Target {
+                    id,
+                    bounds: visible,
+                },
+                point: (x, y),
+                point_origin,
+                role,
+                is_password,
+            },
+            // Preserve the original control extent if the provider's
+            // later physical point belongs to another monitor segment.
+            bounds,
+        ))
     }
 }
 
@@ -736,7 +745,7 @@ impl ProbeSession {
         let mut found = 0;
         // Cap optional live point RPCs independently of the node limit.
         // The existing cumulative supervisor deadline remains unchanged.
-        let mut live_point_budget = 64;
+        let mut live_point_budget = point_budget::PointBudget::default();
         let mut truncated = false;
         #[cfg(feature = "test-fixture-target")]
         let mut child_fetches = 0_usize;
@@ -759,7 +768,7 @@ impl ProbeSession {
             ]
             .contains(&role);
             let is_password = status.unwrap_or(text_bearing);
-            if let Some(mut candidate) = candidate(
+            if let Some((mut candidate, original_bounds)) = candidate(
                 &element,
                 bounds,
                 &monitors,
@@ -773,14 +782,18 @@ impl ProbeSession {
                     break;
                 }
                 found += 1;
-                if !scroll_mode
-                    && self.fixture.is_none()
-                    && candidate.point_origin == PointOrigin::InferredCenter
-                {
-                    if live_point_budget == 0 {
-                        truncated = true;
-                    } else {
-                        live_point_budget -= 1;
+                let runtime_id = cached_runtime_id(&element);
+                let plan = live_point_budget.plan(
+                    runtime_id.is_some(),
+                    !scroll_mode
+                        && self.fixture.is_none()
+                        && candidate.point_origin == PointOrigin::InferredCenter,
+                );
+                use point_budget::PointPlan;
+                match plan {
+                    PointPlan::MissingIdentity | PointPlan::BudgetExhausted => truncated = true,
+                    PointPlan::NoCall => {}
+                    PointPlan::CallProvider => {
                         self.guard(window, started, revision)?;
                         #[cfg(feature = "test-fixture-target")]
                         let point_started = Instant::now();
@@ -789,17 +802,23 @@ impl ProbeSession {
                         {
                             live_point_rpc_us += point_started.elapsed().as_micros();
                         }
-                        if let Some((x, y)) = live_point
-                            && candidate.target.bounds.contains(x, y)
-                            && !occluders.iter().any(|rect| rect.contains(x, y))
+                        if let Some(point) = live_point
+                            && let Some(clip) = reported_point_bounds(
+                                original_bounds,
+                                bounds,
+                                &monitors,
+                                &occluders,
+                                point,
+                            )
                         {
-                            candidate.point = (x, y);
+                            candidate.point = point;
+                            candidate.target.bounds = clip;
                             candidate.point_origin = PointOrigin::ProviderPoint;
                         }
                         self.guard(window, started, revision)?;
                     }
                 }
-                if let Some(runtime_id) = cached_runtime_id(&element) {
+                if let Some(runtime_id) = runtime_id {
                     retained.insert(
                         candidate.target.id,
                         RetainedCandidate {
@@ -906,8 +925,9 @@ impl ProbeSession {
         #[cfg(feature = "test-fixture-target")]
         if std::env::var_os("CLICKLESS_SEMANTIC_TEST_INPUT").is_some() {
             crate::gui_error::log_event(&format!(
-                "semantic provider metrics: visited={visited} child_fetches={child_fetches} live_point_calls={} root_lookup_us={root_lookup_us} cache_update_us={cache_update_us} root_attempts={root_attempts} traversal_us={} live_point_rpc_us={live_point_rpc_us} elapsed_us={}",
-                64 - live_point_budget,
+                "semantic provider metrics: visited={visited} child_fetches={child_fetches} live_point_calls={} skipped_missing_runtime_id={} root_lookup_us={root_lookup_us} cache_update_us={cache_update_us} root_attempts={root_attempts} traversal_us={} live_point_rpc_us={live_point_rpc_us} elapsed_us={}",
+                live_point_budget.calls,
+                live_point_budget.missing_id,
                 traversal_started.elapsed().as_micros(),
                 started.elapsed().as_micros()
             ));
