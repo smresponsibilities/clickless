@@ -1,14 +1,27 @@
 param(
     [Parameter(Mandatory=$true)][string]$Executable,
     [Parameter(Mandatory=$true)][string]$Evidence,
-    [switch]$ParityOnly
+    [switch]$ParityOnly,
+    [switch]$MixedDpiOnly,
+    [string]$ExpectedSha
 )
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true') { throw 'Interaction fixture requires an isolated GitHub Actions desktop' }
+if ($ParityOnly -and $MixedDpiOnly) { throw 'Choose one isolated interaction lane' }
+if ($MixedDpiOnly) {
+    if ($ExpectedSha -cnotmatch '^[a-f0-9]{40}$') { throw 'Mixed-DPI test requires the exact checkout SHA' }
+    $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..\..\..')).Path
+    $actualSha = git -C $repo rev-parse HEAD
+    if ($LASTEXITCODE -ne 0 -or $actualSha -cne $ExpectedSha) { throw 'Mixed-DPI checkout does not match expected SHA' }
+    $dirty = git -C $repo status --porcelain=v1 --untracked-files=no
+    if ($LASTEXITCODE -ne 0 -or $dirty) { throw 'Mixed-DPI fixture requires an unchanged tracked checkout' }
+}
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 . (Join-Path $PSScriptRoot 'semantic-oracle-win32.ps1')
 . (Join-Path $PSScriptRoot 'semantic-fixture-host.ps1')
 . (Join-Path $PSScriptRoot 'semantic-discover-evidence.ps1')
+. (Join-Path $PSScriptRoot 'semantic-dpi-evidence.ps1')
+. (Join-Path $PSScriptRoot 'semantic-window-evidence.ps1')
 $oldDpi = [SemanticOracle]::SetThreadDpiAwarenessContext([IntPtr](-4))
 if ($oldDpi -eq [IntPtr]::Zero) { throw 'Cannot establish physical-pixel fixture DPI' }
 New-Item -ItemType Directory -Path $Evidence -Force | Out-Null
@@ -245,6 +258,171 @@ function Save-Fixture([string]$name) {
     try { $image.Save((Join-Path $Evidence $name), [Drawing.Imaging.ImageFormat]::Png) }
     finally { $image.Dispose() }
 }
+# Only the explicit mixed-DPI lane invokes these helpers. A single-monitor
+# host, two copies of one display, or equal measured DPI cannot pass.
+function Set-MixedDpiFixtureAnchor($anchor) {
+    Assert-Foreground
+    $form.Location = New-Object Drawing.Point($anchor.x, $anchor.y)
+    $form.ClientSize = New-Object Drawing.Size($anchor.width, $anchor.height)
+    $button.SetBounds(120, 70, 200, 80)
+    Until 'owned fixture moved fully onto the planned display' 3000 {
+        Assert-Foreground
+        $bounds = [SemanticOracle]::OwnedBounds($form.Handle, [uint32]$PID)
+        $bounds.Left -ge $anchor.working_x -and $bounds.Top -ge $anchor.working_y -and
+            $bounds.Right -le $anchor.working_right -and $bounds.Bottom -le $anchor.working_bottom
+    }
+    Assert-Foreground
+    return [pscustomobject]@{
+        anchor = $anchor
+        monitor = [SemanticOracle]::OwnedWindowMonitor($form.Handle, [uint32]$PID)
+        dpi = [SemanticOracle]::OwnedWindowDpi($form.Handle, [uint32]$PID)
+    }
+}
+function Assert-MixedDpiWitness($target) {
+    Assert-Foreground
+    if ([SemanticOracle]::OwnedWindowDpi($form.Handle, [uint32]$PID) -ne $target.dpi -or
+        [SemanticOracle]::OwnedWindowMonitor($form.Handle, [uint32]$PID) -ne $target.monitor) {
+        throw 'Mixed-DPI layout no longer matches the measured fixture witness'
+    }
+}
+function Get-MixedDpiTargetPoint {
+    $point = Get-IndependentPoint $button
+    $corner = $button.PointToScreen([Drawing.Point]::Empty)
+    $extent = New-Object Drawing.Rectangle($corner.X, $corner.Y, $button.Width, $button.Height)
+    if (-not $extent.Contains($point.X, $point.Y)) { throw 'UIA point is outside the owned fixture button' }
+    return $point
+}
+function Assert-NoMixedDpiMouseOutput {
+    if ($form.ClickCount -ne 0 -or $button.MouseDownCount -ne 0 -or $button.MouseUpCount -ne 0 -or
+        $button.RightDownCount -ne 0 -or $button.RightUpCount -ne 0 -or
+        $button.MiddleDownCount -ne 0 -or $button.MiddleUpCount -ne 0) {
+        throw 'Mixed-DPI move fixture observed a mouse-button action'
+    }
+}
+function Select-MixedDpiFreshBadge($witness, [string]$imageName) {
+    Assert-MixedDpiWitness $witness
+    $origin = $form.PointToScreen((New-Object Drawing.Point(30, 35)))
+    $expected = Get-MixedDpiTargetPoint
+    if ($origin.X -eq $expected.X -and $origin.Y -eq $expected.Y) {
+        throw 'Positive cursor control must start away from the target'
+    }
+    if (-not [SemanticOracle]::SetCursorPos($origin.X, $origin.Y)) { throw 'Cannot position fixture pointer' }
+    [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+    Until 'fresh synthetic badge shows physical pixels' 2000 { Has-Label }
+    Assert-Cursor $origin.X $origin.Y
+    Save-Fixture $imageName
+    [SemanticOracle]::Key($form.Handle, 0x41, $nonce)
+    Until 'fresh native move reaches independent UIA point' 1500 {
+        Assert-Foreground
+        $actual = [SemanticOracle]::Cursor()
+        $actual.X -eq $expected.X -and $actual.Y -eq $expected.Y -and
+            -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+    }
+    Assert-MixedDpiWitness $witness
+    Assert-Cursor $expected.X $expected.Y
+    Assert-NoMixedDpiMouseOutput
+}
+function Invoke-MixedDpiFixture {
+    $result = [ordered]@{
+        schema_version = 1
+        commit = $ExpectedSha
+        executable_sha256 = $executableHash
+        outcome = 'not-run'
+        stage = 'mixed-dpi-prerequisite'
+        measured_dpi = @()
+        fresh_exact_move_count = 0
+        same_window_after_dpi_change = $false
+        stale_badge_no_output = $false
+        focus_loss_no_output = $false
+        zero_mouse_button_output = $false
+    }
+    $decoy = $null
+    try {
+        $areas = @([Windows.Forms.Screen]::AllScreens | ForEach-Object { $_.WorkingArea })
+        $anchors = @(Get-SemanticDpiAnchors $areas)
+        if ($anchors.Count -lt 2) { throw 'Mixed-DPI oracle requires two distinct usable monitor rectangles' }
+        $samples = @($anchors | ForEach-Object { Set-MixedDpiFixtureAnchor $_ })
+        $pair = Get-SemanticMixedDpiPair $samples
+        if ($null -eq $pair) { throw 'Mixed-DPI oracle requires different measured DPI on distinct native monitors' }
+        $result.outcome = 'failed'
+        $result.measured_dpi = @($pair.first.dpi, $pair.second.dpi)
+        $sameHandle = $form.Handle
+        $result.stage = 'positive-a'
+        [void](Set-MixedDpiFixtureAnchor $pair.first.anchor)
+        Select-MixedDpiFreshBadge $pair.first 'mixed-dpi-fresh-a.png'
+        $result.fresh_exact_move_count++
+
+        $result.stage = 'stale-badge-after-dpi-change'
+        $oldPoint = Get-MixedDpiTargetPoint
+        $origin = $form.PointToScreen((New-Object Drawing.Point(30, 35)))
+        if (-not [SemanticOracle]::SetCursorPos($origin.X, $origin.Y)) { throw 'Cannot reset stale-case pointer' }
+        [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+        Until 'old physical badge was genuinely shown' 2000 { Has-Label }
+        Assert-Cursor $origin.X $origin.Y
+        [void](Set-MixedDpiFixtureAnchor $pair.second.anchor)
+        Assert-MixedDpiWitness $pair.second
+        $result.same_window_after_dpi_change = ($form.Handle -eq $sameHandle)
+        if (-not $result.same_window_after_dpi_change) { throw 'DPI move replaced the fixture HWND' }
+        $newPoint = Get-MixedDpiTargetPoint
+        if (($newPoint.X -eq $oldPoint.X -and $newPoint.Y -eq $oldPoint.Y) -or
+            ($newPoint.X -eq $origin.X -and $newPoint.Y -eq $origin.Y)) {
+            throw 'Stale move oracle must distinguish the two target points and original pointer'
+        }
+        # Only our same, foreground synthetic window can receive this key.
+        # Passing is allowed if the obsolete board already closed safely.
+        [SemanticOracle]::Key($form.Handle, 0x41, $nonce)
+        Until 'obsolete physical presentation closes' 2000 {
+            Assert-Foreground
+            Assert-Cursor $origin.X $origin.Y
+            -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+        }
+        # Allow a full action budget to expose any delayed stale output.
+        Pump 550
+        Assert-Foreground
+        Assert-Cursor $origin.X $origin.Y
+        Assert-NoMixedDpiMouseOutput
+        $result.stale_badge_no_output = $true
+
+        $result.stage = 'positive-b'
+        Select-MixedDpiFreshBadge $pair.second 'mixed-dpi-fresh-b.png'
+        $result.fresh_exact_move_count++
+
+        $result.stage = 'foreground-loss'
+        $decoy = New-Object SemanticFixtureHost
+        $decoy.Show()
+        $decoy.Location = New-Object Drawing.Point($pair.first.anchor.x, $pair.first.anchor.y)
+        $form.Activate()
+        [void][SemanticOracle]::SetForegroundWindow($form.Handle)
+        Until 'owned target regains foreground before focus-loss probe' 3000 {
+            [SemanticOracle]::GetForegroundWindow() -eq $form.Handle
+        }
+        $saved = [SemanticOracle]::Cursor()
+        [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+        Until 'badge shown before real synthetic focus switch' 2000 { Has-Label }
+        $decoy.Activate()
+        [void][SemanticOracle]::SetForegroundWindow($decoy.Handle)
+        Until 'only owned decoy became foreground and old badges vanished' 2000 {
+            [SemanticOracle]::GetForegroundWindow() -eq $decoy.Handle -and
+                -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+        }
+        # Deliberately send no synthetic key to the decoy or another window.
+        Pump 550
+        if ([SemanticOracle]::GetForegroundWindow() -ne $decoy.Handle) { throw 'Focus witness was interrupted' }
+        Assert-Cursor $saved.X $saved.Y
+        Assert-NoMixedDpiMouseOutput
+        if ($decoy.ClickCount -ne 0) { throw 'Owned decoy received a click' }
+        $result.focus_loss_no_output = $true
+        $result.zero_mouse_button_output = $true
+        $result.stage = 'done'
+        $result.outcome = 'pass'
+    } finally {
+        try {
+            $result | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $Evidence 'mixed-dpi-result.json')
+        } finally {
+            if ($decoy) { $decoy.Dispose() }
+        }
+    }
+}
 try {
     $form = New-Object SemanticFixtureHost
     $form.Show()
@@ -264,7 +442,17 @@ try {
     $env:CLICKLESS_SETTINGS_UI = 'native'
     $env:LOCALAPPDATA = $isolatedLocal
     $env:CLICKLESS_NO_DIALOG = '1'
+    if ($MixedDpiOnly) {
+        $executableHash = (Get-SemanticEvidenceSha256 $Executable).ToLowerInvariant()
+    }
     $daemon = Start-Process -FilePath $Executable -ArgumentList @('--no-tray', '--config', ('"' + $config + '"')) -PassThru
+    if ($MixedDpiOnly) {
+        $imagePath = [SemanticOracle]::ProcessImage($daemon.Handle)
+        if (-not [SemanticOracle]::SameFile((Resolve-Path -LiteralPath $Executable).Path, $imagePath) -or
+            (Get-SemanticEvidenceSha256 $imagePath).ToLowerInvariant() -cne $executableHash) {
+            throw 'Mixed-DPI daemon image identity or byte hash changed before the acceptance test'
+        }
+    }
     Until 'daemon grid overlay creation' 10000 {
         [SemanticOracle]::OwnsWindow('Clickless grid overlay', [uint32]$daemon.Id)
     }
@@ -293,6 +481,11 @@ try {
     Write-Host "Independent UIA point within WinForms control: $expectedX,$expectedY (center $($center.X),$($center.Y))"
     if (-not [SemanticOracle]::SetCursorPos($start.X, $start.Y)) { throw 'Cannot set fixture start cursor' }
     Assert-Cursor $start.X $start.Y
+
+    if ($MixedDpiOnly) {
+        Invoke-MixedDpiFixture
+        return
+    }
 
     if ($ParityOnly) {
         [SemanticOracle]::Key($form.Handle, 0x77, $nonce)

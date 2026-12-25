@@ -41,6 +41,20 @@ public static class SemanticOracle {
     [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
     [DllImport("user32.dll", SetLastError=true)] private static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
+    [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
+    public static uint OwnedWindowDpi(IntPtr hwnd, uint expectedPid) {
+        OwnedBounds(hwnd, expectedPid);
+        uint dpi = GetDpiForWindow(hwnd);
+        if (dpi == 0) throw new InvalidOperationException("Fixture window DPI unavailable");
+        return dpi;
+    }
+    public static IntPtr OwnedWindowMonitor(IntPtr hwnd, uint expectedPid) {
+        OwnedBounds(hwnd, expectedPid);
+        IntPtr monitor = MonitorFromWindow(hwnd, 0); // NULL if no monitor intersects.
+        if (monitor == IntPtr.Zero) throw new InvalidOperationException("Fixture monitor unavailable");
+        return monitor;
+    }
     public static RECT OwnedBounds(IntPtr hwnd, uint expectedPid) {
         uint pid;
         RECT rect;

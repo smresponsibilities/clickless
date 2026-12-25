@@ -147,3 +147,23 @@ Only the fixture build and the timed 50-control section enable this marked trace
 In Windows F7 results, **Tab/Down** now move forward and **Shift+Tab/Up** move backward across page boundaries rather than wrapping the current twelve matches forever. At the outer ends they wrap across the result set. Page Up/Down and Home/End remain direct jumps with no automatic focus. Crossing a page resets Click/Focus mode and any typed label prefix; the next painted, directly visible badge is highlighted in Move mode. If a crowded page has only overflow labels, it highlights nothing and Enter does not select a result; continue browsing or narrow the query. A separate Enter after the painted focus is required, followed by the existing native target and foreground checks. No names are newly read or persisted. See [Windows keyboard interactions](https://learn.microsoft.com/windows/apps/develop/input/keyboard-interactions).
 
 The independent WinForms parity fixture now crosses a 12/2 split in both directions, observes the real highlighted pixels, and requires an unchanged pointer and click counter during navigation. The existing page-jump and exact-move controls stay in place. Native tests require an isolated Windows run.
+
+### Optional mixed-DPI native acceptance lane
+
+Run this only in a **disposable GitHub Actions Windows desktop** that already has two attached monitors at different scale settings. It is not part of the default hosted matrix; a single display, mirrored monitor handle, or identical measured DPI cannot pass. Do not set the isolated-runner marker manually on a live desktop. The fixture does not change Windows display settings or inject input into other applications.
+
+From the clean checked-out commit on that runner:
+
+```powershell
+$sha = git rev-parse HEAD
+cargo build -p clickless --no-default-features --features semantic-hints,test-fixture-target --locked
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$exe = (Resolve-Path '.\target\debug\clickless.exe').Path
+$binary = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash.ToLowerInvariant()
+$evidence = Join-Path $env:RUNNER_TEMP 'semantic-mixed-dpi'
+powershell.exe -NoProfile -STA -File .\crates\clickless-cli\tests\fixtures\semantic-interaction.ps1 -Executable $exe -Evidence $evidence -MixedDpiOnly -ExpectedSha $sha
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+python scripts/check_semantic_mixed_dpi.py (Join-Path $evidence 'mixed-dpi-result.json') --expected-sha $sha --expected-binary $binary
+```
+
+The lane measures [GetDpiForWindow](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-getdpiforwindow) and distinct [MonitorFromWindow](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-monitorfromwindow) witnesses on the same owned per-monitor-v2 HWND. It compares two fresh visible badge moves with separate UI Automation clickable points, rejects the old badge after moving that same window to a different monitor/DPI, and requires no move or mouse-button events when an owned decoy steals foreground. The saved checkout and executable hashes identify the test inputs; one cannot substitute for the other. This proves a real monitor/DPI transition, not a provider point spanning a seam, and does not certify other apps, scaling combinations, or packaged aliases. Keep the JSON and synthetic screenshots (or the first failing stage) for exact-head review.

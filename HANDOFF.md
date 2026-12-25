@@ -32,3 +32,7 @@ Red: the existing 50-control artifact dropped the first failed sample; success-o
 ## Continuous F7 ranked navigation (#43)
 
 Red: Tab/arrow traversal wrapped inside the current page, requiring a separate paging chord to reach lower results. The new dense navigation regressions failed against the prior head before implementation. One navigation step now focuses a currently visible badge or crosses to a new Move-only page, and the new visible edge gets focus only after the frame succeeds. Overflow-only pages have no action target; queued Enter before paint is rejected. The WinForms oracle now checks real focus pixels for backward and forward traversal across pages, without moving or clicking. Native exact-head execution remains open.
+
+## Native mixed-DPI acceptance lane (#43)
+
+Red: the ordinary one-monitor WinForms oracle could not certify the same foreground HWND crossing displays with genuinely different DPI. The opt-in fixture requires two distinct usable monitor handles and different native DPI on the same process-owned HWND, then checks two fresh exact moves, stale-badge rejection after the transition, and foreground loss to an owned synthetic decoy. No new product input logic, display changes, launch permissions, or hosted jobs. Native execution requires a disposable mixed-DPI Windows desktop; a missing or not-run receipt is not a pass. Run the independent receipt reader against the exact clean-source and executable hashes when that desktop is available.
