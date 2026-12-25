@@ -97,7 +97,8 @@ $prefix = $InstallDir.TrimEnd('\') + '\'
 $names = if ($App -eq 'diypets') { @('diypets','diypets-settings','diypets-creator') } else { @('clickless','clickless-settings') }
 function Get-InstalledProcesses {
     @(Get-Process -Name $names -ErrorAction SilentlyContinue | Where-Object {
-        $_.SessionId -eq $session -and $_.Path -and $_.Path.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)
+        $path = $_.Path
+        $_.SessionId -eq $session -and -not [string]::IsNullOrEmpty($path) -and $path.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)
     })
 }
 $startedProcesses = New-Object 'System.Collections.Generic.List[System.Diagnostics.Process]'
