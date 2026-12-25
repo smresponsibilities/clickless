@@ -13,6 +13,47 @@ pub const MAX_QUERY_BYTES: usize = 128;
 pub const MAX_TYPED_QUERY: usize = 24;
 const MAX_HEX_DIGITS: usize = 6;
 
+/// A ranked result view, never an authorization to select or move.
+pub const SEARCH_PAGE_SIZE: usize = 12;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageTurn {
+    Previous,
+    Next,
+    First,
+    Last,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SearchPage(usize);
+
+impl SearchPage {
+    pub fn position(self, count: usize) -> Option<(usize, usize)> {
+        let pages = count.div_ceil(SEARCH_PAGE_SIZE);
+        (count <= MAX_TARGETS && self.0 < pages).then_some((self.0 + 1, pages))
+    }
+
+    pub fn visible(self, ranked: &[u64]) -> Option<&[u64]> {
+        if ranked.is_empty() {
+            return (self.0 == 0).then_some(ranked);
+        }
+        self.position(ranked.len())?;
+        let start = self.0 * SEARCH_PAGE_SIZE;
+        Some(&ranked[start..(start + SEARCH_PAGE_SIZE).min(ranked.len())])
+    }
+
+    pub fn turn(self, count: usize, direction: PageTurn) -> Option<Self> {
+        let (_, pages) = self.position(count)?;
+        let last = pages - 1;
+        Some(Self(match direction {
+            PageTurn::Previous => self.0.saturating_sub(1),
+            PageTurn::Next => (self.0 + 1).min(last),
+            PageTurn::First => 0,
+            PageTurn::Last => last,
+        }))
+    }
+}
+
 pub fn is_query_character(ch: char) -> bool {
     ch == ' '
         || ch.is_alphanumeric()
@@ -373,6 +414,67 @@ mod tests {
             assert!(draft.insert(ch));
         }
         draft
+    }
+
+    #[test]
+    fn changing_pages_clears_the_label_prefix_and_excludes_previous_targets() {
+        use crate::grid::Rect;
+        use crate::hints::{HintSession, Outcome, Target};
+
+        let ranked: Vec<_> = (1..=29).collect();
+        let targets = ranked
+            .iter()
+            .map(|&id| Target {
+                id,
+                bounds: Rect::new(id as i64 * 64, 10, 48, 20),
+            })
+            .collect();
+        let mut hints = HintSession::new(1, targets).unwrap();
+        let first = SearchPage::default();
+        assert!(hints.filter(first.visible(&ranked).unwrap()));
+        let old = hints.visible().next().unwrap().label.clone();
+        assert_eq!(
+            hints.press(old.chars().next().unwrap(), 1),
+            Outcome::Pending
+        );
+        assert!(!hints.prefix().is_empty());
+
+        let last = first.turn(ranked.len(), PageTurn::Last).unwrap();
+        assert!(hints.filter(last.visible(&ranked).unwrap()));
+        assert!(hints.prefix().is_empty());
+        for ch in old.chars() {
+            assert!(!matches!(hints.press(ch, 1), Outcome::Selected { .. }));
+        }
+        assert!(hints.filter(last.visible(&ranked).unwrap()));
+        let fresh = hints.visible().next().unwrap().clone();
+        let chosen = fresh
+            .label
+            .chars()
+            .fold(Outcome::Pending, |_, ch| hints.press(ch, 1));
+        assert_eq!(
+            chosen,
+            Outcome::Selected {
+                generation: 1,
+                target: fresh.target
+            }
+        );
+    }
+
+    #[test]
+    fn dense_results_keep_rank_and_never_wrap_or_include_hidden_ids() {
+        let ranked: Vec<_> = (1..=29).rev().collect();
+        let first = SearchPage::default();
+        assert_eq!(first.position(ranked.len()), Some((1, 3)));
+        assert_eq!(first.visible(&ranked).unwrap(), &ranked[..12]);
+        let second = first.turn(ranked.len(), PageTurn::Next).unwrap();
+        assert_eq!(second.visible(&ranked).unwrap(), &ranked[12..24]);
+        let last = second.turn(ranked.len(), PageTurn::Last).unwrap();
+        assert_eq!(last.visible(&ranked).unwrap(), &ranked[24..]);
+        assert_eq!(last.turn(ranked.len(), PageTurn::Next), Some(last));
+        assert_eq!(last.turn(ranked.len(), PageTurn::First), Some(first));
+        assert_eq!(first.turn(ranked.len(), PageTurn::Previous), Some(first));
+        assert_eq!(last.visible(&[1, 2]), None);
+        assert_eq!(first.position(MAX_TARGETS + 1), None);
     }
 
     #[test]

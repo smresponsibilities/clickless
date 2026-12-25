@@ -143,6 +143,15 @@ function Get-FocusedButton {
         return 'neither'
     } finally { $image.Dispose() }
 }
+function Get-VisibleSearchPage($controls) {
+    if (-not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) { return }
+    $image = Capture-Fixture
+    try {
+        for ($entry = 0; $entry -lt $controls.Count; $entry++) {
+            if (Test-BadgePanel $image $controls[$entry]) { $entry }
+        }
+    } finally { $image.Dispose() }
+}
 function Test-DoubleGlyph($bitmap, $control, [string]$code) {
     $glyphs = @{
         l = @(12, 4, 4, 4, 4, 14, 0)
@@ -724,6 +733,76 @@ label = "g"
                 $form.SetFixtureLayout($originalLayout)
             }
         }
+        Until 'previous layout session fully closed' 3500 {
+            -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+        }
+        $pageStartPoint = [SemanticOracle]::Cursor()
+        $pageStartClicks = $form.ClickCount
+        $form.ClientSize = New-Object Drawing.Size(620, 430)
+        $button.SetBounds(120, 290, 200, 55)
+        $other.SetBounds(120, 350, 200, 55)
+        $paging = @()
+        for ($idx = 0; $idx -lt 14; $idx++) {
+            $control = $form.AddButton(("Paging {0:00}" -f $idx))
+            $control.SetBounds((14 + 145 * ($idx % 4)), (14 + 54 * [Math]::Floor($idx / 4)), 125, 42)
+            $paging += $control
+        }
+        Pump 100
+        [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+        Until 'all 14 new WinForms controls have physical labels' 2500 {
+            @(Get-VisibleSearchPage $paging).Count -eq 14
+        }
+        foreach ($vk in @(0x76, 0x50, 0x41, 0x47, 0x49, 0x4e, 0x47, 0x0d)) {
+            [SemanticOracle]::Key($form.Handle, [byte]$vk, $nonce)
+            Pump 85
+        }
+        Until 'first bounded page of 12 ranked labels' 2500 {
+            @(Get-VisibleSearchPage $paging).Count -eq 12
+        }
+        $firstPage = @(Get-VisibleSearchPage $paging)
+        [SemanticOracle]::Key($form.Handle, 0x22, $nonce)
+        Until 'last page has exactly the two omitted results' 1500 {
+            $next = @(Get-VisibleSearchPage $paging)
+            $next.Count -eq 2 -and @($next | Where-Object { $firstPage -contains $_ }).Count -eq 0
+        }
+        $lastPage = @(Get-VisibleSearchPage $paging)
+        [SemanticOracle]::Key($form.Handle, 0x24, $nonce)
+        Until 'Home restores precisely the first set without choosing' 1500 {
+            (@(Get-VisibleSearchPage $paging) -join ',') -eq ($firstPage -join ',')
+        }
+        # Arm Click explicitly on page one; End must discard that mode and
+        # focus. A later page-two Tab/Enter uses the new Move state only.
+        [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
+        Pump 100
+        [SemanticOracle]::Key($form.Handle, 0x23, $nonce)
+        Until 'End restores the last set with no stale focus' 1500 {
+            (@(Get-VisibleSearchPage $paging) -join ',') -eq ($lastPage -join ',')
+        }
+        $beforePagedAction = [SemanticOracle]::Cursor()
+        if ($beforePagedAction.X -ne $pageStartPoint.X -or $beforePagedAction.Y -ne $pageStartPoint.Y -or
+            $form.ClickCount -ne $pageStartClicks) {
+            throw 'Paging or arming an action moved or clicked'
+        }
+        [SemanticOracle]::Key($form.Handle, 0x09, $nonce)
+        $script:pagedFocus = $null
+        Until 'Tab paints the newly chosen target on the last page' 1500 {
+            $image = Capture-Fixture
+            try {
+                $focus = @($lastPage | Where-Object { Test-FocusedBadge $image $paging[$_] })
+                if ($focus.Count -ne 1) { return $false }
+                $script:pagedFocus = $paging[$focus[0]]
+                return $true
+            } finally { $image.Dispose() }
+        }
+        $pageDestination = Get-IndependentPoint $script:pagedFocus
+        [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
+        Until 'new page result moved to its independent point' 1500 {
+            $cursor = [SemanticOracle]::Cursor()
+            $cursor.X -eq $pageDestination.X -and $cursor.Y -eq $pageDestination.Y
+        }
+        if ($form.ClickCount -ne $pageStartClicks) {
+            throw 'A Click armed on the previous page escaped onto the new target'
+        }
         @{
             focus_armed_without_output = $true
             exact_focus_without_move_or_click = $true
@@ -741,6 +820,8 @@ label = "g"
             read_only_alias_preview_denied_unattested_process = $true
             french_direct_accent_after_rejected_dead_key = $true
             layout_change_before_selection_caused_zero_output = $true
+            ranked_search_pages_showed_disjoint_results = $true
+            page_change_cleared_previously_armed_click = $true
             initials_filtered_without_moving_or_clicking = $true
             ranked_focus_cycled_with_no_cursor_or_click = $true
             reverse_tab_cycled_without_output = $true

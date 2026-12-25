@@ -14,7 +14,7 @@ use clickless_core::hints::presentation::{
     semantic_frame_with_status, status_frame, unicode_entry_frame,
 };
 use clickless_core::hints::scroll::ScrollDirection;
-use clickless_core::hints::search::{QueryDraft, QueryEdit, UnicodeEntry};
+use clickless_core::hints::search::{PageTurn, QueryDraft, QueryEdit, SearchPage, UnicodeEntry};
 use clickless_core::hints::snapshot::{
     DiscoverySnapshot, PointOrigin, SelectionToken, SemanticRole,
 };
@@ -82,6 +82,7 @@ enum Intent {
     EraseWord,
     SubmitSearch,
     NavigateResults { backward: bool },
+    ChangeSearchPage(PageTurn),
     ActivateResult,
     StartScroll,
     ScrollDirection(ScrollDirection),
@@ -145,6 +146,7 @@ struct Capture {
     cancelled: bool,
     query_mode: bool,
     search_results: bool,
+    search_paged: bool,
     result_focused: bool,
     scroll_mode: bool,
     // A suppressed physical Shift may not be visible to GetAsyncKeyState.
@@ -163,6 +165,7 @@ impl Capture {
             cancelled: false,
             query_mode: false,
             search_results: false,
+            search_paged: false,
             result_focused: false,
             scroll_mode: false,
             result_shifts: [None; 2],
@@ -183,6 +186,7 @@ impl Capture {
 
     fn clear_results(&mut self) {
         self.search_results = false;
+        self.search_paged = false;
         self.result_focused = false;
     }
 
@@ -360,6 +364,17 @@ impl Capture {
         } else {
             None
         };
+        let turn_page = if self.search_paged && !self.query_mode && !self.scroll_mode {
+            match key.vk {
+                0x21 => Some(PageTurn::Previous),
+                0x22 => Some(PageTurn::Next),
+                HOME => Some(PageTurn::First),
+                END => Some(PageTurn::Last),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let result_navigation = self.search_results
             && !self.query_mode
             && !self.scroll_mode
@@ -371,6 +386,7 @@ impl Capture {
                 || alternate_button.is_some()
                 || (!self.query_mode && !self.scroll_mode && matches!(key.vk, FOCUS | SAVED))
                 || result_navigation
+                || turn_page.is_some()
                 || edit_query.is_some()
                 || (self.query_mode && matches!(key.vk, UNICODE | ERASE_WORD))
                 || if self.query_mode {
@@ -421,6 +437,8 @@ impl Capture {
                 Intent::ToggleFocus
             } else if let Some(button) = alternate_button {
                 Intent::ToggleClick(button)
+            } else if let Some(direction) = turn_page {
+                Intent::ChangeSearchPage(direction)
             } else if result_navigation {
                 Intent::NavigateResults {
                     backward: key.vk == UP,
@@ -665,6 +683,7 @@ struct Session {
     unicode_entry: Option<UnicodeEntry>,
     submitted_query: Option<QueryDraft>,
     ranked_matches: Vec<u64>,
+    search_page: SearchPage,
     focused_match: Option<u64>,
     search_until: Option<Instant>,
     saved_until: Option<Instant>,
@@ -1126,6 +1145,7 @@ impl Runtime {
             unicode_entry: None,
             submitted_query: None,
             ranked_matches: Vec::new(),
+            search_page: SearchPage::default(),
             focused_match: None,
             search_until: None,
             saved_until: None,
@@ -1149,6 +1169,11 @@ impl Runtime {
             .ok_or("No active semantic snapshot")?;
         let monitors: Vec<_> = snapshot.monitors().iter().map(|m| m.bounds).collect();
         let session = self.session.as_ref().ok_or("No semantic session")?;
+        let page_position =
+            (!session.saved_board && !session.scroll_mode && session.submitted_query.is_some())
+                .then(|| session.search_page.position(session.ranked_matches.len()))
+                .flatten()
+                .filter(|&(_, pages)| pages > 1);
         let mut frame = if session.saved_board {
             semantic_frame_with_status(
                 self.controller.visible(),
@@ -1176,11 +1201,28 @@ impl Runtime {
                 Some(&status),
             )?
         } else {
-            let text = session.action.banner(
-                session.submitted_query.is_some(),
-                session.focused_match.is_some(),
-                snapshot.truncated(),
-            );
+            let text = if let Some((page, total)) = page_position {
+                format!(
+                    "{} / {page} of {total} / pgup pgdn{}{}",
+                    session.action.label(),
+                    if session.focused_match.is_some() {
+                        " / enter"
+                    } else {
+                        " / tab"
+                    },
+                    if snapshot.truncated() {
+                        " / partial"
+                    } else {
+                        ""
+                    },
+                )
+            } else {
+                session.action.banner(
+                    session.submitted_query.is_some(),
+                    session.focused_match.is_some(),
+                    snapshot.truncated(),
+                )
+            };
             semantic_frame_with_status(
                 self.controller.visible(),
                 &monitors,
@@ -1209,6 +1251,7 @@ impl Runtime {
             .ok_or("No semantic session")?
             .presentation = Some(frame);
         self.capture.search_results = search_results;
+        self.capture.search_paged = page_position.is_some();
         self.capture.result_focused = result_focused;
         self.capture.ready = true;
         #[cfg(feature = "test-fixture-target")]
@@ -1238,6 +1281,7 @@ impl Runtime {
             session.selected_action = None;
             session.submitted_query = None;
             session.ranked_matches.clear();
+            session.search_page = SearchPage::default();
             session.focused_match = None;
             self.capture.clear_results();
             self.capture.ready = false;
@@ -1268,6 +1312,7 @@ impl Runtime {
             session.scroll_mode = true;
             session.submitted_query = None;
             session.ranked_matches.clear();
+            session.search_page = SearchPage::default();
             session.focused_match = None;
             self.capture.clear_results();
             session.scroll_direction = None;
@@ -1317,6 +1362,7 @@ impl Runtime {
             session.action = Action::Move;
             session.selected_action = None;
             session.ranked_matches.clear();
+            session.search_page = SearchPage::default();
             session.focused_match = None;
             self.capture.clear_results();
             session.presentation = None;
@@ -1442,6 +1488,32 @@ impl Runtime {
             return Ok(());
         }
         let outcome = match intent {
+            Intent::ChangeSearchPage(turn) => {
+                if !self.capture.search_paged || session.presentation.is_none() {
+                    return Err("Search pages unavailable".into());
+                }
+                let next = session
+                    .search_page
+                    .turn(session.ranked_matches.len(), turn)
+                    .ok_or("Search page missing")?;
+                if next == session.search_page {
+                    return Ok(());
+                }
+                let ids = next
+                    .visible(&session.ranked_matches)
+                    .ok_or("Invalid search page")?;
+                if !self.controller.filter(ids, scope, now) {
+                    return Err("Semantic search scope changed".into());
+                }
+                session.search_page = next;
+                // A different set of visible targets must start move-only,
+                // with no label prefix or ranked focus carried forward.
+                session.action = Action::Move;
+                session.selected_action = None;
+                session.focused_match = None;
+                self.capture.clear_results();
+                return self.redraw();
+            }
             Intent::NavigateResults { backward } => {
                 if !self.capture.search_results || !self.controller.touch(scope, now) {
                     return Err("Search results unavailable".into());
@@ -1639,7 +1711,12 @@ impl Runtime {
                 .ok_or("Semantic snapshot missing")?;
             let present: HashSet<_> = snapshot.candidates().iter().map(|c| c.target.id).collect();
             let ids: Vec<_> = ids.into_iter().filter(|id| present.contains(id)).collect();
-            if !self.controller.filter(&ids, scope, millis(clock)) {
+            session.search_page = SearchPage::default();
+            let first = session
+                .search_page
+                .visible(&ids)
+                .ok_or("Invalid first search page")?;
+            if !self.controller.filter(first, scope, millis(clock)) {
                 return Err("Semantic search scope changed".into());
             }
             if session.submitted_query.is_none() {
@@ -2455,6 +2532,42 @@ mod tests {
         assert!(capture.queue.is_empty());
         assert!(capture.cancelled);
         assert!(!capture.result_focused);
+    }
+
+    #[test]
+    fn page_navigation_owns_one_ready_result_key_only_and_cannot_queue_a_selection() {
+        for (vk, direction) in [
+            (0x21, PageTurn::Previous),
+            (0x22, PageTurn::Next),
+            (HOME, PageTurn::First),
+            (END, PageTurn::Last),
+        ] {
+            let mut c = Capture::new(ACTIVATION);
+            c.active = true;
+            c.ready = true;
+            c.search_paged = true;
+            for down in [true, true, false] {
+                assert_eq!(c.key(key(vk, down, false), true, false, false), Some(true));
+            }
+            assert_eq!(
+                c.queue.pop_front(),
+                Some(Intent::ChangeSearchPage(direction))
+            );
+            assert!(c.queue.is_empty() && c.owners.is_empty());
+
+            c.search_paged = false;
+            assert_eq!(c.key(key(vk, true, false), true, false, false), None);
+            assert!(c.queue.is_empty());
+        }
+        let mut c = Capture::new(ACTIVATION);
+        c.active = true;
+        c.ready = true;
+        c.search_paged = true;
+        c.search_results = true;
+        c.result_focused = true;
+        c.key(key(0x22, true, false), true, false, false);
+        c.key(key(ENTER, true, false), true, false, false);
+        assert!(!c.pending_matches_presentation(false));
     }
 
     #[test]
