@@ -123,6 +123,11 @@ public sealed class SemanticFixtureHost : IDisposable {
         private int targetClicks;
         private int mouseDown;
         private int mouseUp;
+        private int rightDown, rightUp, middleDown, middleUp;
+        public int RightDownCount { get { return Volatile.Read(ref rightDown); } }
+        public int RightUpCount { get { return Volatile.Read(ref rightUp); } }
+        public int MiddleDownCount { get { return Volatile.Read(ref middleDown); } }
+        public int MiddleUpCount { get { return Volatile.Read(ref middleUp); } }
         public int ClickCount { get { return Volatile.Read(ref targetClicks); } }
         public int MouseDownCount { get { return Volatile.Read(ref mouseDown); } }
         public int MouseUpCount { get { return Volatile.Read(ref mouseUp); } }
@@ -134,9 +139,13 @@ public sealed class SemanticFixtureHost : IDisposable {
             button.Click += delegate { Interlocked.Increment(ref targetClicks); };
             button.MouseDown += delegate(object sender, MouseEventArgs args) {
                 if (args.Button == MouseButtons.Left) Interlocked.Increment(ref mouseDown);
+                else if (args.Button == MouseButtons.Right) Interlocked.Increment(ref rightDown);
+                else if (args.Button == MouseButtons.Middle) Interlocked.Increment(ref middleDown);
             };
             button.MouseUp += delegate(object sender, MouseEventArgs args) {
                 if (args.Button == MouseButtons.Left) Interlocked.Increment(ref mouseUp);
+                else if (args.Button == MouseButtons.Right) Interlocked.Increment(ref rightUp);
+                else if (args.Button == MouseButtons.Middle) Interlocked.Increment(ref middleUp);
             };
         }
         public IntPtr Handle { get { return handle; } }

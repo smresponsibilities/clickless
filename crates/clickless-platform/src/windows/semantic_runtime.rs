@@ -3,7 +3,7 @@
 use super::hint_probe::daemon_scope::{DaemonScope, DaemonWatch};
 use super::hint_probe::transport::Worker;
 use super::overlay::WindowsOverlay;
-use clickless_core::backend::OutputBackend;
+use clickless_core::backend::{Button, OutputBackend};
 use clickless_core::config::SemanticHotkey;
 use clickless_core::hints::Outcome;
 use clickless_core::hints::key_ownership::{KeyOwnership, Owner, PhysicalKeyId};
@@ -41,8 +41,8 @@ const UP: u32 = 0x26;
 const DOWN: u32 = 0x28;
 const ERASE_WORD: u32 = 0x71; // F2, scoped to the active search editor.
 const UNICODE: u32 = 0x72; // F3, only inside the search editor.
-const HALF_UP: u32 = 0x73; // F4, only in scroll mode.
-const HALF_DOWN: u32 = 0x74; // F5, only in scroll mode.
+const F4: u32 = 0x73; // Right click in hints; half page up in Scroll.
+const F5: u32 = 0x74; // Middle click in hints; half page down in Scroll.
 const SCROLL: u32 = 0x75; // F6, only while semantic labels are active.
 const SEARCH: u32 = 0x76; // F7, only while semantic labels are active.
 const QUEUE_CAP: usize = 16;
@@ -54,7 +54,7 @@ enum Intent {
     Activate,
     Letter(char),
     Backspace,
-    ToggleClick,
+    ToggleClick(Button),
     StartSearch,
     QueryChar(char),
     UnicodeEntry,
@@ -208,8 +208,17 @@ impl Capture {
                 0x22 => Some(ScrollDirection::PageDown),
                 0x24 => Some(ScrollDirection::Top),
                 0x23 => Some(ScrollDirection::Bottom),
-                HALF_UP => Some(ScrollDirection::HalfPageUp),
-                HALF_DOWN => Some(ScrollDirection::HalfPageDown),
+                F4 => Some(ScrollDirection::HalfPageUp),
+                F5 => Some(ScrollDirection::HalfPageDown),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let alternate_button = if !self.query_mode && !self.scroll_mode {
+            match key.vk {
+                F4 => Some(Button::Right),
+                F5 => Some(Button::Middle),
                 _ => None,
             }
         } else {
@@ -223,6 +232,7 @@ impl Capture {
             && (key.vk == self.activation
                 || matches!(key.vk, ESC | BACKSPACE | ENTER | SEARCH | SCROLL)
                 || direction.is_some()
+                || alternate_button.is_some()
                 || result_navigation
                 || (self.query_mode && matches!(key.vk, UNICODE | ERASE_WORD))
                 || if self.query_mode {
@@ -267,6 +277,8 @@ impl Capture {
                 Intent::ScrollDirection(direction)
             } else if key.vk == SEARCH {
                 Intent::StartSearch
+            } else if let Some(button) = alternate_button {
+                Intent::ToggleClick(button)
             } else if result_navigation {
                 Intent::NavigateResults {
                     backward: key.vk == UP,
@@ -277,7 +289,7 @@ impl Capture {
                 } else if self.search_results && self.result_focused && !self.scroll_mode {
                     Intent::ActivateResult
                 } else {
-                    Intent::ToggleClick
+                    Intent::ToggleClick(Button::Left)
                 }
             } else if let Some(ch) = query_char {
                 Intent::QueryChar(ch)
@@ -410,6 +422,57 @@ fn take_fixture_fault() -> Result<Option<FixtureFault>, String> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    Move,
+    Click(Button),
+}
+
+impl Action {
+    fn toggle(self, button: Button) -> Self {
+        let requested = Self::Click(button);
+        if self == requested {
+            Self::Move
+        } else {
+            requested
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Move => "move",
+            Self::Click(Button::Left) => "left click",
+            Self::Click(Button::Right) => "right click",
+            Self::Click(Button::Middle) => "middle click",
+        }
+    }
+
+    fn banner(self, filtered: bool, focused: bool, partial: bool) -> String {
+        let qualifier = if partial { " / partial" } else { "" };
+        let help = match (self, filtered, focused) {
+            (_, true, true) => " / enter acts / tab / f7",
+            (Self::Move, true, false) => " / tab / enter left / f4 right/f5 mid",
+            (Self::Move, false, _) if partial => " / enter left / f4 right / f5 mid",
+            (Self::Move, false, _) => " / enter left / f4 right / f5 mid / f6 f7",
+            (Self::Click(Button::Left), true, false) => " / tab or label / enter move",
+            (Self::Click(Button::Right), true, false) => " / tab or label / f4 move",
+            (Self::Click(Button::Middle), true, false) => " / tab or label / f5 move",
+            (Self::Click(Button::Left), false, _) => " / label / enter move / f7",
+            (Self::Click(Button::Right), false, _) => " / label / f4 move / f7",
+            (Self::Click(Button::Middle), false, _) => " / label / f5 move / f7",
+        };
+        format!("{}{qualifier}{help}", self.label())
+    }
+
+    fn verified(self, selected: Option<Self>, post_hover: bool) -> Result<Self, &'static str> {
+        if selected == Some(self) && post_hover == matches!(self, Self::Click(_)) {
+            Ok(self)
+        } else {
+            Err("Semantic action did not match its verified phase")
+        }
+    }
+}
+
 struct Session {
     #[cfg(feature = "test-fixture-target")]
     fixture_fault: Option<FixtureFault>,
@@ -424,7 +487,9 @@ struct Session {
     discovery_until: Instant,
     last_check: Instant,
     verify_until: Option<Instant>,
-    click_armed: bool,
+    action: Action,
+    // Frozen at selection, never inferred from a late worker reply.
+    selected_action: Option<Action>,
     click_positioned: bool,
     query: Option<String>,
     unicode_entry: Option<UnicodeEntry>,
@@ -852,7 +917,8 @@ impl Runtime {
             discovery_until: until,
             last_check: started,
             verify_until: None,
-            click_armed: false,
+            action: Action::Move,
+            selected_action: None,
             click_positioned: false,
             query: None,
             unicode_entry: None,
@@ -889,31 +955,16 @@ impl Runtime {
                 )),
             )?
         } else {
-            let filtered = session.submitted_query.is_some();
-            let text = match (
-                session.click_armed,
-                filtered,
-                snapshot.truncated(),
+            let text = session.action.banner(
+                session.submitted_query.is_some(),
                 session.focused_match.is_some(),
-            ) {
-                (true, true, true, true) => "partial / tab / enter clicks / f7",
-                (true, true, false, true) => "tab or arrows / enter clicks / f7",
-                (false, true, true, true) => "partial / tab / enter moves / f7",
-                (false, true, false, true) => "tab or arrows / enter moves / f7",
-                (true, true, true, false) => "click / partial / tab / enter move",
-                (true, true, false, false) => "click / tab or label / enter move / f7",
-                (false, true, true, false) => "partial / tab or label / enter arms click / f7",
-                (false, true, false, false) => "tab or label / f7 edit / enter arms click",
-                (true, false, true, _) => "click / partial / enter move / esc",
-                (true, false, false, _) => "click / enter move / f7 search / esc",
-                (false, false, true, _) => "move / partial / f7 search / f6 scroll / esc",
-                (false, false, false, _) => "move / enter click / f7 search / f6 scroll / esc",
-            };
+                snapshot.truncated(),
+            );
             semantic_frame_with_status(
                 self.controller.visible(),
                 &monitors,
                 snapshot.truncated(),
-                Some(text),
+                Some(&text),
             )?
         };
         if let Some(focused) = session.focused_match
@@ -927,9 +978,7 @@ impl Runtime {
         let result_focused = frame.focused_target().is_some();
         // Until the new focus has actually painted, an action belongs to no
         // current results frame. Keep the hook's one-event boundary intact.
-        if session.submitted_query.is_some() {
-            self.capture.ready = false;
-        }
+        self.capture.ready = false;
         self.show(&frame)?;
         if !self.capture.active || self.capture.cancelled {
             return Err("Semantic presentation interrupted".into());
@@ -964,7 +1013,8 @@ impl Runtime {
             session.request = request;
             session.scope = None;
             session.presentation = None;
-            session.click_armed = false;
+            session.action = Action::Move;
+            session.selected_action = None;
             session.scroll_mode = true;
             session.submitted_query = None;
             session.ranked_matches.clear();
@@ -996,7 +1046,7 @@ impl Runtime {
             session.scroll_direction = Some(direction);
             return self.redraw();
         }
-        if session.scroll_mode && matches!(intent, Intent::StartSearch | Intent::ToggleClick) {
+        if session.scroll_mode && matches!(intent, Intent::StartSearch | Intent::ToggleClick(_)) {
             return Err("Scroll mode cannot search or click".into());
         }
         if session.scroll_mode
@@ -1009,7 +1059,8 @@ impl Runtime {
             if !self.controller.touch(scope, now) {
                 return Err("Search generation expired".into());
             }
-            session.click_armed = false;
+            session.action = Action::Move;
+            session.selected_action = None;
             session.ranked_matches.clear();
             session.focused_match = None;
             self.capture.clear_results();
@@ -1165,8 +1216,8 @@ impl Runtime {
                 self.controller.backspace(scope, now)
             }
             Intent::Activate => return Err("Unexpected semantic activation".into()),
-            Intent::ToggleClick => {
-                session.click_armed = !session.click_armed;
+            Intent::ToggleClick(button) => {
+                session.action = session.action.toggle(button);
                 return self.redraw();
             }
             Intent::StartSearch
@@ -1214,10 +1265,12 @@ impl Runtime {
                         direction: session.scroll_direction.ok_or("Scroll direction missing")?,
                         until,
                     }
-                } else if session.click_armed {
-                    Command::PrepareClick(Verify { token, until })
                 } else {
-                    Command::Verify(Verify { token, until })
+                    session.selected_action = Some(session.action);
+                    match session.action {
+                        Action::Click(_) => Command::PrepareClick(Verify { token, until }),
+                        Action::Move => Command::Verify(Verify { token, until }),
+                    }
                 };
                 session
                     .commands
@@ -1407,7 +1460,11 @@ impl Runtime {
                 Ok(())
             }
             Reply::ClickPrepared(result) => {
-                if session.scroll_mode || !session.click_armed || session.click_positioned {
+                if session.scroll_mode
+                    || !matches!(session.selected_action, Some(Action::Click(_)))
+                    || session.selected_action != Some(session.action)
+                    || session.click_positioned
+                {
                     return Err("Unexpected click preparation".into());
                 }
                 let observed = result?;
@@ -1465,13 +1522,16 @@ impl Runtime {
                 {
                     return Err("Semantic point expired or interrupted before output".into());
                 }
-                if session.click_armed {
-                    if !session.click_positioned {
-                        return Err("Click lacks post-move verification".into());
+                // Only the button armed in the acknowledged frame can
+                // dispatch, and only after the same post-hover verify.
+                match session
+                    .action
+                    .verified(session.selected_action.take(), session.click_positioned)?
+                {
+                    Action::Click(button) => {
+                        out.click_verified_physical_button(point.0, point.1, button)?
                     }
-                    out.click_verified_physical(point.0, point.1)?;
-                } else {
-                    out.move_abs_physical(point.0, point.1)?;
+                    Action::Move => out.move_abs_physical(point.0, point.1)?,
                 }
                 self.stop();
                 Ok(())
@@ -1839,7 +1899,10 @@ mod tests {
             capture.key(key(ENTER, true, false), true, false, false),
             Some(true)
         );
-        assert_eq!(capture.queue.pop_front(), Some(Intent::ToggleClick));
+        assert_eq!(
+            capture.queue.pop_front(),
+            Some(Intent::ToggleClick(Button::Left))
+        );
         assert!(capture.queue.is_empty());
         assert_eq!(
             capture.key(key(ENTER, false, false), true, false, false),
@@ -1854,7 +1917,7 @@ mod tests {
             (false, TAB, Intent::NavigateResults { backward: false }),
             (false, DOWN, Intent::NavigateResults { backward: false }),
             (false, UP, Intent::NavigateResults { backward: true }),
-            (false, ENTER, Intent::ToggleClick),
+            (false, ENTER, Intent::ToggleClick(Button::Left)),
             (true, ENTER, Intent::ActivateResult),
         ] {
             let mut capture = Capture::new(ACTIVATION);
@@ -1906,6 +1969,76 @@ mod tests {
         assert!(capture.queue.is_empty());
         assert!(capture.cancelled);
         assert!(!capture.result_focused);
+    }
+
+    #[test]
+    fn alternate_keys_arm_only_hints_and_keep_half_page_in_scroll() {
+        for (vk, button, direction) in [
+            (F4, Button::Right, ScrollDirection::HalfPageUp),
+            (F5, Button::Middle, ScrollDirection::HalfPageDown),
+        ] {
+            for (active, query, scroll, expected) in [
+                (false, false, false, None),
+                (true, true, false, None),
+                (true, false, true, Some(Intent::ScrollDirection(direction))),
+                (true, false, false, Some(Intent::ToggleClick(button))),
+            ] {
+                let mut capture = Capture::new(ACTIVATION);
+                capture.active = active;
+                capture.ready = true;
+                capture.query_mode = query;
+                capture.scroll_mode = scroll;
+                for down in [true, true, false] {
+                    assert_eq!(
+                        capture.key(key(vk, down, false), true, false, false),
+                        expected.map(|_| true)
+                    );
+                }
+                assert_eq!(capture.queue.pop_front(), expected);
+                assert!(capture.queue.is_empty());
+                assert!(capture.owners.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_armed_post_hover_button_may_dispatch_and_each_badge_banner_fits() {
+        let actions = [
+            Action::Move,
+            Action::Click(Button::Left),
+            Action::Click(Button::Right),
+            Action::Click(Button::Middle),
+        ];
+        for action in actions {
+            for choice in [Button::Left, Button::Right, Button::Middle] {
+                let requested = Action::Click(choice);
+                assert_eq!(
+                    action.toggle(choice),
+                    if action == requested {
+                        Action::Move
+                    } else {
+                        requested
+                    }
+                );
+            }
+            for selected in [None].into_iter().chain(actions.into_iter().map(Some)) {
+                for hovered in [false, true] {
+                    let correct =
+                        selected == Some(action) && hovered == matches!(action, Action::Click(_));
+                    assert_eq!(
+                        action.verified(selected, hovered).ok(),
+                        correct.then_some(action)
+                    );
+                }
+            }
+            for (filtered, focused) in [(false, false), (true, false), (true, true)] {
+                for partial in [false, true] {
+                    let banner = action.banner(filtered, focused, partial);
+                    assert!(banner.starts_with(action.label()));
+                    assert!(banner.len() * 6 + 4 <= 320, "{banner}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -1978,7 +2111,7 @@ mod tests {
         capture.query_mode = true;
         capture.queue.push_back(Intent::QueryChar('t'));
         for intent in [
-            Intent::ToggleClick,
+            Intent::ToggleClick(Button::Left),
             Intent::StartSearch,
             Intent::UnicodeEntry,
             Intent::SubmitSearch,
@@ -2038,7 +2171,7 @@ mod tests {
     #[test]
     fn search_and_scroll_keys_are_modal_and_balanced() {
         let mut capture = Capture::new(ACTIVATION);
-        for vk in [SEARCH, SCROLL, 0x28, HALF_UP, HALF_DOWN] {
+        for vk in [SEARCH, SCROLL, 0x28, F4, F5] {
             assert_eq!(capture.key(key(vk, true, false), true, true, false), None);
             assert_eq!(capture.key(key(vk, false, false), true, true, false), None);
         }
@@ -2071,8 +2204,8 @@ mod tests {
             Some(Intent::ScrollDirection(ScrollDirection::Down))
         );
         for (vk, dir) in [
-            (HALF_UP, ScrollDirection::HalfPageUp),
-            (HALF_DOWN, ScrollDirection::HalfPageDown),
+            (F4, ScrollDirection::HalfPageUp),
+            (F5, ScrollDirection::HalfPageDown),
         ] {
             assert_eq!(
                 capture.key(key(vk, true, false), true, false, false),

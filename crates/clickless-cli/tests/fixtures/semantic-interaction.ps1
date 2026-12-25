@@ -425,6 +425,10 @@ try {
             (Get-FocusedButton) -eq 'target'
         }
         Assert-Cursor $start.X $start.Y
+        function Worker-PreparedCount {
+            @(Select-String -LiteralPath $readyLog -SimpleMatch 'semantic fixture: worker prepared').Count
+        }
+        $previousPrepared = Worker-PreparedCount
         [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
         Until 'one actual click on the matching button' 2000 {
             $point = [SemanticOracle]::Cursor()
@@ -440,6 +444,57 @@ try {
             throw 'Overlay survived committed click'
         }
         Save-Fixture 'parity-after-click.png'
+
+        function Assert-ButtonReceipts([int]$right, [int]$middle) {
+            if ($form.ClickCount -ne 1 -or $button.ClickCount -ne 1 -or
+                $button.MouseDownCount -ne 1 -or $button.MouseUpCount -ne 1 -or
+                $button.RightDownCount -ne $right -or $button.RightUpCount -ne $right -or
+                $button.MiddleDownCount -ne $middle -or $button.MiddleUpCount -ne $middle -or
+                $other.ClickCount -ne 0 -or $other.MouseDownCount -ne 0 -or
+                $other.MouseUpCount -ne 0 -or $other.RightDownCount -ne 0 -or
+                $other.RightUpCount -ne 0 -or $other.MiddleDownCount -ne 0 -or
+                $other.MiddleUpCount -ne 0) {
+                throw 'Wrong button, duplicate event, or event on the unrelated control'
+            }
+        }
+        $rightBefore = 0
+        $middleBefore = 0
+        Assert-ButtonReceipts $rightBefore $middleBefore
+        foreach ($trial in @(
+            @{ Name = 'right'; Key = 0x73; Right = 1; Middle = 0 }
+            @{ Name = 'middle'; Key = 0x74; Right = 1; Middle = 1 }
+        )) {
+            Until "fresh worker before $($trial.Name) click" 3500 {
+                (Worker-PreparedCount) -gt $previousPrepared
+            }
+            Assert-Foreground
+            if (-not [SemanticOracle]::SetCursorPos($start.X, $start.Y)) { throw 'Cannot reset alternate-click cursor' }
+            [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+            Until "visible label before $($trial.Name) click" 2000 { Has-Label }
+            [SemanticOracle]::Key($form.Handle, [byte]$trial.Key, $nonce)
+            Pump 150
+            if (-not (Has-Label)) { throw 'Arming the alternate click lost the real label' }
+            $beforeSelection = [SemanticOracle]::Cursor()
+            if ($beforeSelection.X -ne $start.X -or $beforeSelection.Y -ne $start.Y) {
+                throw 'Arming an alternate click moved the cursor'
+            }
+            Assert-ButtonReceipts $rightBefore $middleBefore
+            $previousPrepared = Worker-PreparedCount
+            [SemanticOracle]::Key($form.Handle, 0x41, $nonce)
+            Until "one balanced independent $($trial.Name) pair" 2000 {
+                $point = [SemanticOracle]::Cursor()
+                $point.X -eq $expectedX -and $point.Y -eq $expectedY -and
+                    $button.RightUpCount -eq $trial.Right -and $button.MiddleUpCount -eq $trial.Middle
+            }
+            Pump 150
+            Assert-Foreground
+            Assert-ButtonReceipts $trial.Right $trial.Middle
+            if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) {
+                throw 'Overlay survived verified alternate click'
+            }
+            $rightBefore = $trial.Right
+            $middleBefore = $trial.Middle
+        }
         @{
             typo_corrected_without_reactivation = $true
             rapid_edits_remained_non_invoking_before_submit = $true
@@ -458,6 +513,10 @@ try {
             target_clicks = $button.ClickCount
             target_down = $button.MouseDownCount
             target_up = $button.MouseUpCount
+            target_right_down = $button.RightDownCount
+            target_right_up = $button.RightUpCount
+            target_middle_down = $button.MiddleDownCount
+            target_middle_up = $button.MiddleUpCount
             other_clicks = $other.ClickCount
             total_clicks = $form.ClickCount
             independent_point = @($expectedX, $expectedY)

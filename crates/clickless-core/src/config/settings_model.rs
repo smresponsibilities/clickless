@@ -90,7 +90,7 @@ pub fn semantic_activation_access(
 
 pub fn semantic_mode_guide(windows: bool, feature: bool) -> Option<&'static str> {
     (windows && feature).then_some(
-        "With hints visible: Enter arms Click; F7 searches by name; F6 scrolls; Esc closes.",
+        "Hints: Enter arms left click, F4 right, F5 middle. F7 searches; F6 scrolls; Esc closes.",
     )
 }
 
@@ -104,7 +104,7 @@ pub fn semantic_quick_start(
         ("1. Turn on hints", "Quit Clickless. In standalone Settings, choose F8 or F9, save, then restart. Off stays off."),
         ("2. Find a control", "Press your chosen key. Type a visible label to move only, or press F7, type a name, then Enter. Try “wor set” or “ws” for Workspace Settings. After searching, Tab or Up/Down highlights a visible match; Enter acts only on that highlight."),
         ("3. Correct or stop", "No matches? Backspace edits a letter, F2 erases a word, and F7 clears the query. Enter on an empty search shows all labels. Esc closes without acting."),
-        ("4. Click or scroll", "When labels are visible, Enter arms Click. To scroll, press F6, choose a direction, then type the region label. F4/F5 scroll half a page in Scroll mode."),
+        ("4. Click or scroll", "When labels are visible, Enter arms left click, F4 right click, and F5 middle click. Press the same key again to return to Move. For scroll, press F6, choose a direction, then type the region label. F4/F5 choose half-pages there."),
     ])
 }
 
@@ -360,7 +360,14 @@ mod tests {
         assert!(steps[0].1.contains("restart"));
         assert!(steps[1].1.contains("move only") && steps[1].1.contains("F7"));
         assert!(steps[2].1.contains("empty search") && steps[2].1.contains("Esc"));
-        assert!(steps[3].1.contains("arms Click") && steps[3].1.contains("region label"));
+        for detail in [
+            "Enter arms left click",
+            "F4 right click",
+            "F5 middle click",
+            "region label",
+        ] {
+            assert!(steps[3].1.contains(detail), "{detail}");
+        }
     }
 
     #[test]

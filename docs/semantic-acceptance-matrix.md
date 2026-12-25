@@ -86,7 +86,7 @@ Owner role: Windows input engineer. 16 cases.
 | C-13 | Release failure | Partial then release fails | No duplicate click; unconfirmed release |
 | C-14 | Double prepare | Replay PrepareClick | Second refused |
 | C-15 | Unseen badge | Select occluded/unrendered label | No output |
-| C-16 | Right/middle/double | Future explicit variants | Exact independently measured event sequence |
+| C-16 | Right/middle | Arm with F4/F5, then select a visible native label | Exactly one matching down/up on the target, zero events on the decoy; double remains out of scope |
 
 ## P1 name search
 Owner role: Text/privacy engineer. 18 cases.
