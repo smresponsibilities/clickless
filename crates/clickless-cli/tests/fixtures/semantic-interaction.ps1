@@ -8,6 +8,7 @@ if ($env:GITHUB_ACTIONS -ne 'true') { throw 'Interaction fixture requires an iso
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 . (Join-Path $PSScriptRoot 'semantic-oracle-win32.ps1')
 . (Join-Path $PSScriptRoot 'semantic-fixture-host.ps1')
+. (Join-Path $PSScriptRoot 'semantic-discover-evidence.ps1')
 $oldDpi = [SemanticOracle]::SetThreadDpiAwarenessContext([IntPtr](-4))
 if ($oldDpi -eq [IntPtr]::Zero) { throw 'Cannot establish physical-pixel fixture DPI' }
 New-Item -ItemType Directory -Path $Evidence -Force | Out-Null
@@ -1270,36 +1271,73 @@ label = "g"
         }
     }
     $samples = @()
+    $attempts = @()
+    $lastGeneration = [uint64]0
     $benchmarkPath = Join-Path $Evidence 'benchmark-50-controls.json'
+    $traceFolder = Split-Path $readyLog -Parent
+    $marker = Join-Path $traceFolder 'discover-benchmark.enabled'
+    $daemonTrace = Join-Path $traceFolder 'discover-daemon.v1'
+    $providerTrace = Join-Path $traceFolder 'discover-provider.v1'
     try {
+        [IO.File]::WriteAllText($marker, '')
         for ($sample = 1; $sample -le 20; $sample++) {
-            Pump 800
-            Assert-Foreground
-            if (-not [SemanticOracle]::SetCursorPos($start.X, $start.Y)) { throw 'Cannot reset benchmark cursor' }
-            $watch = [Diagnostics.Stopwatch]::StartNew()
-            [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
-            Until "benchmark sample $sample all 50 badges" 2000 { Has-BenchmarkFrame }
-            $visible = $watch.Elapsed.TotalMilliseconds
-            Assert-Cursor $start.X $start.Y
-            if ($sample -eq 1) { Save-Fixture 'benchmark-50-visible.png' }
-            $watch.Restart()
-            [SemanticOracle]::Key($form.Handle, 0x41, $nonce)
-            Until "benchmark sample $sample exact move" 1500 {
-                $point = [SemanticOracle]::Cursor()
-                $point.X -eq $reported.X -and $point.Y -eq $reported.Y
+            $stage = 'fixture-ready'
+            $visible = $null
+            $move = $null
+            try {
+                Pump 800
+                Assert-Foreground
+                if (-not [SemanticOracle]::SetCursorPos($start.X, $start.Y)) { throw 'Cannot reset benchmark cursor' }
+                $stage = 'dispatch-key'
+                $watch = [Diagnostics.Stopwatch]::StartNew()
+                [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+                $stage = 'await-all-50-pixels'
+                Until "benchmark sample $sample all 50 badges" 2000 { Has-BenchmarkFrame }
+                $visible = $watch.Elapsed.TotalMilliseconds
+                $stage = 'verify-activation-no-output'
+                Assert-Cursor $start.X $start.Y
+                if ($sample -eq 1) { Save-Fixture 'benchmark-50-visible.png' }
+                $stage = 'dispatch-label'
+                $watch.Restart()
+                [SemanticOracle]::Key($form.Handle, 0x41, $nonce)
+                $stage = 'await-exact-move'
+                Until "benchmark sample $sample exact move" 1500 {
+                    $point = [SemanticOracle]::Cursor()
+                    $point.X -eq $reported.X -and $point.Y -eq $reported.Y
+                }
+                $move = $watch.Elapsed.TotalMilliseconds
+                $stage = 'verify-move-and-overlay'
+                Assert-Cursor $reported.X $reported.Y
+                if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) { throw 'Benchmark overlay did not hide' }
+                $samples += [pscustomobject]@{
+                    sample = $sample
+                    activation_to_visible_ms = [Math]::Round($visible, 3)
+                    selection_to_move_ms = [Math]::Round($move, 3)
+                }
+                $stage = 'passed'
+                Write-Host "Semantic benchmark sample $sample : visible=$visible ms move=$move ms"
+            } finally {
+                # This is after both timed sections, including on first failure.
+                # File/parse failures must not replace the real oracle result.
+                $trace = @{ coverage = 'unavailable'; generation = $lastGeneration }
+                try {
+                    $daemonRows = @(Read-SemanticDiscoverRows $daemonTrace)
+                    $providerRows = @(Read-SemanticDiscoverRows $providerTrace)
+                    $trace = Get-SemanticDiscoverTrace $daemonRows $providerRows $lastGeneration
+                    $lastGeneration = [uint64]$trace.generation
+                } catch { Write-Warning 'Semantic Discover trace unavailable; primary oracle unchanged' }
+                $attempts += [pscustomobject]@{
+                    sample = $sample
+                    oracle_stage = $stage
+                    activation_to_visible_ms = if ($null -ne $visible) { [Math]::Round($visible, 3) } else { $null }
+                    selection_to_move_ms = if ($null -ne $move) { [Math]::Round($move, 3) } else { $null }
+                    trace = $trace
+                }
             }
-            $move = $watch.Elapsed.TotalMilliseconds
-            Assert-Cursor $reported.X $reported.Y
-            if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) { throw 'Benchmark overlay did not hide' }
-            $samples += [pscustomobject]@{
-                sample = $sample
-                activation_to_visible_ms = [Math]::Round($visible, 3)
-                selection_to_move_ms = [Math]::Round($move, 3)
-            }
-            Write-Host "Semantic benchmark sample $sample : visible=$visible ms move=$move ms"
         }
         Save-Fixture 'benchmark-50-after-move.png'
     } finally {
+        Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
         $activationStats = Measure-Percentiles @($samples | ForEach-Object { $_.activation_to_visible_ms })
         @{
             runner = $env:RUNNER_OS
@@ -1314,8 +1352,12 @@ label = "g"
             selection_to_move = (Measure-Percentiles @($samples | ForEach-Object { $_.selection_to_move_ms }))
             meets_500ms_p95_goal = ($samples.Count -eq 20 -and $activationStats.p95_ms -lt 500)
             samples = $samples
-        } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $benchmarkPath
-        Get-Content -LiteralPath $benchmarkPath
+            discover_trace_version = 1
+            attempts = $attempts
+        } | ConvertTo-Json -Depth 9 | Set-Content -LiteralPath $benchmarkPath
+        # Full bounded details are in the uploaded artifact, not the console.
+        $lastAttempt = if ($attempts.Count -gt 0) { $attempts[-1] } else { $null }
+        Write-Host "Semantic benchmark completed $($samples.Count)/20; last stage=$($lastAttempt.oracle_stage); last trace=$($lastAttempt.trace.coverage)"
     }
 
     # Complete the bounded 1,024-event own-hook sample set with benign

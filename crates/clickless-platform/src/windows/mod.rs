@@ -29,6 +29,8 @@ pub mod winui_host;
 #[cfg(all(windows, feature = "winui3"))]
 pub(crate) mod winui_windows;
 
+#[cfg(all(feature = "semantic-hints", feature = "test-fixture-target"))]
+mod discover_evidence;
 #[cfg(feature = "semantic-hints")]
 pub mod hint_probe;
 #[cfg(all(windows, feature = "semantic-hints"))]

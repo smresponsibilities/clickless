@@ -1,5 +1,7 @@
 //! UI Automation discovery and verification. Diagnostic discovery remains read-only.
 //! Explicit search reads bounded transient names; only scoped scroll and focus may call native provider actions.
+#[cfg(feature = "test-fixture-target")]
+use super::discover_evidence::{Counts, Phase, Trace, sampled_call};
 use ::windows::Win32::Foundation::{HWND, POINT};
 use ::windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
@@ -618,6 +620,16 @@ impl ProbeSession {
     ) -> Result<(DiscoverySnapshot, usize), String> {
         self.cancel();
         let started = Instant::now();
+        #[cfg(feature = "test-fixture-target")]
+        let trace = (!scroll_mode
+            && self.fixture.is_none()
+            && std::env::var_os("CLICKLESS_SEMANTIC_TEST_INPUT").is_some())
+        .then(|| Trace::open(true, generation, started))
+        .flatten();
+        #[cfg(feature = "test-fixture-target")]
+        if let Some(trace) = &trace {
+            trace.mark(Phase::Scope, &Counts::default());
+        }
         let (window, revision) = if let Some((window, _)) = self.fixture {
             (window, 1)
         } else {
@@ -678,6 +690,10 @@ impl ProbeSession {
         let mut cache_update_us = 0_u128;
         #[cfg(feature = "test-fixture-target")]
         let mut root_attempts = 0_u64;
+        #[cfg(feature = "test-fixture-target")]
+        if let Some(trace) = &trace {
+            trace.mark(Phase::Root, &Counts::default());
+        }
         let root = loop {
             #[cfg(feature = "test-fixture-target")]
             {
@@ -749,6 +765,29 @@ impl ProbeSession {
         let mut truncated = false;
         #[cfg(feature = "test-fixture-target")]
         let mut child_fetches = 0_usize;
+        #[cfg(feature = "test-fixture-target")]
+        let mut child_cache_us = 0_u128;
+        #[cfg(feature = "test-fixture-target")]
+        macro_rules! mark_discover {
+            ($phase:ident) => {
+                if let Some(trace) = &trace {
+                    trace.mark(
+                        Phase::$phase,
+                        &Counts {
+                            visited,
+                            point_calls: live_point_budget.calls,
+                            point_us: live_point_rpc_us,
+                            child_calls: child_fetches,
+                            child_us: child_cache_us,
+                            root_us: root_lookup_us,
+                            root_cache_us: cache_update_us,
+                        },
+                    );
+                }
+            };
+        }
+        #[cfg(feature = "test-fixture-target")]
+        mark_discover!(Walk);
         while let Some((element, depth, ancestors)) = stack.pop() {
             self.guard(window, started, revision)?;
             if visited >= MAX_NODES || depth > MAX_DEPTH {
@@ -794,6 +833,10 @@ impl ProbeSession {
                     PointPlan::MissingIdentity | PointPlan::BudgetExhausted => truncated = true,
                     PointPlan::NoCall => {}
                     PointPlan::CallProvider => {
+                        #[cfg(feature = "test-fixture-target")]
+                        if sampled_call(live_point_budget.calls) {
+                            mark_discover!(LivePoint);
+                        }
                         self.guard(window, started, revision)?;
                         #[cfg(feature = "test-fixture-target")]
                         let point_started = Instant::now();
@@ -852,9 +895,19 @@ impl ProbeSession {
             #[cfg(feature = "test-fixture-target")]
             {
                 child_fetches += 1;
+                if trace.is_some() && sampled_call(child_fetches) {
+                    mark_discover!(ChildCache);
+                    self.guard(window, started, revision)?;
+                }
             }
-            let parent = unsafe { element.BuildUpdatedCache(&cache) }
-                .map_err(|_| "UIA tree traversal failed")?;
+            #[cfg(feature = "test-fixture-target")]
+            let child_started = trace.as_ref().map(|_| Instant::now());
+            let parent = unsafe { element.BuildUpdatedCache(&cache) };
+            #[cfg(feature = "test-fixture-target")]
+            if let Some(child_started) = child_started {
+                child_cache_us += child_started.elapsed().as_micros();
+            }
+            let parent = parent.map_err(|_| "UIA tree traversal failed")?;
             self.guard(window, started, revision)?;
             let children = match unsafe { parent.GetCachedChildren() } {
                 Ok(children) => children,
@@ -877,6 +930,8 @@ impl ProbeSession {
                 stack.push((child, depth + 1, path.clone()));
             }
         }
+        #[cfg(feature = "test-fixture-target")]
+        mark_discover!(Validate);
         self.guard(window, started, revision)?;
         if super::display::displays() != displays
             || WindowIdentity::capture(window)? != identity
@@ -932,6 +987,8 @@ impl ProbeSession {
                 started.elapsed().as_micros()
             ));
         }
+        #[cfg(feature = "test-fixture-target")]
+        mark_discover!(Complete);
         self.retained = Some(RetainedGeneration {
             epoch,
             generation,

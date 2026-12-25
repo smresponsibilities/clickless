@@ -1,5 +1,9 @@
 //! Opt-in semantic runtime (move-only by default). The hook records bounded key intent;
 //! worker IPC and layered-window presentation happen outside the callback.
+#[cfg(feature = "test-fixture-target")]
+use super::discover_evidence::{
+    Counts as DiscoverCounts, Phase as DiscoverPhase, Trace as DiscoverTrace,
+};
 use super::hint_probe::daemon_scope::{DaemonScope, DaemonWatch};
 use super::hint_probe::transport::Worker;
 use super::overlay::WindowsOverlay;
@@ -1120,6 +1124,12 @@ impl Runtime {
             replies,
             thread,
         } = self.warm.take().ok_or("Semantic worker unavailable")?;
+        #[cfg(feature = "test-fixture-target")]
+        if self.fixture_input.is_some()
+            && let Some(trace) = DiscoverTrace::open(false, request.generation(), started)
+        {
+            trace.mark(DiscoverPhase::Dispatch, &DiscoverCounts::default());
+        }
         let sent = discover.try_send(Discover {
             generation: request.generation(),
             until,
@@ -1781,6 +1791,27 @@ impl Runtime {
         }
         match reply {
             Reply::Discovered(result) => {
+                #[cfg(feature = "test-fixture-target")]
+                let trace = (self.fixture_input.is_some() && !session.scroll_mode)
+                    .then(|| {
+                        DiscoverTrace::open(
+                            false,
+                            session.request.generation(),
+                            session.discovery_until.checked_sub(IPC_BUDGET)?,
+                        )
+                    })
+                    .flatten();
+                #[cfg(feature = "test-fixture-target")]
+                if let Some(trace) = &trace {
+                    trace.mark(
+                        if result.is_ok() {
+                            DiscoverPhase::Reply
+                        } else {
+                            DiscoverPhase::Rejected
+                        },
+                        &DiscoverCounts::default(),
+                    );
+                }
                 let snapshot = result?;
                 let scope = self.watch.correlate(
                     &session.local,
@@ -1844,6 +1875,10 @@ impl Runtime {
                     .scroll_mode
                     .then_some(session.completed_scroll_steps);
                 self.redraw()?;
+                #[cfg(feature = "test-fixture-target")]
+                if let Some(trace) = &trace {
+                    trace.mark(DiscoverPhase::Painted, &DiscoverCounts::default());
+                }
                 #[cfg(feature = "test-fixture-target")]
                 if self.fixture_input.is_some()
                     && let Some(step) = scroll_step

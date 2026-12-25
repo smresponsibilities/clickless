@@ -27,6 +27,8 @@ foreach ($path in $paths) {
     }
     Write-Host "Parsed $($path.Name)"
 }
+. (Join-Path $PSScriptRoot 'semantic-discover-evidence.ps1')
+Test-SemanticDiscoverEvidence
 . (Join-Path $PSScriptRoot 'semantic-window-evidence.ps1')
 # Exercise the exact screenshot receipt hash under the missing-cmdlet
 # condition, without needing a screenshot or GUI process.
