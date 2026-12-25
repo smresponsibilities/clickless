@@ -641,10 +641,36 @@ impl ProbeSession {
             self.guard(window, started, revision)?;
             #[cfg(feature = "test-fixture-target")]
             let root_started = Instant::now();
-            let element = match unsafe { automation.ElementFromHandleBuildCache(window, &cache) } {
-                Ok(element) => element,
+            match unsafe { automation.ElementFromHandleBuildCache(window, &cache) } {
+                Ok(cached) => {
+                    #[cfg(feature = "test-fixture-target")]
+                    {
+                        root_lookup_us += root_started.elapsed().as_micros();
+                    }
+                    break cached;
+                }
                 Err(_) => match unsafe { automation.ElementFromHandle(window) } {
-                    Ok(element) => element,
+                    Ok(element) => {
+                        #[cfg(feature = "test-fixture-target")]
+                        {
+                            root_lookup_us += root_started.elapsed().as_micros();
+                        }
+                        self.guard(window, started, revision)?;
+                        #[cfg(feature = "test-fixture-target")]
+                        let cache_started = Instant::now();
+                        let cache_result = unsafe { element.BuildUpdatedCache(&cache) };
+                        #[cfg(feature = "test-fixture-target")]
+                        {
+                            cache_update_us += cache_started.elapsed().as_micros();
+                        }
+                        match cache_result {
+                            Ok(cached) => break cached,
+                            Err(_) => {
+                                std::thread::sleep(Duration::from_millis(25));
+                                continue;
+                            }
+                        }
+                    }
                     Err(_) => {
                         #[cfg(feature = "test-fixture-target")]
                         {
@@ -654,25 +680,6 @@ impl ProbeSession {
                         continue;
                     }
                 },
-            };
-            #[cfg(feature = "test-fixture-target")]
-            {
-                root_lookup_us += root_started.elapsed().as_micros();
-            }
-            self.guard(window, started, revision)?;
-            #[cfg(feature = "test-fixture-target")]
-            let cache_started = Instant::now();
-            let cache_result = unsafe { element.BuildUpdatedCache(&cache) };
-            #[cfg(feature = "test-fixture-target")]
-            {
-                cache_update_us += cache_started.elapsed().as_micros();
-            }
-            match cache_result {
-                Ok(cached) => break cached,
-                Err(_) => {
-                    std::thread::sleep(Duration::from_millis(25));
-                    continue;
-                }
             }
         };
         unsafe {

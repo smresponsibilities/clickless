@@ -1,6 +1,6 @@
 # Semantic navigation: Windows parity checkpoint
 
-This draft is based on the Windows parity branch (#22), not the move-only P0 branch (#32) or main. Activation is still opt-in and starts in Move. It does not enable a feature on a released build.
+This revision integrates the Windows Homerow parity stack (#22, #33–#40) onto `main` alongside #32's WinUI/WinGet CI fixes. Activation is still opt-in and starts in Move. It does not enable a feature on a released build.
 
 | Roadmap | Current parity branch | Not yet certified or implemented |
 |---|---|---|

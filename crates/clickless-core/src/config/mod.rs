@@ -442,14 +442,79 @@ pub fn parse_deep_link(url: &str) -> Option<DeepLinkCommand> {
     }
 }
 
+fn redact_quoted_literals(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '"' || ch == '\'' {
+            let mut is_triple = false;
+            if chars.peek() == Some(&ch) {
+                let mut lookahead = chars.clone();
+                lookahead.next();
+                if lookahead.peek() == Some(&ch) {
+                    chars.next();
+                    chars.next();
+                    is_triple = true;
+                }
+            }
+            out.push(ch);
+            if is_triple {
+                out.push(ch);
+                out.push(ch);
+            }
+            out.push_str("<redacted>");
+            let mut escaped = false;
+            while let Some(inner) = chars.next() {
+                if !is_triple && ch == '"' && !escaped && inner == '\\' {
+                    escaped = true;
+                    continue;
+                }
+                if is_triple {
+                    if inner == ch && chars.peek() == Some(&ch) {
+                        let mut lookahead = chars.clone();
+                        lookahead.next();
+                        if lookahead.peek() == Some(&ch) {
+                            chars.next();
+                            chars.next();
+                            out.push(ch);
+                            out.push(ch);
+                            out.push(ch);
+                            break;
+                        }
+                    }
+                } else if inner == ch && !escaped {
+                    out.push(ch);
+                    break;
+                }
+                escaped = false;
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn format_redacted_toml_error(error: &toml::de::Error) -> String {
+    redact_quoted_literals(error.message())
+}
+
 impl Config {
     pub fn parse(toml_str: &str) -> Result<Self, ConfigError> {
-        if toml_str.trim().is_empty() {
+        let stripped = toml_str.strip_prefix('\u{FEFF}').unwrap_or(toml_str);
+        let normalized_owned;
+        let normalized = if stripped.contains("\r\n") {
+            normalized_owned = stripped.replace("\r\n", "\n");
+            normalized_owned.as_str()
+        } else {
+            stripped
+        };
+        if normalized.trim().is_empty() {
             return Ok(Self::default());
         }
 
-        let raw: RawTomlConfig =
-            toml::from_str(toml_str).map_err(|e| ConfigError::ParseError(e.to_string()))?;
+        let raw: RawTomlConfig = toml::from_str(normalized)
+            .map_err(|e| ConfigError::ParseError(format_redacted_toml_error(&e)))?;
 
         let mut config = Self::default();
         if let Some(enabled) = raw.enabled {
@@ -1220,5 +1285,23 @@ space = "enter_grid"
             Some(DeepLinkCommand::Settings)
         );
         assert_eq!(parse_deep_link("invalid://something"), None);
+    }
+
+    #[test]
+    fn t07_parse_bom_and_crlf() {
+        let toml_str = "\u{FEFF}[settings]\r\nhold_ms = 275\r\n";
+        let cfg = Config::parse(toml_str).expect("BOM and CRLF TOML should parse");
+        assert_eq!(cfg.settings.hold_ms, 275);
+    }
+
+    #[test]
+    fn t08_parse_error_redacts_source_values() {
+        let err = Config::parse("[settings]\nleader = \"super-secret-token\"\nbad = [\n")
+            .expect_err("unterminated array must fail");
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("super-secret-token"),
+            "TOML parse error leaked source string: {msg}"
+        );
     }
 }

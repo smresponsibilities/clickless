@@ -366,8 +366,13 @@ mod tests {
         let render = crate::backend::overlay::render_frame(frame.frame()).unwrap();
         assert_eq!(render.origin, (-320, -108));
         assert_eq!((render.width, render.height), (320, 108));
-        for row in render.pixels.chunks_exact(320 * 36 * 4) {
-            assert!(row.chunks_exact(4).any(|p| p[3] == 255 && p[0] > 170));
+        for row in render.pixels.as_chunks::<{ 320 * 36 * 4 }>().0 {
+            assert!(
+                row.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|p| p[3] == 255 && p[0] > 170)
+            );
         }
         let pending = search_frame(&[monitor], "tesx", SearchPanel::Pending).unwrap();
         assert_eq!(pending.frame().cells.len(), 1);
