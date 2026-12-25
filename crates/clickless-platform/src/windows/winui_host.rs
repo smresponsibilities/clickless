@@ -108,13 +108,10 @@ pub mod enabled {
     /// the runtime could not start.
     static XAML_DISPATCHER: OnceLock<Result<DispatcherQueue, String>> = OnceLock::new();
     static XAML_SPAWN: Once = Once::new();
-    // Cold Windows App SDK initialization can exceed five seconds on a busy
-    // host. Keep the first-start budget bounded; ordinary UI requests retain
-    // their existing five-second deadline; first-window construction has a
-    // separate bounded budget in winui_windows.rs.
+    // Retain main's bounded first-start budget for slow Windows App SDK hosts.
     const XAML_STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
-    /// Starts the XAML thread on first use and waits for its bounded startup budget.
+    /// Starts the XAML thread on first use and waits for its startup budget.
     /// A bare `Application::new()` plus a manually created dispatcher queue is
     /// not a valid WinUI 3 host: `Window::new` fails with RPC_E_WRONG_THREAD
     /// (0x8001010E). The working sequence is STA apartment, bootstrap
@@ -180,15 +177,9 @@ pub mod enabled {
     fn start_xaml_app() -> windows_core::Result<DispatcherQueue> {
         let app = XamlApp::compose()?;
 
-        // Keep the XAML Application alive for the dispatch loop. Do not
-        // invoke unavailable XAML dispatcher-shutdown APIs; the pinned
-        // naui-winui3 bindings do not expose those members.
-
-        // WinUI's default lifetime policy shuts down the XAML dispatcher
-        // when its final Window closes. Home/Practice/Settings are transient
-        // windows, so retain a never-shown XAML Window for the application
-        // lifetime. This is created on the owning STA (inside Application::Start),
-        // not marshalled across apartments. Do not Activate or Close it.
+        // WinUI shuts down its dispatcher after the last Window closes.
+        // Retain a never-shown lifetime Window on the owning XAML STA so
+        // repeated Home/Practice/Settings windows cannot kill the pump.
         let lifetime_window = winui3::Microsoft::UI::Xaml::Window::new()?;
         std::mem::forget(lifetime_window);
         // The application object must outlive the pump; the callback scope does
@@ -1471,6 +1462,7 @@ pub mod enabled {
             r#"<Grid Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="8" Padding="20,16" RowSpacing="0"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions></Grid>"#,
         )?;
         let wide = [
+            "semantic_hotkey",
             "mouse_bindings",
             "nested_keys",
             "column_keys",
@@ -1479,7 +1471,9 @@ pub mod enabled {
         ]
         .contains(&descriptor.key)
             || descriptor.kind == SettingKind::Color;
-        let row: Grid = xaml(if wide {
+        let row: Grid = xaml(if descriptor.key == "semantic_hotkey" {
+            r#"<Grid RowSpacing="14"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions></Grid>"#
+        } else if wide {
             r#"<Grid RowSpacing="14"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions></Grid>"#
         } else {
             r#"<Grid ColumnSpacing="24" RowSpacing="0"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions></Grid>"#
@@ -1496,14 +1490,23 @@ pub mod enabled {
         let description: TextBlock = xaml(
             r#"<TextBlock FontSize="12" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />"#,
         )?;
+        let description_text = if descriptor.key == "mouse_bindings" {
+            "Record a key, choose its action, and remove any shortcuts you do not need.".to_owned()
+        } else if descriptor.key == "semantic_hotkey" {
+            let mut access = semantic_access().1.to_owned();
+            if let Some(guide) = clickless_core::config::settings_model::semantic_mode_guide(
+                true,
+                cfg!(feature = "semantic-hints"),
+            ) {
+                access.push('\n');
+                access.push_str(guide);
+            }
+            access
+        } else {
+            descriptor.description.to_owned()
+        };
         description
-            .SetText(&HSTRING::from(if descriptor.key == "mouse_bindings" {
-                "Record a key, choose its action, and remove any shortcuts you do not need."
-            } else if descriptor.key == "semantic_hotkey" {
-                semantic_access().1
-            } else {
-                descriptor.description
-            }))
+            .SetText(&HSTRING::from(description_text))
             .map_err(|e| e.to_string())?;
         copy.Children()
             .map_err(|e| e.to_string())?
@@ -1641,6 +1644,37 @@ pub mod enabled {
             .map_err(|e| e.to_string())?
             .Append(&view)
             .map_err(|e| e.to_string())?;
+        if descriptor.key == "semantic_hotkey"
+            && let Some(steps) = clickless_core::config::settings_model::semantic_quick_start(
+                true,
+                cfg!(feature = "semantic-hints"),
+            )
+        {
+            let steps_panel: StackPanel = xaml(r#"<StackPanel Spacing="4" />"#)?;
+            steps_panel
+                .Children()
+                .map_err(|e| e.to_string())?
+                .Append(&text_block("Keyboard walkthrough", 13.0)?)
+                .map_err(|e| e.to_string())?;
+            for &(title, help) in steps {
+                let steps_text: TextBlock = xaml(
+                    r#"<TextBlock FontSize="12" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />"#,
+                )?;
+                steps_text
+                    .SetText(&HSTRING::from(format!("{title}: {help}")))
+                    .map_err(|e| e.to_string())?;
+                steps_panel
+                    .Children()
+                    .map_err(|e| e.to_string())?
+                    .Append(&steps_text)
+                    .map_err(|e| e.to_string())?;
+            }
+            Grid::SetRow(&steps_panel, 2).map_err(|e| e.to_string())?;
+            row.Children()
+                .map_err(|e| e.to_string())?
+                .Append(&steps_panel)
+                .map_err(|e| e.to_string())?;
+        }
         if !wide {
             let view = view.clone();
             let copy = copy.clone();

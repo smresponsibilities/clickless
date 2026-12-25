@@ -78,14 +78,34 @@ pub fn semantic_activation_access(
     } else if attached {
         (
             false,
-            "Move only. Quit Clickless, open standalone Settings, save and restart.",
+            "Quit Clickless, open standalone Settings, save and restart to change activation.",
         )
     } else {
         (
             true,
-            "Move only, never clicks. Quit Clickless before saving; restart to activate.",
+            "Starts in Move. Quit Clickless before saving; restart to activate.",
         )
     }
+}
+
+pub fn semantic_mode_guide(windows: bool, feature: bool) -> Option<&'static str> {
+    (windows && feature).then_some(
+        "With hints visible: Enter arms Click; F7 searches by name; F6 scrolls; Esc closes.",
+    )
+}
+
+/// Read-only first-run instructions: no training control can move or click
+/// anything. The host omits the walkthrough when semantics are unavailable.
+pub fn semantic_quick_start(
+    windows: bool,
+    feature: bool,
+) -> Option<&'static [(&'static str, &'static str)]> {
+    (windows && feature).then_some(&[
+        ("1. Turn on hints", "Quit Clickless. In standalone Settings, choose F8 or F9, save, then restart. Off stays off."),
+        ("2. Find a control", "Press your chosen key. Type a visible label to move only, or press F7, type a name, then Enter. Plain letters match common accents."),
+        ("3. Correct or stop", "No matches? Edit with Backspace, or press F7 to clear. Enter on an empty search shows all labels. Esc closes without acting."),
+        ("4. Click or scroll", "When labels are visible, Enter arms Click. To scroll, press F6, choose a direction, then type the region label. F4/F5 scroll half a page in Scroll mode."),
+    ])
 }
 
 pub const SETTINGS: &[SettingDescriptor] = &[
@@ -117,7 +137,7 @@ pub const SETTINGS: &[SettingDescriptor] = &[
         key: "semantic_hotkey",
         page: SettingsPage::General,
         title: "Semantic navigation",
-        description: "Optional move-only hints, disabled by default. Changes require restart.",
+        description: "Find controls by name, move to them, explicitly click, or scroll. Off by default.",
         example: "Off",
         kind: SettingKind::Choice,
     },
@@ -330,6 +350,33 @@ pub fn settings_for(page: SettingsPage) -> impl Iterator<Item = &'static Setting
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn walkthrough_is_capability_gated_and_explains_reversible_recovery() {
+        assert!(semantic_quick_start(false, true).is_none());
+        assert!(semantic_quick_start(true, false).is_none());
+        let steps = semantic_quick_start(true, true).unwrap();
+        assert_eq!(steps.len(), 4);
+        assert!(steps[0].1.contains("restart"));
+        assert!(steps[1].1.contains("move only") && steps[1].1.contains("F7"));
+        assert!(steps[2].1.contains("empty search") && steps[2].1.contains("Esc"));
+        assert!(steps[3].1.contains("arms Click") && steps[3].1.contains("region label"));
+    }
+
+    #[test]
+    fn guide_does_not_advertise_unsupported_modes() {
+        assert_eq!(semantic_mode_guide(false, true), None);
+        assert_eq!(semantic_mode_guide(true, false), None);
+        let guide = semantic_mode_guide(true, true).unwrap();
+        for key in ["Enter", "F6", "F7", "Esc"] {
+            assert!(guide.contains(key));
+        }
+        assert!(
+            semantic_activation_access(true, true, false, false)
+                .1
+                .contains("Starts in Move")
+        );
+    }
 
     #[test]
     fn semantic_access_requires_standalone_feature_enabled_windows() {

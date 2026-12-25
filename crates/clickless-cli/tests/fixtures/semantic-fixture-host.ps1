@@ -120,11 +120,24 @@ public sealed class SemanticFixtureHost : IDisposable {
         internal readonly Button button;
         private readonly IntPtr handle;
         private Rectangle bounds;
+        private int targetClicks;
+        private int mouseDown;
+        private int mouseUp;
+        public int ClickCount { get { return Volatile.Read(ref targetClicks); } }
+        public int MouseDownCount { get { return Volatile.Read(ref mouseDown); } }
+        public int MouseUpCount { get { return Volatile.Read(ref mouseUp); } }
         internal Target(SemanticFixtureHost owner, Button button) {
             this.owner = owner;
             this.button = button;
             handle = button.Handle;
             bounds = button.Bounds;
+            button.Click += delegate { Interlocked.Increment(ref targetClicks); };
+            button.MouseDown += delegate(object sender, MouseEventArgs args) {
+                if (args.Button == MouseButtons.Left) Interlocked.Increment(ref mouseDown);
+            };
+            button.MouseUp += delegate(object sender, MouseEventArgs args) {
+                if (args.Button == MouseButtons.Left) Interlocked.Increment(ref mouseUp);
+            };
         }
         public IntPtr Handle { get { return handle; } }
         public int Left { get { return bounds.Left; } }

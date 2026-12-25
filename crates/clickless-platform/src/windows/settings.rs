@@ -700,18 +700,30 @@ pub mod win {
             add_row(content, ID_HOLD_MS, "Hold (ms)", y);
             y += 72;
             add_layout_row(content, ID_SEMANTIC_HOTKEY, "Semantic navigation", y);
+            let mut semantic_copy = semantic_access().1.to_owned();
+            let help_height = if let Some(guide) =
+                clickless_core::config::settings_model::semantic_mode_guide(
+                    true,
+                    cfg!(feature = "semantic-hints"),
+                ) {
+                semantic_copy.push_str("\r\n");
+                semantic_copy.push_str(guide);
+                110
+            } else {
+                64
+            };
             create_child(
                 content,
                 "STATIC",
-                semantic_access().1,
+                &semantic_copy,
                 0,
                 ID_SEMANTIC_HOTKEY + 2500,
                 HELP_X,
                 y,
                 help_width(content),
-                64,
+                help_height,
             );
-            y += 84;
+            y += help_height + 20;
             create_child(
                 content,
                 "STATIC",

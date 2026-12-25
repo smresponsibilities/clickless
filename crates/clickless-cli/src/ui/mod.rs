@@ -746,7 +746,7 @@ impl Settings {
         palette: theme::Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let text = div()
+        let mut text = div()
             .flex()
             .flex_col()
             .gap_1()
@@ -763,13 +763,26 @@ impl Settings {
                         d.description
                     }),
             );
+        if d.key == "semantic_hotkey"
+            && let Some(guide) = clickless_core::config::settings_model::semantic_mode_guide(
+                cfg!(windows),
+                cfg!(feature = "semantic-hints"),
+            )
+        {
+            text = text.child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(palette.secondary)
+                    .child(guide),
+            );
+        }
         let mut row = div()
             .flex()
             .gap_4()
             .py_4()
             .border_b_1()
             .border_color(palette.border);
-        if narrow || d.key == "mouse_bindings" {
+        if narrow || d.key == "mouse_bindings" || d.key == "semantic_hotkey" {
             row = row.flex_col();
         } else {
             row = row.items_center();
@@ -871,7 +884,49 @@ impl Settings {
         } else {
             div().w(px(220.)).flex_shrink_0().child(control)
         };
-        row.child(text).child(control).into_any_element()
+        let mut row = row.child(text).child(control);
+        if d.key == "semantic_hotkey"
+            && let Some(steps) = clickless_core::config::settings_model::semantic_quick_start(
+                cfg!(windows),
+                cfg!(feature = "semantic-hints"),
+            )
+        {
+            row = row.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .mt_2()
+                    .p_3()
+                    .gap_2()
+                    .border_1()
+                    .border_color(palette.border)
+                    .rounded_md()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Keyboard walkthrough"),
+                    )
+                    .children(steps.iter().map(|&(title, help)| {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(palette.secondary)
+                                    .child(help),
+                            )
+                    })),
+            );
+        }
+        row.into_any_element()
     }
 }
 

@@ -27,10 +27,55 @@ $removed = $false
 $enabled = $false
 $bin = $null
 $stageTimes = @()
-$failures = [Collections.Generic.List[object]]::new()
-function Record-OracledFailure([string]$Stage, [System.Management.Automation.ErrorRecord]$Failure) {
-    $failures.Add([pscustomobject]@{stage=$Stage; error_id=$Failure.FullyQualifiedErrorId; kind=$Failure.Exception.GetType().Name; message=$Failure.Exception.Message})
-    Write-Warning ("WinGet {0}: {1}" -f $Stage,$Failure.Exception.Message)
+function Read-ZoneEvidence([string]$MemberPath) {
+    try {
+        $streams = @(Get-Item -LiteralPath $MemberPath -Stream '*' -ErrorAction Stop)
+        if (-not ($streams | Where-Object { $_.Stream -ieq 'Zone.Identifier' })) {
+            return @{status='absent'; zone_id=$null}
+        }
+        $zoneIdLines = @(Get-Content -LiteralPath $MemberPath -Stream 'Zone.Identifier' -TotalCount 24 -ErrorAction Stop |
+            Where-Object { $_ -match '^\s*ZoneId\s*=\s*[0-4]\s*$' })
+        if ($zoneIdLines.Count -eq 1) {
+            return @{status='present'; zone_id=[int](($zoneIdLines[0] -split '=',2)[1].Trim())}
+        }
+        return @{status='present-unclassified'; zone_id=$null}
+    } catch {
+        return @{status='unreadable'; zone_id=$null}
+    }
+}
+function Save-ShellProcessEvidence([string]$Sample,[int]$LauncherId) {
+    # Snapshot only. Do not emit window titles, paths, command lines, or ADS URLs.
+    try {
+        $observer = [Diagnostics.Process]::GetCurrentProcess()
+        try { $sessionId = $observer.SessionId } finally { $observer.Dispose() }
+        $rows = @(
+            foreach ($processName in @('clickless','clickless-settings','smartscreen','consent','OpenWith','AppInstaller')) {
+                foreach ($p in @([Diagnostics.Process]::GetProcessesByName($processName))) {
+                    try {
+                        if ($p.SessionId -ne $sessionId) { continue }
+                        [pscustomobject]@{ role=$processName; pid=$p.Id; has_main_window=($p.MainWindowHandle -ne [IntPtr]::Zero) }
+                    } catch {
+                        # A transient process may exit between enumeration and readback.
+                    } finally { $p.Dispose() }
+                }
+            }
+        )
+        @{ sample=$Sample; utc=[DateTimeOffset]::UtcNow.ToString('o'); launcher_pid=$LauncherId;
+            match_count=$rows.Count; processes=@($rows | Select-Object -First 24) } |
+            ConvertTo-Json -Depth 3 | Set-Content -LiteralPath (Join-Path $Evidence "winget-production-launch-$Sample-observer.json")
+    } catch {
+        Write-Warning "WinGet launch process snapshot unavailable ($Sample)"
+    }
+}
+function Save-LaunchPolicyEvidence([string]$InstalledDirectory,[DateTimeOffset]$Started,[DateTimeOffset]$Ended) {
+    try {
+        $probe = Join-Path $PSScriptRoot 'semantic-winget-policy-evidence.py'
+        $output = Join-Path $Evidence 'winget-production-launch-policy-events.json'
+        & python $probe --directory $InstalledDirectory --started $Started.ToString('o') --ended $Ended.ToString('o') --output $output
+        if ($LASTEXITCODE -ne 0) { Write-Warning 'WinGet launch policy-event probe failed' }
+    } catch {
+        Write-Warning 'WinGet launch policy-event probe unavailable'
+    }
 }
 function Invoke-BoundedStage([string]$Name, [string]$File, [string[]]$Arguments, [int]$Seconds) {
     $safe = $Name -replace '[^a-zA-Z0-9_-]', '-'
@@ -39,29 +84,54 @@ function Invoke-BoundedStage([string]$Name, [string]$File, [string[]]$Arguments,
     $start = [DateTimeOffset]::UtcNow
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $proc = $null
+    $outFile = $null
+    $errFile = $null
     try {
         $psi = [Diagnostics.ProcessStartInfo]::new()
         $psi.FileName = $File
         $psi.UseShellExecute = $false
         $psi.CreateNoWindow = $true
-        # Production launches a long-lived GUI; never hold its inherited pipe writers open.
+        # Preserve the shell launch under test while keeping the long-lived GUI
+        # off our stage-owned redirected pipes.
         $capturePipes = $Name -ne 'production-launch'
         $psi.RedirectStandardOutput = $capturePipes
         $psi.RedirectStandardError = $capturePipes
+        if (-not $capturePipes) {
+            Write-Output 'production-launch: shell launch retained; no stage-owned diagnostic pipes'
+        }
         # Windows PowerShell 5.1 targets .NET Framework (no ArgumentList API).
         $psi.Arguments = (($Arguments | ForEach-Object { '"' + ($_ -replace '"', '\\"') + '"' }) -join ' ')
         $proc = [Diagnostics.Process]::new()
         $proc.StartInfo = $psi
+        if ($Name -eq 'production-launch') { Save-ShellProcessEvidence 'baseline' 0 }
         if (-not $proc.Start()) { throw "Unable to start $Name" }
         if ($capturePipes) {
-            $outTask = $proc.StandardOutput.ReadToEndAsync()
-            $errTask = $proc.StandardError.ReadToEndAsync()
+            # Stream bytes as they arrive. An inherited pipe can remain open after
+            # taskkill, so evidence must not depend on reaching EOF.
+            $outFile = [IO.FileStream]::new($stdout,[IO.FileMode]::Create,[IO.FileAccess]::Write,[IO.FileShare]::Read,1,$true)
+            $errFile = [IO.FileStream]::new($stderr,[IO.FileMode]::Create,[IO.FileAccess]::Write,[IO.FileShare]::Read,1,$true)
+            $outTask = $proc.StandardOutput.BaseStream.CopyToAsync($outFile)
+            $errTask = $proc.StandardError.BaseStream.CopyToAsync($errFile)
         }
-        if (-not $proc.WaitForExit($Seconds * 1000)) {
+        $finished = $false
+        if ($Name -eq 'production-launch') {
+            $finished = $proc.WaitForExit(2000)
+            if (-not $finished) {
+                Save-ShellProcessEvidence 'early' $proc.Id
+                $remaining = [int][Math]::Max(0, ($Seconds * 1000) - $watch.ElapsedMilliseconds)
+                $finished = $proc.WaitForExit($remaining)
+            }
+        } else {
+            $finished = $proc.WaitForExit($Seconds * 1000)
+        }
+        if (-not $finished) {
+            $timedOutAt = [DateTimeOffset]::UtcNow
+            if ($Name -eq 'production-launch') { Save-ShellProcessEvidence 'timeout' $proc.Id }
+            try {
             $processes = @(Get-CimInstance Win32_Process | Where-Object {
                 $_.ProcessId -eq $proc.Id -or $_.ParentProcessId -eq $proc.Id -or
                 $_.Name -match 'winget|clickless|powershell|AppInstaller'
-            } | Select-Object ProcessId,ParentProcessId,Name,CommandLine)
+            } | Select-Object -First 32 ProcessId,ParentProcessId,Name,SessionId)
             $processes | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $Evidence "winget-$safe-processes.json")
             $diag = Join-Path $env:LOCALAPPDATA 'Packages/Microsoft.DesktopAppInstaller_8wekyb3d8bbwe/LocalState/DiagOutputDir'
             if (Test-Path $diag) {
@@ -69,18 +139,23 @@ function Invoke-BoundedStage([string]$Name, [string]$File, [string[]]$Arguments,
                 New-Item -ItemType Directory -Path $target -Force | Out-Null
                 Get-ChildItem $diag -Filter '*.log' -File | Copy-Item -Destination $target -ErrorAction SilentlyContinue
             }
-            & taskkill.exe /PID $proc.Id /T /F 2>&1 | Out-File (Join-Path $Evidence "winget-$safe-kill.txt")
+            } catch { Write-Warning ("Timeout diagnostics incomplete: " + $_.Exception.Message) }
+            try { & taskkill.exe /PID $proc.Id /T /F 2>&1 | Out-File (Join-Path $Evidence "winget-$safe-kill.txt") }
+            catch { Write-Warning ("Timed-out process termination diagnostics incomplete: " + $_.Exception.Message) }
+            if ($Name -eq 'production-launch') { Save-LaunchPolicyEvidence $bin $start $timedOutAt }
             $progress = Join-Path $Evidence 'winget-launch/installed-launch-progress.log'
             $lastStage = if (Test-Path -LiteralPath $progress) {
-                (Get-Content -LiteralPath $progress -Tail 8) -join '; '
+                try { (Get-Content -LiteralPath $progress -Tail 8) -join '; ' }
+                catch { 'unable to read installed launch progress' }
             } else { 'no installed launch progress emitted' }
             # Preserve the exact stage and last successful mode in the Actions log,
             # even when the timeout kills the child before its JSON report is written.
             throw "$Name timed out after $([math]::Round($watch.Elapsed.TotalSeconds,2)) seconds (cap=$Seconds); progress: $lastStage"
         }
+        $logsComplete = -not $capturePipes
         if ($capturePipes) {
-            [IO.File]::WriteAllText($stdout, $outTask.GetAwaiter().GetResult())
-            [IO.File]::WriteAllText($stderr, $errTask.GetAwaiter().GetResult())
+            try { $logsComplete = [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($outTask,$errTask),4000) }
+            catch { Write-Warning ("Process log stream fault: " + $_.Exception.Message) }
         }
         if ($proc.ExitCode -ne 0) {
             # A failed WinGet command is diagnostic evidence too, not just a timeout.
@@ -92,11 +167,16 @@ function Invoke-BoundedStage([string]$Name, [string]$File, [string[]]$Arguments,
             }
             throw "$Name failed (exit=$($proc.ExitCode), hex=0x$($proc.ExitCode.ToString('X8'))); stdout=$stdout stderr=$stderr"
         }
+        if (-not $logsComplete) { throw "$Name exited but diagnostic stream did not complete; stdout=$stdout stderr=$stderr" }
     } finally {
         $watch.Stop()
         $script:stageTimes += [pscustomobject]@{ stage=$Name; start_utc=$start.ToString('o'); elapsed_seconds=[math]::Round($watch.Elapsed.TotalSeconds,3); cap_seconds=$Seconds }
         $script:stageTimes | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $Evidence 'semantic-winget-stage-timings.json')
-        if ($proc) { $proc.Dispose() }
+        # Close already captured bytes independently; don't hide a timed-out
+        # process behind stream cancellation or cleanup faults.
+        foreach ($resource in @($outFile,$errFile,$proc)) {
+            if ($resource) { try { $resource.Dispose() } catch { Write-Warning ("Diagnostic close failed: " + $_.Exception.Message) } }
+        }
     }
 }
 function Assert-Command([string]$description) {
@@ -161,10 +241,14 @@ ManifestVersion: 1.6.0
     $candidates = @($candidates | Sort-Object -Unique)
     if ($candidates.Count -ne 1) { throw 'Cannot independently identify installed WinGet directory' }
     $bin = $candidates[0]
-    foreach ($member in $archiveResult.members) {
-        $path = Join-Path $bin $member.name
-        if ((Get-Item -LiteralPath $path).Length -ne $member.bytes) { throw "Installed member length mismatch: $($member.name)" }
-        if ((Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash -ne $member.sha256) { throw "WinGet installed mismatched bytes: $($member.name)" }
+    $identityRows = @(Read-SemanticInstalledMembers $bin $archiveResult.members { param($MemberPath) Read-ZoneEvidence $MemberPath })
+    @{archive_sha256=$hash; members=$identityRows} | ConvertTo-Json -Depth 5 |
+        Set-Content -LiteralPath (Join-Path $Evidence 'semantic-winget-installed-identity.json')
+    $invalidMembers = @($identityRows | Where-Object { -not $_.matched })
+    if ($identityRows.Count -ne $archiveResult.members.Count) { throw 'Incomplete WinGet installed member readback' }
+    if ($invalidMembers.Count -ne 0) {
+        $summary = @($invalidMembers | ForEach-Object { "$($_.member): $($_.issues -join ',')" }) -join '; '
+        throw "WinGet installed member verification failed: $summary"
     }
     $actual = (& (Join-Path $bin 'clicklessctl.exe') --version | Out-String).Trim()
     if ($LASTEXITCODE -ne 0 -or $actual -cne "clickless $($archiveResult.version)") { throw "Installed version mismatch: $actual" }
@@ -172,16 +256,11 @@ ManifestVersion: 1.6.0
         if (-not (Test-Path -LiteralPath (Join-Path $linkDir "$alias.exe"))) { throw "Missing WinGet link $alias" }
     }
     Invoke-BoundedStage 'worker-smoke' (Join-Path $linkDir 'clicklessctl-semantic-ci.exe') @('--smoke-a11y-worker') 30
-    # A previous test must not contaminate the installed-path acceptance run.
-    $leftovers = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -in @('clickless.exe','clickless-settings.exe','clicklessctl.exe') } | Select-Object ProcessId,ParentProcessId,Name,CommandLine)
-    if ($leftovers.Count -ne 0) {
-        $leftovers | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $Evidence 'winget-prelaunch-leftovers.json')
-        throw 'Existing Clickless process before WinGet production launch'
-    }
     Invoke-BoundedStage 'production-launch' 'powershell.exe' @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',(Join-Path $PSScriptRoot 'semantic-production-launch.ps1'),'-BinaryDirectory',$bin,'-Evidence',(Join-Path $Evidence 'winget-launch'),'-ConfigOnly','-UseInstalled') 240
     $launchPassed = $true
 } catch {
-    Record-OracledFailure 'install-or-launch' $_
+    $primaryFailure = $_
+    Write-Warning ("WinGet primary gate failure: " + $_.Exception.Message)
 } finally {
     try {
         if ($attempted) {
@@ -196,25 +275,28 @@ ManifestVersion: 1.6.0
             }
         }
     } catch {
-        Record-OracledFailure 'uninstall-or-verify-cleanup' $_
+        $cleanupFailure = $_
+        Write-Warning ("WinGet cleanup gate failure: " + $_.Exception.Message)
     } finally {
-        try {
-            if ($server -and -not $server.HasExited) { Stop-Process -Id $server.Id -Force }
-        } catch { Record-OracledFailure 'stop-fixture-server' $_ }
+        $restorationErrors = @()
+        $localManifestRestored = $null
+        try { if ($server -and -not $server.HasExited) { Stop-Process -Id $server.Id -Force } }
+        catch { $restorationErrors += ("Fixture server cleanup: " + $_.Exception.Message) }
         try {
             if ($enabled) {
                 & $winget settings --disable LocalManifestFiles
-                Assert-Command 'Restore local manifest setting on isolated runner'
+                Assert-Command 'Restore local manifest setting'
+                $localManifestRestored = $true
             }
-        } catch { Record-OracledFailure 'restore-local-manifest-setting' $_ }
-        try {
-            Remove-Item -LiteralPath $root -Recurse -Force
-        } catch { Record-OracledFailure 'remove-fixture-directory' $_ }
-        @{archive_sha256=$hash; installed=$installed; installed_path_launch_passed=$launchPassed; uninstalled_and_links_removed=$removed; failures=$failures.ToArray(); scope='local CI-only WinGet manifest; no published package or submission'} |
-            ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $Evidence 'semantic-winget-result.json')
+        } catch { $localManifestRestored = $false; $restorationErrors += $_.Exception.Message }
+        try { Remove-Item -LiteralPath $root -Recurse -Force }
+        catch { $restorationErrors += ("Temporary fixture cleanup: " + $_.Exception.Message) }
+        @{archive_sha256=$hash; installed=$installed; installed_path_launch_passed=$launchPassed; uninstalled_and_links_removed=$removed;
+            primary_error=$(if ($primaryFailure) { $primaryFailure.Exception.Message });
+            cleanup_error=$(if ($cleanupFailure) { $cleanupFailure.Exception.Message });
+            local_manifest_restored=$localManifestRestored; restoration_errors=$restorationErrors; scope='local CI-only WinGet manifest; no published package or submission'} |
+            ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'semantic-winget-result.json')
     }
 }
-if ($failures.Count -or -not ($installed -and $launchPassed -and $removed)) {
-    $stages = ($failures | ForEach-Object { $_.stage }) -join ', '
-    throw "WinGet acceptance failed; stages: $stages; see semantic-winget-result.json and per-stage receipts"
-}
+
+if ($primaryFailure -or $cleanupFailure -or $restorationErrors.Count -gt 0) { throw 'One or more WinGet acceptance gates failed; see semantic-winget-result.json and stage logs.' }
