@@ -47,6 +47,7 @@ New-Item -ItemType Directory -Path $isolatedLocal -Force | Out-Null
 $script:overlayObserved = $false
 $script:labelPolls = 0
 $script:resourceStressActive = $false
+$script:nativeFocus = $null
 $labelTitle = 'Clickless semantic overlay'
 function Pump([int]$milliseconds) {
     # Only the auxiliary focus-loss window lives on this thread.
@@ -68,6 +69,22 @@ function Until([string]$description, [int]$milliseconds, [scriptblock]$predicate
         if ($daemon -and $daemon.HasExited) { throw "Daemon exited while waiting for $description" }
     } while ($watch.ElapsedMilliseconds -lt $milliseconds)
     throw "Timed out: $description"
+}
+function Save-NativeFocusEvidence {
+    if (-not $script:nativeFocus) { return }
+    $script:nativeFocus.os_focus_at_receipt = [SemanticOracle]::FixtureKeyboardFocus($form.Handle, $field.Handle, [uint32]$PID)
+    $script:nativeFocus.field_got_focus_delta = $field.GotFocusCount - $script:nativeFocus.field_got_focus_before
+    $script:nativeFocus.field_mouse_down = $field.MouseDownCount
+    if (Test-Path -LiteralPath $readyLog) {
+        $pattern = '^worker request rejected: Native focus (before dispatch|after readback): (no foreground window|foreground window changed|foreground revision changed)$'
+        $failure = Select-String -LiteralPath $readyLog -Pattern $pattern | Select-Object -Last 1
+        if ($failure) {
+            $script:nativeFocus.worker_focus_phase = $failure.Matches[0].Groups[1].Value
+            $script:nativeFocus.worker_focus_reason = $failure.Matches[0].Groups[2].Value
+        }
+        $script:nativeFocus.worker_receipt_accepted = [bool](Select-String -LiteralPath $readyLog -SimpleMatch 'semantic fixture: exact focus receipt accepted' -Quiet)
+    }
+    $script:nativeFocus | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'native-focus-result.json')
 }
 function Assert-Foreground {
     if ([SemanticOracle]::GetForegroundWindow() -ne $form.Handle) {
@@ -1007,6 +1024,17 @@ label = "g"
         $field = $form.AddField(120, 265, 200)
         $other.FocusControl()
         if ($field.Focused -or $field.Text -ne '') { throw 'Focus fixture did not start on the decoy' }
+        $script:nativeFocus = [ordered]@{
+            stage = 'before-arming'
+            os_focus_before = [SemanticOracle]::FixtureKeyboardFocus($form.Handle, $field.Handle, [uint32]$PID)
+            os_focus_at_receipt = $null
+            field_got_focus_before = $field.GotFocusCount
+            field_got_focus_delta = $null
+            field_mouse_down = $null
+            worker_focus_phase = $null
+            worker_focus_reason = $null
+            worker_receipt_accepted = $false
+        }
         $startFocus = $form.PointToScreen((New-Object Drawing.Point(30, 35)))
         if (-not [SemanticOracle]::SetCursorPos($startFocus.X, $startFocus.Y)) { throw 'Cannot reset focus cursor' }
         [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
@@ -1031,15 +1059,18 @@ label = "g"
             $fieldLabel = Read-SemanticPaintedBadge $image $field.Left $field.Top
             if (-not $fieldLabel) { throw 'No exact visible field badge on the armed Focus frame' }
         } finally { $image.Dispose() }
+        $script:nativeFocus.stage = 'selecting-painted-label'
         foreach ($letter in $fieldLabel.ToUpperInvariant().ToCharArray()) {
             Assert-Foreground
             [SemanticOracle]::Key($form.Handle, [byte]$letter, $nonce)
         }
+        $script:nativeFocus.stage = 'awaiting-exact-focus'
         Until 'exact keyboard focus confirmed and session closed' 2000 {
             $field.Focused -and
                 -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id) -and
                 (Select-String -LiteralPath $readyLog -SimpleMatch 'semantic fixture: exact focus receipt accepted' -Quiet)
         }
+        $script:nativeFocus.stage = 'exact-focus-confirmed'
         if ($field.Text -ne '') { throw 'The semantic label leaked into the field' }
         $afterFocus = [SemanticOracle]::Cursor()
         if ($afterFocus.X -ne $startFocus.X -or $afterFocus.Y -ne $startFocus.Y -or $field.MouseDownCount -ne 0) {
@@ -1048,6 +1079,8 @@ label = "g"
         Assert-ButtonReceipts 1 1
         [SemanticOracle]::Key($form.Handle, 0x37, $nonce)
         Until 'ordinary OS key typed into the field after focus' 1500 { $field.Text -eq '7' }
+        $script:nativeFocus.stage = 'typed-after-focus'
+        Save-NativeFocusEvidence
         Save-Fixture 'parity-focus-and-type.png'
         $originalLayout = $form.KeyboardLayout
         $fixturePointer = [SemanticOracle]::Cursor()
@@ -2113,6 +2146,10 @@ label = "g"
         Get-Content -LiteralPath $resourcePath
     }
 } catch {
+    if ($script:nativeFocus -and $script:nativeFocus.stage -ne 'typed-after-focus') {
+        try { Save-NativeFocusEvidence }
+        catch { Write-Warning 'Could not record independent fixture focus evidence' }
+    }
     @{
         error = $_.Exception.Message
         overlay_observed = $script:overlayObserved

@@ -51,6 +51,7 @@ pub mod daemon_scope;
 #[cfg(feature = "test-fixture-target")]
 #[doc(hidden)]
 pub mod fixture_validation;
+mod focus_scope;
 mod foreground;
 mod integrity;
 mod keyboard_layout;
@@ -209,14 +210,18 @@ fn guard(
     started: Instant,
     watch: &foreground::Watch,
     revision: u64,
+    focus_phase: Option<focus_scope::Phase>,
 ) -> Result<(), String> {
     if started.elapsed() >= BUDGET {
         return Err("UIA scan exceeded its cooperative time budget.".into());
     }
-    if unsafe { GetForegroundWindow() } != window || watch.revision()? != revision {
-        return Err("Foreground window changed; discarded scan.".into());
-    }
-    Ok(())
+    focus_scope::check(
+        window.0 as usize,
+        unsafe { GetForegroundWindow() }.0 as usize,
+        revision,
+        || watch.revision(),
+        focus_phase,
+    )
 }
 
 // UIA returns S_OK plus NULL at a leaf or final sibling. windows-core
@@ -628,7 +633,7 @@ impl ProbeSession {
             }
             return Ok(());
         }
-        guard(window, started, &self.watch, revision)
+        guard(window, started, &self.watch, revision, None)
     }
 
     fn check_fixture_scope(&self, window: HWND) -> Result<(), String> {
@@ -1722,7 +1727,20 @@ impl ProbeSession {
         self.check_fixture_scope(window)?;
         integrity::check_window(window.0).map_err(|error| error.to_string())?;
         let revision = token.window.revision;
-        self.guard(window, started, revision)?;
+        let check_scope = || {
+            if let VerifyMode::Focus(_) = mode {
+                guard(
+                    window,
+                    started,
+                    &self.watch,
+                    revision,
+                    Some(focus_scope::Phase::BeforeDispatch),
+                )
+            } else {
+                self.guard(window, started, revision)
+            }
+        };
+        check_scope()?;
         if WindowIdentity::capture(window)? != generation.identity
             || window_bounds(window)? != generation.window_bounds
             || super::display::displays() != generation.displays
@@ -1730,9 +1748,7 @@ impl ProbeSession {
             return Err("Native window or display identity changed".into());
         }
         if let Some(board) = &generation.saved_labels {
-            board.verify(&self.automation, &generation, retained, &|| {
-                self.guard(window, started, revision)
-            })?;
+            board.verify(&self.automation, &generation, retained, &check_scope)?;
         }
         let element = &retained.element;
         if let VerifyMode::Focus(_) = mode
@@ -1772,7 +1788,7 @@ impl ProbeSession {
             if generation.search_policy.as_ref() != Some(&policy) {
                 return Err(POLICY_UNAVAILABLE.into());
             }
-            self.guard(window, started, revision)?;
+            check_scope()?;
             if policy.needs_identity()
                 && !unsafe { element.CurrentProcessId() }
                     .is_ok_and(|pid| u32::try_from(pid).ok() == Some(generation.identity.pid))
@@ -1784,11 +1800,11 @@ impl ProbeSession {
             }
             check_focus_deadline()?;
             let live_name = with_unprotected_search_name(
-                || self.guard(window, started, revision),
+                check_scope,
                 || live_password_status(element),
                 || live_search_name(element),
             )?;
-            self.guard(window, started, revision)?;
+            check_scope()?;
             if search_policy::load()? != policy {
                 return Err(POLICY_UNAVAILABLE.into());
             }
@@ -1849,12 +1865,12 @@ impl ProbeSession {
             unsafe { self.automation.RawViewWalker() }.map_err(|_| "Raw UIA view unavailable")?;
         for hop in 0..=8 {
             check_focus_deadline()?;
-            self.guard(window, started, revision)?;
+            check_scope()?;
             if unsafe { self.automation.CompareElements(element, &hit) }
                 .map_err(|_| "Native identity comparison failed")?
                 .as_bool()
             {
-                self.guard(window, started, revision)?;
+                check_scope()?;
                 self.check_fixture_scope(window)?;
                 if generation.saved_labels.is_some()
                     && !unsafe { element.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true) }
@@ -1864,7 +1880,7 @@ impl ProbeSession {
                 {
                     return Err("Stale native selection".into());
                 }
-                self.guard(window, started, revision)?;
+                check_scope()?;
                 match mode {
                     VerifyMode::ReadOnly => {}
                     VerifyMode::PrepareClick => {
@@ -1879,7 +1895,7 @@ impl ProbeSession {
                         {
                             return Err("Held button or modifier prevents semantic focus".into());
                         }
-                        self.guard(window, started, revision)?;
+                        check_scope()?;
                         check_focus_deadline()?;
                         // An in-flight UIA call cannot be recalled. No
                         // retries, and an unmatched receipt fails closed.
@@ -1894,7 +1910,13 @@ impl ProbeSession {
                             return Err("Native focus did not resolve to selected control".into());
                         }
                         check_focus_deadline()?;
-                        self.guard(window, started, revision)?;
+                        guard(
+                            window,
+                            started,
+                            &self.watch,
+                            revision,
+                            Some(focus_scope::Phase::AfterReadback),
+                        )?;
                         if WindowIdentity::capture(window)? != generation.identity {
                             return Err("Native window or display identity changed".into());
                         }

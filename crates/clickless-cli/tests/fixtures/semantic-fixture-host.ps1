@@ -177,13 +177,18 @@ public sealed class SemanticFixtureHost : IDisposable {
         private readonly SemanticFixtureHost owner;
         private readonly TextBox input;
         private readonly Rectangle bounds;
-        private int mouseDown;
+        private readonly IntPtr handle;
+        private int mouseDown, gotFocus;
         internal Field(SemanticFixtureHost owner, TextBox input) {
             this.owner = owner;
             this.input = input;
             this.bounds = input.Bounds;
+            handle = input.Handle;
+            input.GotFocus += delegate { Interlocked.Increment(ref gotFocus); };
             input.MouseDown += delegate { Interlocked.Increment(ref mouseDown); };
         }
+        public IntPtr Handle { get { return handle; } }
+        public int GotFocusCount { get { return Volatile.Read(ref gotFocus); } }
         public int Left { get { return bounds.Left; } }
         public int Top { get { return bounds.Top; } }
         public int MouseDownCount { get { return Volatile.Read(ref mouseDown); } }

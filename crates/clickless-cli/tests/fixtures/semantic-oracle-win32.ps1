@@ -64,6 +64,30 @@ public static class SemanticOracle {
         return rect;
     }
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [StructLayout(LayoutKind.Sequential)] private struct GUITHREADINFO {
+        public uint Size, Flags;
+        public IntPtr Active, Focus, Capture, MenuOwner, MoveSize, Caret;
+        public RECT CaretBounds;
+    }
+    [DllImport("user32.dll")] private static extern bool GetGUIThreadInfo(uint thread, ref GUITHREADINFO info);
+    [DllImport("user32.dll")] private static extern bool IsChild(IntPtr parent, IntPtr child);
+    // Read only the synthetic fixture's GUI queue. Return classes, never
+    // handles, titles, contents, or the foreground app's private state.
+    public static string FixtureKeyboardFocus(IntPtr root, IntPtr field, uint ownerPid) {
+        uint rootPid, fieldPid;
+        uint thread = GetWindowThreadProcessId(root, out rootPid);
+        if (thread == 0 || rootPid != ownerPid ||
+            GetWindowThreadProcessId(field, out fieldPid) != thread || fieldPid != ownerPid ||
+            !IsChild(root, field)) return "fixture-unavailable";
+        if (GetForegroundWindow() != root) return "fixture-not-foreground";
+        var info = new GUITHREADINFO { Size = (uint)Marshal.SizeOf(typeof(GUITHREADINFO)) };
+        if (!GetGUIThreadInfo(thread, ref info)) return "focus-readback-unavailable";
+        if (GetForegroundWindow() != root || info.Active != root) return "foreground-unstable";
+        if (info.Focus == field) return "selected-field";
+        if (info.Focus == IntPtr.Zero) return "none";
+        if (info.Focus == root || IsChild(root, info.Focus)) return "other-fixture-control";
+        return "outside-fixture";
+    }
     [DllImport("user32.dll", SetLastError=true)] private static extern uint MsgWaitForMultipleObjectsEx(
         uint count, IntPtr handles, uint milliseconds, uint wakeMask, uint flags);
     // Wake for queued and sent window messages rather than sleeping on
