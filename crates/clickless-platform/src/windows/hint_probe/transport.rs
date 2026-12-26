@@ -151,14 +151,15 @@ pub fn worker_entry() -> Option<Result<(), String>> {
                     if generation == 0 {
                         return Err("Invalid discovery generation".into());
                     }
-                    let previous = if suffix.is_empty() {
+                    let resume = if suffix.is_empty() {
                         None
-                    } else if request.kind == Kind::DiscoverScroll && suffix.len() == 8 {
-                        let previous = u64::from_le_bytes(suffix.try_into().unwrap());
+                    } else if request.kind == Kind::DiscoverScroll && suffix.len() == 16 {
+                        let previous = u64::from_le_bytes(suffix[..8].try_into().unwrap());
+                        let deadline = u64::from_le_bytes(suffix[8..].try_into().unwrap());
                         if previous == 0 || previous.checked_add(1) != Some(generation) {
                             return Err("Invalid discovery generation".into());
                         }
-                        Some(previous)
+                        Some((previous, deadline))
                     } else {
                         return Err("Invalid discovery request".into());
                     };
@@ -167,7 +168,7 @@ pub fn worker_entry() -> Option<Result<(), String>> {
                     }
                     let session = provider.as_mut().ok_or("Provider unavailable")?;
                     if request.kind == Kind::DiscoverScroll {
-                        let reply = session.discover_scroll(request.epoch, generation, previous)?;
+                        let reply = session.discover_scroll(request.epoch, generation, resume)?;
                         encode_scroll_discovery(&reply)
                             .map_err(|_| "Invalid scroll snapshot".into())
                     } else {
@@ -473,7 +474,19 @@ impl Worker {
             if id == 0 || id.checked_add(1) != Some(generation) {
                 return Err("Invalid discovery generation".into());
             }
+            use clickless_core::hints::scroll::ScrollResumeBudget;
+            use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+            let remaining = until
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(u128::from(ScrollResumeBudget::DISCOVERY_MS))
+                as u64;
+            if remaining == 0 {
+                return Err("Semantic scroll discovery deadline expired".into());
+            }
+            let deadline = unsafe { GetTickCount64() }.saturating_add(remaining);
             payload.extend_from_slice(&id.to_le_bytes());
+            payload.extend_from_slice(&deadline.to_le_bytes());
         }
         self.transact(Kind::DiscoverScroll, &payload, until, |bytes| {
             let reply = decode_scroll_discovery(bytes).map_err(|_| "Invalid scroll snapshot")?;

@@ -80,6 +80,13 @@ if ($Mode -eq 'native-scroll') {
         [void]$innerContent.Children.Add($text)
     }
     $inner.Content = $innerContent
+    # The third confirmed inner action changes this same region's geometry
+    # without changing the top-level HWND or the region's logical identity.
+    $inner.Add_ScrollChanged({
+        if ($inner.VerticalOffset -ge 120 -and $inner.Width -eq 240) {
+            $inner.Width = 262
+        }
+    })
     [void]$outerBody.Children.Add($inner)
     $spacer = New-Object Windows.Controls.Border
     $spacer.Height = 700

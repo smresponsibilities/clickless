@@ -207,44 +207,67 @@ try {
         $now = @(Read-Numbers 'scroll-oracle' 8)
         $now.Count -eq 8 -and $now[4] -gt 0 -and
             (Has-Marker 'semantic fixture: new scroll labels presented step=1') -and
-            ((Inner-Focused 'scroll-chain-step1.png') -or (Badge-Painted $before[0] $before[1] 'scroll-chain-step1.png'))
+            (Inner-Focused 'scroll-chain-step1.png')
     }
     $first = @(Read-Numbers 'scroll-oracle' 8)
     Start-Sleep -Milliseconds 250
     Assert-Offsets $first[4]
-    # A newly highlighted inner badge is optional: if native re-identification
-    # did not fit the deadline, a bare Enter cannot act and the user must
-    # explicitly refocus. In neither path may the preceding key or F5 scroll.
-    $reidentified = Inner-Focused
+    # The bounded WPF fixture's same region is unaffected by the first
+    # scroll. It must keep the fresh highlight, not reach it with Tab again.
+    if (-not (Inner-Focused)) { throw 'Verified inner region did not retain keyboard focus after scrolling' }
     Send-Key 0x74
     Start-Sleep -Milliseconds 125
     Assert-Offsets $first[4]
-    if ($reidentified) {
-        if (-not (Inner-Focused)) { throw 'Direction changed a freshly verified scroll highlight' }
-    } else {
-        Send-Key 0x0d
-        Start-Sleep -Milliseconds 125
-        Assert-Offsets $first[4]
-        Focus-InnerByTab
-    }
-    Assert-Offsets $first[4]
+    if (-not (Inner-Focused)) { throw 'Direction changed a freshly verified scroll highlight' }
     Send-Key 0x0d
     Wait-For 'explicit second effect and another fresh badge' 2000 {
         $now = @(Read-Numbers 'scroll-oracle' 8)
         $now.Count -eq 8 -and $now[4] -gt $first[4] -and
             (Has-Marker 'semantic fixture: new scroll labels presented step=2') -and
-            ((Inner-Focused 'scroll-chain-step2.png') -or (Badge-Painted $before[0] $before[1] 'scroll-chain-step2.png'))
+            (Inner-Focused 'scroll-chain-step2.png')
     }
     $second = @(Read-Numbers 'scroll-oracle' 8)
     if ([Math]::Abs(2 * ($second[4] - $first[4]) - $before[7]) -gt 3) {
         throw 'Second explicit scroll did not move half the independent viewport'
     }
     Assert-Offsets $second[4]
+    if (-not (Inner-Focused)) { throw 'Second verified refresh lost the unchanged inner region' }
+    Send-Key 0x0d
+    Wait-For 'third explicit effect, real geometry change and a newly painted board' 2000 {
+        $now = @(Read-Numbers 'scroll-oracle' 8)
+        $now.Count -eq 8 -and $now[4] -gt $second[4] -and $now[0] -eq $before[0] -and
+            $now[1] -eq $before[1] -and $now[2] -gt $before[2] -and
+            (Has-Marker 'semantic fixture: new scroll labels presented step=3') -and
+            ((Inner-Focused 'scroll-chain-step3-changed-region.png') -or
+                (Badge-Painted $before[0] $before[1] 'scroll-chain-step3-changed-region.png'))
+    }
+    $changed = @(Read-Numbers 'scroll-oracle' 8)
+    Assert-Offsets $changed[4]
+    # If geometry changed before discovery the highlight must be dropped;
+    # if it raced after paint, the independent live action guard must refuse.
+    $changedUnhighlighted = -not (Inner-Focused)
+    Send-Key 0x0d
+    if (-not $changedUnhighlighted) {
+        Wait-For 'late geometry change retired stale scroll highlight' 1500 {
+            Has-Marker 'semantic session cancelled: Native scroll region geometry changed'
+        }
+    }
+    Start-Sleep -Milliseconds 250
+    Assert-Offsets $changed[4]
+    if (-not $changedUnhighlighted) {
+        Wait-For 'stale-safe rejection notice closes' 3000 { -not (Overlay-Visible) }
+        # Reopen a separate Move board for the Escape test; the three
+        # scrolling steps and stale refusal still used only one activation.
+        Send-Key 0x77
+        Wait-For 'fresh Move board before independent Escape check' 2000 {
+            Badge-Painted $starter[0] $starter[1]
+        }
+    }
     Send-Key 0x1b
     Wait-For 'Escape hides the scroll chain' 1500 { -not (Overlay-Visible) }
     Send-Key 0x44
     Start-Sleep -Milliseconds 250
-    Assert-Offsets $second[4]
+    Assert-Offsets $changed[4]
     @{
         single_activation = $true
         first_offset = $first[4]
@@ -256,8 +279,11 @@ try {
         region_edge_and_unavailable_axis_confirmed_no_dispatch = $true
         fresh_direction_and_selection_recovered_without_reactivation = $true
         enter_before_direction_had_no_effect = $true
-        fresh_inner_continuation_observed = $reidentified
-        when_continuation_unavailable_manual_refocus_required = (-not $reidentified)
+        fresh_inner_continuation_observed = $true
+        both_unchanged_refreshes_kept_verified_inner_highlight = $true
+        changed_region_unhighlighted_on_paint = $changedUnhighlighted
+        changed_region_never_scrolled_by_stale_enter = $true
+        changed_region_offset = $changed[4]
         two_separate_enters_verified_on_fresh_painted_inner_badges = $true
         escape_closed_chain = $true
         unchanged_cursor_and_zero_clicks = $true

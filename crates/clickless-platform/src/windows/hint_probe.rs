@@ -36,6 +36,7 @@ use clickless_core::hints::alias_book::{
 use clickless_core::hints::geometry::{provisional_center, reported_point_bounds, visible_bounds};
 use clickless_core::hints::scroll::{
     ScrollDirection, ScrollDiscovery, ScrollReceipt, ScrollResume, ScrollResumeAnchor,
+    ScrollResumeBudget,
 };
 use clickless_core::hints::search::{MAX_NAME_BYTES, SearchAnswer};
 use clickless_core::hints::search_policy::{POLICY_UNAVAILABLE, SearchPolicy};
@@ -665,12 +666,22 @@ impl ProbeSession {
         &mut self,
         epoch: u64,
         generation: u64,
-        previous: Option<u64>,
+        request: Option<(u64, u64)>,
     ) -> Result<ScrollDiscovery, String> {
+        use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+        let (previous, budget) = request
+            .and_then(|(previous, deadline)| {
+                let budget =
+                    ScrollResumeBudget::from_deadline(unsafe { GetTickCount64() }, deadline)?;
+                Some((previous, budget))
+            })
+            .unzip();
         let witness = self.last_scroll.take();
         let started = Instant::now();
         let (snapshot, _) = self.discover_mode(epoch, generation, true)?;
-        let Some((witness, fresh)) = witness.as_ref().zip(self.retained.as_ref()) else {
+        let Some(((witness, fresh), budget)) =
+            witness.as_ref().zip(self.retained.as_ref()).zip(budget)
+        else {
             return Ok(ScrollDiscovery {
                 snapshot,
                 resume: None,
@@ -679,8 +690,6 @@ impl ProbeSession {
         let support = witness.anchor;
         let revision = fresh.snapshot_window.revision;
         let mut resume = None;
-        // Do not spend the tail of the existing 500 ms supervisor budget
-        // on optional continuity; the old element may require a COM call.
         if previous == Some(support.generation)
             && !snapshot.truncated()
             && support.worker_epoch == epoch
@@ -688,7 +697,7 @@ impl ProbeSession {
             && support.generation.checked_add(1) == Some(generation)
             && witness.window_bounds == fresh.window_bounds
             && witness.displays == fresh.displays
-            && started.elapsed() < Duration::from_millis(100)
+            && budget.has_room(unsafe { GetTickCount64() }, 2)
         {
             let mut matched = fresh
                 .candidates
@@ -704,26 +713,7 @@ impl ProbeSession {
                         == Some(witness.native_role)
                 {
                     self.guard(fresh.window, started, revision)?;
-                    // A stale retained provider object is not a witness,
-                    // even if a newly found element recycled its RuntimeId.
-                    let old_live = unsafe { witness.element.CurrentBoundingRectangle() }
-                        .ok()
-                        .map(|rect| {
-                            Rect::new(
-                                i64::from(rect.left),
-                                i64::from(rect.top),
-                                i64::from(rect.right) - i64::from(rect.left),
-                                i64::from(rect.bottom) - i64::from(rect.top),
-                            )
-                        });
-                    if old_live == Some(witness.live_rect)
-                        && started.elapsed() < Duration::from_millis(100)
-                        && unsafe {
-                            self.automation
-                                .CompareElements(&witness.element, &candidate.element)
-                        }
-                        .is_ok_and(|same| same.as_bool())
-                    {
+                    if self.confirm_scroll_resume(witness, candidate, budget)? {
                         resume = Some(offered);
                     }
                     self.guard(fresh.window, started, revision)?;
@@ -737,6 +727,64 @@ impl ProbeSession {
             }
         }
         Ok(ScrollDiscovery { snapshot, resume })
+    }
+
+    fn confirm_scroll_resume(
+        &self,
+        witness: &ScrollWitness,
+        candidate: &RetainedCandidate,
+        budget: ScrollResumeBudget,
+    ) -> Result<bool, String> {
+        use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+        let tick = || unsafe { GetTickCount64() };
+        if !budget.has_room(tick(), 2) {
+            return Ok(false);
+        }
+        // Scope both UIA timeouts to these optional reads. The supervisor
+        // still enforces its original deadline if a native call stalls.
+        // Leave every actual selection/action at its original timeouts.
+        let (Ok(connection), Ok(transaction)) =
+            (unsafe { self.automation.ConnectionTimeout() }, unsafe {
+                self.automation.TransactionTimeout()
+            })
+        else {
+            return Ok(false);
+        };
+        let short = ScrollResumeBudget::RPC_TIMEOUT_MS;
+        let configure = || unsafe {
+            self.automation
+                .SetConnectionTimeout(connection.min(short))?;
+            self.automation
+                .SetTransactionTimeout(transaction.min(short))
+        };
+        let confirmed = configure().is_ok() && budget.has_room(tick(), 2) && {
+            // The old provider object must still answer for this exact
+            // rectangle. A recycled RuntimeId is not sufficient.
+            let old_live = unsafe { witness.element.CurrentBoundingRectangle() }
+                .ok()
+                .map(|rect| {
+                    Rect::new(
+                        i64::from(rect.left),
+                        i64::from(rect.top),
+                        i64::from(rect.right) - i64::from(rect.left),
+                        i64::from(rect.bottom) - i64::from(rect.top),
+                    )
+                });
+            old_live == Some(witness.live_rect)
+                && budget.has_room(tick(), 1)
+                && unsafe {
+                    self.automation
+                        .CompareElements(&witness.element, &candidate.element)
+                }
+                .is_ok_and(|same| same.as_bool())
+        };
+        // Attempt both restores even after partial setup or a read error.
+        let restored_connection = unsafe { self.automation.SetConnectionTimeout(connection) };
+        let restored_transaction = unsafe { self.automation.SetTransactionTimeout(transaction) };
+        if restored_connection.is_err() || restored_transaction.is_err() {
+            return Err("Cannot restore native provider timeouts".into());
+        }
+        Ok(confirmed && budget.has_room(tick(), 0))
     }
 
     fn discover_mode(

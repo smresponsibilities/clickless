@@ -77,6 +77,29 @@ impl ScrollResume {
     }
 }
 
+/// Time reserved inside the existing supervisor deadline for the optional,
+/// non-mutating native continuation checks. Integer ticks are shared across
+/// Windows processes; the worker never grants a fresh 500 ms on receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScrollResumeBudget(u64);
+
+impl ScrollResumeBudget {
+    pub const DISCOVERY_MS: u64 = 500;
+    pub const RPC_TIMEOUT_MS: u32 = 40;
+    const PER_CHECK_MS: u64 = 2 * Self::RPC_TIMEOUT_MS as u64;
+    const PRESENT_MS: u64 = 50;
+
+    pub fn from_deadline(now: u64, deadline: u64) -> Option<Self> {
+        (deadline > now && deadline - now <= Self::DISCOVERY_MS).then_some(Self(deadline))
+    }
+
+    pub fn has_room(self, now: u64, pending_checks: u8) -> bool {
+        pending_checks <= 2
+            && self.0.saturating_sub(now)
+                > Self::PRESENT_MS + Self::PER_CHECK_MS * u64::from(pending_checks)
+    }
+}
+
 pub struct ScrollDiscovery {
     pub snapshot: super::snapshot::DiscoverySnapshot,
     pub resume: Option<ScrollResume>,
@@ -273,6 +296,25 @@ mod tests {
         for invalid in [-1.0, 101.0, f64::INFINITY, f64::NAN] {
             assert_eq!(HalfPageDown.half_page_destination(invalid, 30.0), None);
         }
+    }
+
+    #[test]
+    fn scroll_continuation_budgets_optional_probes_against_the_original_deadline() {
+        assert!(ScrollResumeBudget::from_deadline(1_000, 1_501).is_none());
+        assert!(ScrollResumeBudget::from_deadline(1_000, 1_000).is_none());
+        assert!(ScrollResumeBudget::from_deadline(1_000, 999).is_none());
+        let budget = ScrollResumeBudget::from_deadline(1_000, 1_500).unwrap();
+        // Exact WPF receipt: the ordinary refresh took 151.911 ms, so
+        // the former "before 100 ms from start" gate discarded the offer.
+        assert!(budget.has_room(1_152, 2));
+        assert!(!budget.has_room(1_152, 3));
+        assert!(budget.has_room(1_289, 2));
+        assert!(!budget.has_room(1_290, 2));
+        assert!(budget.has_room(1_369, 1));
+        assert!(!budget.has_room(1_370, 1));
+        assert!(budget.has_room(1_449, 0));
+        assert!(!budget.has_room(1_450, 0));
+        assert!(!budget.has_room(1_501, 0));
     }
 
     #[test]
