@@ -27,9 +27,10 @@ public sealed class SemanticFixtureHost : IDisposable {
     private static extern short VkKeyScanEx(char letter, IntPtr layout);
 
     private sealed class ObservedForm : Form {
-        public int DialogEnterCount;
+        private readonly Action onDialogEnter;
+        public ObservedForm(Action onDialogEnter) { this.onDialogEnter = onDialogEnter; }
         protected override bool ProcessDialogKey(Keys keyData) {
-            if (keyData == Keys.Enter) Interlocked.Increment(ref DialogEnterCount);
+            if (keyData == Keys.Enter) onDialogEnter();
             return base.ProcessDialogKey(keyData);
         }
     }
@@ -40,6 +41,9 @@ public sealed class SemanticFixtureHost : IDisposable {
     private IntPtr handle;
     private Exception startupError;
     private int clicks;
+    // Keep atomic access on this non-MarshalByRefObject host; legacy
+    // Windows PowerShell rejects ref access through a WinForms instance.
+    private int dialogEnterCount;
     private int f12Down;
     private int f12Up;
     private bool disposed;
@@ -55,7 +59,7 @@ public sealed class SemanticFixtureHost : IDisposable {
         IntPtr previous = SetThreadDpiAwarenessContext(new IntPtr(-4));
         try {
             if (previous == IntPtr.Zero) throw new InvalidOperationException("Fixture DPI context unavailable");
-            using (ObservedForm window = new ObservedForm()) {
+            using (ObservedForm window = new ObservedForm(delegate { Interlocked.Increment(ref dialogEnterCount); })) {
                 form = window;
                 window.Text = "Clickless synthetic interaction fixture";
                 window.FormBorderStyle = FormBorderStyle.None;
@@ -94,7 +98,7 @@ public sealed class SemanticFixtureHost : IDisposable {
 
     public IntPtr Handle { get { return handle; } }
     public int ClickCount { get { return Volatile.Read(ref clicks); } }
-    public int DialogEnterCount { get { return Volatile.Read(ref form.DialogEnterCount); } }
+    public int DialogEnterCount { get { return Volatile.Read(ref dialogEnterCount); } }
     public int F12DownCount { get { return Volatile.Read(ref f12Down); } }
     public int F12UpCount { get { return Volatile.Read(ref f12Up); } }
     public void Activate() { OnUi(delegate { form.Activate(); }); }
