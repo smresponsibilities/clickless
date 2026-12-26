@@ -141,6 +141,7 @@ impl Watch {
         owner: Owner,
         start: u64,
         end: u64,
+        selected_hit: Option<usize>,
     ) -> Result<Continuity, String> {
         let journal = JOURNAL
             .lock()
@@ -148,7 +149,7 @@ impl Watch {
         if self.revision()? != end {
             return Ok(Continuity::InvalidInterval);
         }
-        Ok(journal.continuity(start, end, hwnd, owner))
+        Ok(journal.continuity(start, end, hwnd, owner, selected_hit))
     }
 }
 

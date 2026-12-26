@@ -1673,6 +1673,7 @@ impl ProbeSession {
         started: Instant,
         revision: u64,
         identity: WindowIdentity,
+        selected_hit: HWND,
     ) -> Result<(), String> {
         if started.elapsed() >= BUDGET {
             return Err("UIA scan exceeded its cooperative time budget.".into());
@@ -1692,6 +1693,7 @@ impl ProbeSession {
                 },
                 revision,
                 latest,
+                (!selected_hit.0.is_null()).then_some(selected_hit.0 as usize),
             )?;
             #[cfg(feature = "test-fixture-target")]
             crate::gui_error::log_event(&format!(
@@ -1964,6 +1966,7 @@ impl ProbeSession {
                             started,
                             revision,
                             generation.identity,
+                            HWND(hit_window),
                         )?;
                         check_focus_deadline()?;
                     }

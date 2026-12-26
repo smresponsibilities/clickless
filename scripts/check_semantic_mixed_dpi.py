@@ -42,13 +42,32 @@ def bounded_receipt(stream) -> dict[str, object]:
     return result
 
 
-def check_receipt(doc: dict[str, object], expected_sha: str, expected_binary: str) -> tuple[int, int]:
+def check_identity(doc: dict[str, object], expected_sha: str, expected_binary: str) -> None:
     if HEX40.fullmatch(expected_sha) is None or HEX64.fullmatch(expected_binary) is None:
         raise ValueError("expected checkout and executable hashes must be lowercase hex")
     if type(doc.get("schema_version")) is not int or doc["schema_version"] != 1:
         raise ValueError("unrecognized mixed-DPI receipt schema")
     if doc.get("commit") != expected_sha or doc.get("executable_sha256") != expected_binary:
         raise ValueError("mixed-DPI receipt is not bound to the supplied checkout and executable")
+
+
+def check_prerequisite_absence(doc: dict[str, object], expected_sha: str, expected_binary: str) -> str:
+    check_identity(doc, expected_sha, expected_binary)
+    if doc.get("outcome") != "not-run" or doc.get("stage") != "mixed-dpi-prerequisite":
+        raise ValueError("not-run receipt must stop at the mixed-DPI prerequisite")
+    reason = doc.get("prerequisite_reason")
+    if reason not in ("fewer-than-two-usable-monitors", "no-distinct-monitor-dpi-pair"):
+        raise ValueError("unrecognized mixed-DPI prerequisite reason")
+    moves = doc.get("fresh_exact_move_count")
+    if doc.get("measured_dpi") != [] or type(moves) is not int or moves != 0:
+        raise ValueError("not-run receipt unexpectedly contains DPI or movement proof")
+    if any(doc.get(key) is not False for key in BOOL_CHECKS):
+        raise ValueError("not-run receipt unexpectedly claims native coverage")
+    return reason
+
+
+def check_receipt(doc: dict[str, object], expected_sha: str, expected_binary: str) -> tuple[int, int]:
+    check_identity(doc, expected_sha, expected_binary)
     if doc.get("outcome") != "pass" or doc.get("stage") != "done":
         raise ValueError("mixed-DPI native fixture did not pass to completion")
     dpi = doc.get("measured_dpi")
@@ -108,7 +127,39 @@ def self_test() -> None:
         except ValueError:
             continue
         raise AssertionError("accepted invalid receipt encoding or shape")
-    print(f"{2 + len(bad) + 3} mixed-DPI receipt controls passed")
+    absent = good | {
+        "outcome": "not-run",
+        "stage": "mixed-dpi-prerequisite",
+        "prerequisite_reason": "fewer-than-two-usable-monitors",
+        "measured_dpi": [],
+        "fresh_exact_move_count": 0,
+        **dict.fromkeys(BOOL_CHECKS, False),
+    }
+    assert check_prerequisite_absence(absent, sha, binary) == "fewer-than-two-usable-monitors"
+    assert check_prerequisite_absence(absent | {"prerequisite_reason": "no-distinct-monitor-dpi-pair"}, sha, binary) == "no-distinct-monitor-dpi-pair"
+    absence_failures = [
+        {"observed_window": "untrusted", "prerequisite_reason": "not-proven"},
+        {"measured_dpi": [96, 144]},
+        {"fresh_exact_move_count": False},
+        {"fresh_exact_move_count": 1},
+        {"same_window_after_dpi_change": True},
+        {"commit": "b" * 40},
+        {"executable_sha256": "a" * 64},
+        {"outcome": "failed"},
+    ]
+    for mutation in absence_failures:
+        try:
+            check_prerequisite_absence(absent | mutation, sha, binary)
+        except ValueError:
+            continue
+        raise AssertionError("accepted forged native coverage or prerequisite absence")
+    try:
+        check_receipt(absent, sha, binary)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("prerequisite absence certified a native pass")
+    print(f"{2 + len(bad) + 3 + 3 + len(absence_failures)} mixed-DPI receipt controls passed")
 
 
 def main() -> int:
@@ -117,6 +168,8 @@ def main() -> int:
     cli.add_argument("--expected-sha")
     cli.add_argument("--expected-binary")
     cli.add_argument("--self-test", action="store_true")
+    cli.add_argument("--allow-observed-prerequisite-absence", action="store_true",
+                     help="validate a dedicated CI observation as NOT RUN, not as acceptance")
     args = cli.parse_args()
     if args.self_test:
         self_test()
@@ -125,7 +178,12 @@ def main() -> int:
         cli.error("a receipt, --expected-sha and --expected-binary are required")
     try:
         with args.receipt.open("rb") as file:
-            dpi = check_receipt(bounded_receipt(file), args.expected_sha, args.expected_binary)
+            doc = bounded_receipt(file)
+        if args.allow_observed_prerequisite_absence and doc.get("outcome") == "not-run":
+            reason = check_prerequisite_absence(doc, args.expected_sha, args.expected_binary)
+            print(f"NOT RUN: mixed-DPI prerequisite unavailable ({reason})")
+            return 0
+        dpi = check_receipt(doc, args.expected_sha, args.expected_binary)
     except (OSError, ValueError) as error:
         print(f"FAIL: {error}", file=sys.stderr)
         return 1

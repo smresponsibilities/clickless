@@ -96,3 +96,49 @@ function Test-AliasPackageManifest {
     if (-not $rejected) { throw 'Mismatched publisher accepted' }
     Write-Output 'Saved-label fixture: manifest and activation stub validated'
 }
+
+# Called only for captured pixels inside the exact owned fixture control.
+# The four legitimate contained anchors mirror the rendering arrangement;
+# duplicate candidate coordinates are deduplicated before decoding.
+function Test-SemanticAliasBadgeAnchors($bitmap,[string]$expected) {
+    if ($expected -cnotmatch '^[asdfghjkl]{1,3}$' -or $bitmap.Width -lt 64 -or $bitmap.Height -lt 36) { return $false }
+    $hits = 0
+    $tested = @{}
+    foreach ($x0 in @(0,($bitmap.Width - 64))) {
+        foreach ($y0 in @(0,($bitmap.Height - 36))) {
+            foreach ($dx in -2..2) {
+                foreach ($dy in -2..2) {
+                    $x = $x0 + $dx
+                    $y = $y0 + $dy
+                    if ($x -lt 0 -or $y -lt 0 -or $x + 64 -gt $bitmap.Width -or $y + 36 -gt $bitmap.Height) { continue }
+                    $key = "$x;$y"
+                    if ($tested.ContainsKey($key)) { continue }
+                    $tested[$key] = $true
+                    if ((Read-SemanticPaintedBadge $bitmap $x $y) -ceq $expected) { $hits++ }
+                }
+            }
+        }
+    }
+    return $hits -eq 1
+}
+
+function Test-SemanticAliasBadgeAnchorDecision {
+    # Use the real enumeration without requiring GDI. The true pixel
+    # decoder is independently tested by the existing native preflight.
+    $bitmap = [pscustomobject]@{ Width = 200; Height = 65 }
+    function Read-SemanticPaintedBadge($ignored, [int]$x, [int]$y) {
+        if ($synthetic.Get_Item("$x;$y")) { return $synthetic.Get_Item("$x;$y") }
+    }
+    $synthetic = @{ '136;28' = 'g' }
+    if (-not (Test-SemanticAliasBadgeAnchors $bitmap 'g')) { throw 'Alternate contained anchor rejected' }
+    if (Test-SemanticAliasBadgeAnchors $bitmap 'h') { throw 'Unrelated glyph accepted' }
+    $synthetic['1;2'] = 'g'
+    if (Test-SemanticAliasBadgeAnchors $bitmap 'g') { throw 'Duplicate composed glyph accepted' }
+    $synthetic = @{ '80;14' = 'g'; '-1;0' = 'g' }
+    if (Test-SemanticAliasBadgeAnchors $bitmap 'g') { throw 'Off-anchor glyph accepted' }
+    $synthetic = @{ '0;0' = 'g' }
+    if (-not (Test-SemanticAliasBadgeAnchors ([pscustomobject]@{ Width=64; Height=36 }) 'g')) {
+        throw 'Identical anchors should be counted once'
+    }
+    Write-Output 'Saved-label fixture: five bounded badge-anchor controls passed'
+}

@@ -141,6 +141,7 @@ impl DaemonWatch {
                     },
                     expected.local_revision,
                     latest,
+                    None,
                 )?
                 .preserved()
             || unsafe { GetForegroundWindow() }.0 as usize != expected.hwnd

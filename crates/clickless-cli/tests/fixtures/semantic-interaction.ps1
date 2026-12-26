@@ -82,7 +82,7 @@ function Save-NativeFocusEvidence {
             $script:nativeFocus.worker_focus_phase = $failure.Matches[0].Groups[1].Value
             $script:nativeFocus.worker_focus_reason = $failure.Matches[0].Groups[2].Value
         }
-        $completion = Select-String -LiteralPath $readyLog -Pattern '^semantic focus completion: (unchanged|exact-window|exact-window-other-generator|invalid-interval|missing-entry|window-unavailable|different-window|invalid-window-event|owner-unavailable|owner-changed)$' | Select-Object -Last 1
+        $completion = Select-String -LiteralPath $readyLog -Pattern '^semantic focus completion: (unchanged|exact-window|exact-window-other-generator|invalid-interval|missing-entry|window-unavailable|different-window|different-window-native-hit|different-window-same-thread|different-window-same-process|different-window-foreign-process|invalid-window-event|owner-unavailable|owner-changed)$' | Select-Object -Last 1
         if ($completion) { $script:nativeFocus.worker_focus_notification = $completion.Matches[0].Groups[1].Value }
         $script:nativeFocus.worker_receipt_accepted = [bool](Select-String -LiteralPath $readyLog -SimpleMatch 'semantic fixture: exact focus receipt accepted' -Quiet)
     }
@@ -356,6 +356,7 @@ function Invoke-MixedDpiFixture {
         executable_sha256 = $executableHash
         outcome = 'not-run'
         stage = 'mixed-dpi-prerequisite'
+        prerequisite_reason = $null
         measured_dpi = @()
         fresh_exact_move_count = 0
         same_window_after_dpi_change = $false
@@ -367,10 +368,16 @@ function Invoke-MixedDpiFixture {
     try {
         $areas = @([Windows.Forms.Screen]::AllScreens | ForEach-Object { $_.WorkingArea })
         $anchors = @(Get-SemanticDpiAnchors $areas)
-        if ($anchors.Count -lt 2) { throw 'Mixed-DPI oracle requires two distinct usable monitor rectangles' }
+        if ($anchors.Count -lt 2) {
+            $result.prerequisite_reason = 'fewer-than-two-usable-monitors'
+            return
+        }
         $samples = @($anchors | ForEach-Object { Set-MixedDpiFixtureAnchor $_ })
         $pair = Get-SemanticMixedDpiPair $samples
-        if ($null -eq $pair) { throw 'Mixed-DPI oracle requires different measured DPI on distinct native monitors' }
+        if ($null -eq $pair) {
+            $result.prerequisite_reason = 'no-distinct-monitor-dpi-pair'
+            return
+        }
         $result.outcome = 'failed'
         $result.measured_dpi = @($pair.first.dpi, $pair.second.dpi)
         $sameHandle = $form.Handle

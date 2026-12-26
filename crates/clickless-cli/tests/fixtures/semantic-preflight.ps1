@@ -52,6 +52,7 @@ Test-SemanticPaintedBadgeDecoder
 Test-SemanticScrollReceipt
 . (Join-Path $PSScriptRoot 'semantic-alias-package.ps1')
 Test-AliasPackageManifest
+Test-SemanticAliasBadgeAnchorDecision
 . (Join-Path $PSScriptRoot 'semantic-fixture-host.ps1')
 # Compile the actual C# P/Invokes and validate the responsive wait with a
 # real WinForms timer, without showing a window or sending keyboard input.

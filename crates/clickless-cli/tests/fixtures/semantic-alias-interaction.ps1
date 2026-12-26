@@ -96,7 +96,9 @@ function Fixture-ChildPath {
     $rect = $control.Current.BoundingRectangle
     if (-not $rect.Contains($point)) { throw 'Independent point is outside the exact control' }
     [pscustomobject]@{ Path = @('ClicklessAliasWindow') + $path; X = [int]$point.X; Y = [int]$point.Y;
-        Left = [int]$rect.Left; Top = [int]$rect.Top }
+        Left = [int][Math]::Floor($rect.Left); Top = [int][Math]::Floor($rect.Top)
+        Width = [int][Math]::Ceiling($rect.Right) - [int][Math]::Floor($rect.Left)
+        Height = [int][Math]::Ceiling($rect.Bottom) - [int][Math]::Floor($rect.Top) }
 }
 function Write-AliasRule([string]$label, [string]$build) {
     if ($label -cnotmatch '^[asdgh]$' -or $build -cnotmatch '^[A-Za-z0-9._-]{1,127}$') { throw 'Invalid test-only rule' }
@@ -114,18 +116,40 @@ label = "$label"
 function Alias-OverlayVisible {
     [SemanticOracle]::VisibleOverlay($overlayTitle,[uint32]$daemon.Id)
 }
-function Read-PaintedAlias {
+function Capture-OwnedAliasControl {
     Assert-AliasForeground
-    if (-not (Alias-OverlayVisible)) { return }
-    $image = New-Object Drawing.Bitmap(64,36)
-    $graphics = [Drawing.Graphics]::FromImage($image)
+    if ($independent.Width -lt 64 -or $independent.Width -gt 400 -or
+        $independent.Height -lt 36 -or $independent.Height -gt 160) { throw 'Unexpected synthetic control extent' }
+    $image = [Drawing.Bitmap]::new($independent.Width,$independent.Height)
     try {
-        $dc = $graphics.GetHdc()
-        try { [SemanticOracle]::Capture($dc,$independent.Left,$independent.Top,64,36) }
-        finally { $graphics.ReleaseHdc($dc) }
+        $graphics = [Drawing.Graphics]::FromImage($image)
+        try {
+            $dc = $graphics.GetHdc()
+            try {
+                [SemanticOracle]::Capture($dc,$independent.Left,$independent.Top,$independent.Width,$independent.Height)
+            } finally { $graphics.ReleaseHdc($dc) }
+        } finally { $graphics.Dispose() }
         Assert-AliasForeground
-        Read-SemanticPaintedBadge $image 0 0
-    } finally { $graphics.Dispose(); $image.Dispose() }
+        return $image
+    } catch { $image.Dispose(); throw }
+}
+function Test-PaintedAlias([string]$expected) {
+    Assert-AliasForeground
+    if (-not (Alias-OverlayVisible)) { return $false }
+    $image = Capture-OwnedAliasControl
+    try {
+        # The ordinary board can move badges to another anchor. On the
+        # actual saved board require one full matching glyph on the
+        # independent control, allowing only two pixels of UIA rounding at
+        # each of the four contained candidate anchors.
+        return (Test-SemanticAliasBadgeAnchors $image $expected)
+    } finally { $image.Dispose() }
+}
+function Presented-BadgeFrames {
+    @(Select-String -LiteralPath $log -SimpleMatch 'semantic fixture: labels presented').Count
+}
+function Saved-AliasReplies {
+    @(Select-String -LiteralPath $log -Pattern '^semantic worker stage: ipc_kind=13 ipc_us=[0-9]+ success=true$').Count
 }
 function Start-FixtureSession {
     $receipt.stage = 'activate-packaged-app'
@@ -182,8 +206,13 @@ function Open-Baseline {
     if ($positionBeforeAction.X -eq $independent.X -and $positionBeforeAction.Y -eq $independent.Y) {
         throw 'Initial cursor must be separate from the observed target'
     }
+    $before = Presented-BadgeFrames
     Send-AliasKey 0x77
-    Wait-ForAlias 'real regular semantic badge' 3000 { [bool](Read-PaintedAlias) }
+    Wait-ForAlias 'real regular semantic board' 3000 {
+        Assert-AliasForeground
+        (Alias-OverlayVisible) -and (Presented-BadgeFrames) -gt $before
+    }
+    Assert-NoMove
 }
 function Assert-NoMove {
     $actual = [SemanticOracle]::Cursor()
@@ -192,9 +221,12 @@ function Assert-NoMove {
 }
 function Open-Saved([string]$label) {
     Open-Baseline
-    if ((Read-PaintedAlias) -ceq $label) { throw 'Requested saved label indistinguishable from a regular hint' }
+    $before = Presented-BadgeFrames
+    $savedBefore = Saved-AliasReplies
     Send-AliasKey 0x7a
-    Wait-ForAlias 'exact painted saved label' 2400 { (Read-PaintedAlias) -ceq $label }
+    Wait-ForAlias 'new saved-label reply and exactly one painted owned alias' 2400 {
+        (Presented-BadgeFrames) -gt $before -and (Saved-AliasReplies) -gt $savedBefore -and (Test-PaintedAlias $label)
+    }
     Assert-NoMove
 }
 function Use-Saved([string]$label) {
@@ -308,6 +340,23 @@ try {
     $receipt.wrong_build_rejected = $true
     $receipt.zero_mouse_buttons = $true
     $receipt.stage = 'done'
+} catch {
+    # Capture only the owned synthetic button, never a desktop wide image
+    # or raw application list, while the exact fixture remains foreground.
+    if ($target -and $daemon -and -not $target.HasExited -and $independent -and
+        [SemanticOracle]::GetForegroundWindow() -eq $window) {
+        try {
+            $image = Capture-OwnedAliasControl
+            try { $image.Save((Join-Path $Evidence 'packaged-alias-owned-control.png'),[Drawing.Imaging.ImageFormat]::Png) }
+            finally { $image.Dispose() }
+        } catch { Write-Warning 'Owned alias evidence crop unavailable' }
+    }
+    if ($log -and (Test-Path -LiteralPath $log)) {
+        $pattern = '^semantic (fixture: (worker prepared|activation accepted|labels presented|[0-9]+ provider points of [0-9]+ candidates)|worker stage: ipc_kind=[0-9]+ ipc_us=[0-9]+ success=(true|false)|session cancelled: (Provider unavailable|Stale native selection|No active discovery generation|Foreground window changed; discarded scan.))$'
+        @(Select-String -LiteralPath $log -Pattern $pattern | Select-Object -Last 80 | ForEach-Object Line) |
+            Set-Content -LiteralPath (Join-Path $Evidence 'packaged-alias-bounded.log')
+    }
+    throw
 } finally {
     try {
         Close-FixtureSession
