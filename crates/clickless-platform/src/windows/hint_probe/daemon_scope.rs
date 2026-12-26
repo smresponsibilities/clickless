@@ -1,8 +1,8 @@
 //! Daemon-owned foreground evidence. Worker and daemon revisions are
 //! process-local counters, never interchangeable.
 use super::{
-    DpiContext, WindowIdentity, foreground, integrity, keyboard_layout::HintKeyboardLayout,
-    occlusion, window_bounds,
+    DpiContext, WindowIdentity, foreground, foreground_journal::Owner, integrity,
+    keyboard_layout::HintKeyboardLayout, occlusion, window_bounds,
 };
 use crate::display::{Display, displays};
 use ::windows::Win32::Foundation::HWND;
@@ -131,12 +131,18 @@ impl DaemonWatch {
         let latest = current.local_revision;
         current.local_revision = expected.local_revision;
         if &current != expected
-            || !self.watch.only_current_focus_events(
-                expected.hwnd,
-                expected.identity.thread,
-                expected.local_revision,
-                latest,
-            )?
+            || !self
+                .watch
+                .focus_event_history(
+                    expected.hwnd,
+                    Owner {
+                        thread: expected.identity.thread,
+                        pid: expected.identity.pid,
+                    },
+                    expected.local_revision,
+                    latest,
+                )?
+                .preserved()
             || unsafe { GetForegroundWindow() }.0 as usize != expected.hwnd
             || self.watch.revision()? != latest
         {

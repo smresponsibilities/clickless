@@ -1,6 +1,6 @@
 //! Process-local foreground revision, with a real Win32 message pump.
 //! No COM, input injection, or application names in the callback.
-use super::foreground_journal::{Event, Journal};
+use super::foreground_journal::{Continuity, Event, Journal, Owner};
 use std::ptr::null_mut;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -11,8 +11,8 @@ use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW,
-    PostThreadMessageW, WINEVENT_OUTOFCONTEXT, WM_QUIT,
+    DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GetMessageW, GetWindowThreadProcessId, MSG,
+    PM_NOREMOVE, PeekMessageW, PostThreadMessageW, WINEVENT_OUTOFCONTEXT, WM_QUIT,
 };
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -25,7 +25,7 @@ unsafe extern "system" fn changed(
     window: HWND,
     object: i32,
     child: i32,
-    thread: u32,
+    generator_thread: u32,
     _time: u32,
 ) {
     // Preserve the immediate, lock-free invalidation used by every
@@ -36,6 +36,15 @@ unsafe extern "system" fn changed(
     }) else {
         return;
     };
+    // WINEVENTPROC gives the generating thread, not the HWND owner.
+    // Read the owning thread/PID before locking. These are retained only
+    // in the bounded process-local journal, never in the receipt/log.
+    let mut pid = 0;
+    let thread = if window.is_null() {
+        0
+    } else {
+        unsafe { GetWindowThreadProcessId(window, &mut pid) }
+    };
     // Dedicated event pump, never the low-level input callback. No
     // Win32/UIA calls while holding the small terminal-receipt journal.
     let Ok(mut journal) = JOURNAL.lock() else {
@@ -45,7 +54,8 @@ unsafe extern "system" fn changed(
     journal.record(Event {
         revision: previous.saturating_add(1),
         hwnd: window as usize,
-        thread,
+        owner: Owner { thread, pid },
+        generator_thread,
         object,
         child,
     });
@@ -125,17 +135,20 @@ impl Watch {
 
     /// Allow only exact scope notifications in the interval after a
     /// previously strict Focus check. No gap, overflow or foreign event.
-    pub(super) fn only_current_focus_events(
+    pub(super) fn focus_event_history(
         &self,
         hwnd: usize,
-        thread: u32,
+        owner: Owner,
         start: u64,
         end: u64,
-    ) -> Result<bool, String> {
+    ) -> Result<Continuity, String> {
         let journal = JOURNAL
             .lock()
             .map_err(|_| "Foreground revision unavailable")?;
-        Ok(self.revision()? == end && journal.same_scope(start, end, hwnd, thread))
+        if self.revision()? != end {
+            return Ok(Continuity::InvalidInterval);
+        }
+        Ok(journal.continuity(start, end, hwnd, owner))
     }
 }
 

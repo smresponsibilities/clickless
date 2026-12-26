@@ -1672,7 +1672,7 @@ impl ProbeSession {
         window: HWND,
         started: Instant,
         revision: u64,
-        thread: u32,
+        identity: WindowIdentity,
     ) -> Result<(), String> {
         if started.elapsed() >= BUDGET {
             return Err("UIA scan exceeded its cooperative time budget.".into());
@@ -1684,16 +1684,21 @@ impl ProbeSession {
         focus_scope::check_window(target, actual(), phase)?;
         let latest = self.watch.revision()?;
         if latest != revision {
-            let same_scope = self
-                .watch
-                .only_current_focus_events(target, thread, revision, latest)?;
+            let evidence = self.watch.focus_event_history(
+                target,
+                foreground_journal::Owner {
+                    thread: identity.thread,
+                    pid: identity.pid,
+                },
+                revision,
+                latest,
+            )?;
             #[cfg(feature = "test-fixture-target")]
-            crate::gui_error::log_event(if same_scope {
-                "semantic focus completion: exact window notifications only"
-            } else {
-                "semantic focus completion: foreign or incomplete notification interval"
-            });
-            if !same_scope {
+            crate::gui_error::log_event(&format!(
+                "semantic focus completion: {}",
+                evidence.label()
+            ));
+            if !evidence.preserved() {
                 return Err(focus_scope::AFTER_REVISION.into());
             }
         }
@@ -1958,7 +1963,7 @@ impl ProbeSession {
                             window,
                             started,
                             revision,
-                            generation.identity.thread,
+                            generation.identity,
                         )?;
                         check_focus_deadline()?;
                     }

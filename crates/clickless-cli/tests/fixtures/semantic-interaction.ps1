@@ -82,7 +82,7 @@ function Save-NativeFocusEvidence {
             $script:nativeFocus.worker_focus_phase = $failure.Matches[0].Groups[1].Value
             $script:nativeFocus.worker_focus_reason = $failure.Matches[0].Groups[2].Value
         }
-        $completion = Select-String -LiteralPath $readyLog -Pattern '^semantic focus completion: (exact window notifications only|foreign or incomplete notification interval)$' | Select-Object -Last 1
+        $completion = Select-String -LiteralPath $readyLog -Pattern '^semantic focus completion: (unchanged|exact-window|exact-window-other-generator|invalid-interval|missing-entry|window-unavailable|different-window|invalid-window-event|owner-unavailable|owner-changed)$' | Select-Object -Last 1
         if ($completion) { $script:nativeFocus.worker_focus_notification = $completion.Matches[0].Groups[1].Value }
         $script:nativeFocus.worker_receipt_accepted = [bool](Select-String -LiteralPath $readyLog -SimpleMatch 'semantic fixture: exact focus receipt accepted' -Quiet)
     }

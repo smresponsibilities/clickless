@@ -5,13 +5,65 @@ const LIMIT: usize = 8;
 const WINDOW_OBJECT: i32 = 0; // OBJID_WINDOW
 const SELF_CHILD: i32 = 0; // CHILDID_SELF
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Owner {
+    pub(super) thread: u32,
+    pub(super) pid: u32,
+}
+
+impl Owner {
+    fn known(self) -> bool {
+        self.thread != 0 && self.pid != 0
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Event {
     pub(super) revision: u64,
     pub(super) hwnd: usize,
-    pub(super) thread: u32,
+    pub(super) owner: Owner,
+    pub(super) generator_thread: u32,
     pub(super) object: i32,
     pub(super) child: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Continuity {
+    Unchanged,
+    ExactWindow,
+    ExactWindowOtherGenerator,
+    InvalidInterval,
+    MissingEntry,
+    WindowUnavailable,
+    DifferentWindow,
+    InvalidWindowEvent,
+    OwnerUnavailable,
+    OwnerChanged,
+}
+
+impl Continuity {
+    pub(super) fn preserved(self) -> bool {
+        matches!(
+            self,
+            Self::Unchanged | Self::ExactWindow | Self::ExactWindowOtherGenerator
+        )
+    }
+
+    #[cfg(any(feature = "test-fixture-target", test))]
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Unchanged => "unchanged",
+            Self::ExactWindow => "exact-window",
+            Self::ExactWindowOtherGenerator => "exact-window-other-generator",
+            Self::InvalidInterval => "invalid-interval",
+            Self::MissingEntry => "missing-entry",
+            Self::WindowUnavailable => "window-unavailable",
+            Self::DifferentWindow => "different-window",
+            Self::InvalidWindowEvent => "invalid-window-event",
+            Self::OwnerUnavailable => "owner-unavailable",
+            Self::OwnerChanged => "owner-changed",
+        }
+    }
 }
 
 pub(super) struct Journal {
@@ -31,26 +83,51 @@ impl Journal {
 
     /// Only a terminal, already-dispatched Focus receipt can consume this
     /// history. It cannot authorize any further input or rebase a session.
-    pub(super) fn same_scope(&self, start: u64, end: u64, hwnd: usize, thread: u32) -> bool {
+    pub(super) fn continuity(&self, start: u64, end: u64, hwnd: usize, owner: Owner) -> Continuity {
         if hwnd == 0
-            || thread == 0
+            || !owner.known()
             || start == 0
             || end == u64::MAX
             || !end
                 .checked_sub(start)
                 .is_some_and(|span| span <= LIMIT as u64)
         {
-            return false;
+            return Continuity::InvalidInterval;
         }
-        ((start + 1)..=end).all(|revision| {
-            self.events[revision as usize % LIMIT].is_some_and(|event| {
-                event.revision == revision
-                    && event.hwnd == hwnd
-                    && event.thread == thread
-                    && event.object == WINDOW_OBJECT
-                    && event.child == SELF_CHILD
-            })
-        })
+        if start == end {
+            return Continuity::Unchanged;
+        }
+        let mut other_generator = false;
+        for revision in (start + 1)..=end {
+            let Some(event) =
+                self.events[revision as usize % LIMIT].filter(|event| event.revision == revision)
+            else {
+                return Continuity::MissingEntry;
+            };
+            if event.hwnd == 0 {
+                return Continuity::WindowUnavailable;
+            }
+            if event.hwnd != hwnd {
+                return Continuity::DifferentWindow;
+            }
+            if event.object != WINDOW_OBJECT || event.child != SELF_CHILD {
+                return Continuity::InvalidWindowEvent;
+            }
+            if !event.owner.known() {
+                return Continuity::OwnerUnavailable;
+            }
+            if event.owner != owner {
+                return Continuity::OwnerChanged;
+            }
+            // WinEvent identifies the generator, not necessarily the
+            // owning GUI thread. It is never used as ownership evidence.
+            other_generator |= event.generator_thread != owner.thread;
+        }
+        if other_generator {
+            Continuity::ExactWindowOtherGenerator
+        } else {
+            Continuity::ExactWindow
+        }
     }
 }
 
@@ -58,33 +135,82 @@ impl Journal {
 mod tests {
     use super::*;
 
+    const EXPECTED: Owner = Owner {
+        thread: 23,
+        pid: 42,
+    };
+
     fn event(revision: u64, hwnd: usize) -> Event {
         Event {
             revision,
             hwnd,
-            thread: 23,
+            owner: EXPECTED,
+            generator_thread: EXPECTED.thread,
             object: 0,
             child: 0,
         }
     }
 
     #[test]
-    fn only_known_same_window_notifications_allow_terminal_receipt() {
+    fn exact_owner_comes_from_the_hwnd_not_the_callback_generator() {
         let mut journal = Journal::new();
-        assert!(journal.same_scope(1, 1, 10, 23));
+        assert_eq!(
+            journal.continuity(1, 1, 10, EXPECTED),
+            Continuity::Unchanged
+        );
         journal.record(event(2, 10));
-        journal.record(event(3, 10));
-        assert!(journal.same_scope(1, 3, 10, 23));
-        assert!(!journal.same_scope(1, 3, 10, 24));
+        assert_eq!(
+            journal.continuity(1, 2, 10, EXPECTED),
+            Continuity::ExactWindow
+        );
+        journal.record(Event {
+            generator_thread: 100,
+            ..event(3, 10)
+        });
+        let evidence = journal.continuity(1, 3, 10, EXPECTED);
+        assert_eq!(evidence, Continuity::ExactWindowOtherGenerator);
+        assert_eq!(evidence.label(), "exact-window-other-generator");
+        assert!(evidence.preserved());
+        for owner in [
+            Owner {
+                pid: 72,
+                ..EXPECTED
+            },
+            Owner {
+                thread: 100,
+                ..EXPECTED
+            },
+        ] {
+            journal.record(Event {
+                owner,
+                ..event(3, 10)
+            });
+            let evidence = journal.continuity(1, 3, 10, EXPECTED);
+            assert_eq!(evidence, Continuity::OwnerChanged);
+            assert!(!evidence.preserved());
+        }
+        journal.record(Event {
+            owner: Owner { thread: 0, pid: 0 },
+            ..event(3, 10)
+        });
+        assert_eq!(
+            journal.continuity(1, 3, 10, EXPECTED),
+            Continuity::OwnerUnavailable
+        );
     }
 
     #[test]
-    fn away_and_back_or_null_never_authorizes_old_receipt() {
-        for foreign in [0, 20] {
+    fn same_process_foreground_away_and_back_or_null_never_passes() {
+        for (foreign, reason) in [
+            (0, Continuity::WindowUnavailable),
+            (20, Continuity::DifferentWindow),
+        ] {
             let mut journal = Journal::new();
             journal.record(event(2, foreign));
             journal.record(event(3, 10));
-            assert!(!journal.same_scope(1, 3, 10, 23));
+            let evidence = journal.continuity(1, 3, 10, EXPECTED);
+            assert_eq!(evidence, reason);
+            assert!(!evidence.preserved());
         }
     }
 
@@ -96,24 +222,55 @@ mod tests {
             ..event(2, 10)
         });
         journal.record(event(3, 10));
-        assert!(!journal.same_scope(1, 3, 10, 23));
+        assert_eq!(
+            journal.continuity(1, 3, 10, EXPECTED),
+            Continuity::InvalidWindowEvent
+        );
         journal.record(Event {
             object: -4,
             ..event(4, 10)
         });
-        assert!(!journal.same_scope(3, 4, 10, 23));
+        assert_eq!(
+            journal.continuity(3, 4, 10, EXPECTED),
+            Continuity::InvalidWindowEvent
+        );
         journal.record(event(6, 10));
-        assert!(!journal.same_scope(4, 6, 10, 23));
+        assert_eq!(
+            journal.continuity(4, 6, 10, EXPECTED),
+            Continuity::MissingEntry
+        );
         for revision in 7..=15 {
             journal.record(event(revision, 10));
         }
-        assert!(!journal.same_scope(6, 15, 10, 23));
-        assert!(!journal.same_scope(5, 6, 10, 23));
-        assert!(journal.same_scope(7, 15, 10, 23));
-        assert!(!journal.same_scope(16, 15, 10, 23));
-        assert!(!journal.same_scope(0, 0, 10, 23));
-        assert!(!journal.same_scope(1, 1, 0, 23));
-        assert!(!journal.same_scope(1, 1, 10, 0));
-        assert!(!journal.same_scope(u64::MAX, u64::MAX, 10, 23));
+        assert_eq!(
+            journal.continuity(6, 15, 10, EXPECTED),
+            Continuity::InvalidInterval
+        );
+        assert_eq!(
+            journal.continuity(5, 6, 10, EXPECTED),
+            Continuity::MissingEntry
+        );
+        assert!(journal.continuity(7, 15, 10, EXPECTED).preserved());
+        assert!(!journal.continuity(16, 15, 10, EXPECTED).preserved());
+        assert!(!journal.continuity(0, 0, 10, EXPECTED).preserved());
+        assert!(!journal.continuity(1, 1, 0, EXPECTED).preserved());
+        assert!(
+            !journal
+                .continuity(
+                    1,
+                    1,
+                    10,
+                    Owner {
+                        thread: 0,
+                        ..EXPECTED
+                    }
+                )
+                .preserved()
+        );
+        assert!(
+            !journal
+                .continuity(u64::MAX, u64::MAX, 10, EXPECTED)
+                .preserved()
+        );
     }
 }
