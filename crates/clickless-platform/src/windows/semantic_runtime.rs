@@ -630,7 +630,10 @@ struct Verify {
 }
 
 enum Command {
-    Verify(Verify),
+    Verify {
+        request: Verify,
+        keep_for_follow: bool,
+    },
     PrepareClick(Verify),
     Focus(Verify),
     DiscoverOrdinary {
@@ -656,6 +659,31 @@ enum Command {
         query: String,
         until: Instant,
     },
+}
+
+// A successful post-hover verification may keep the worker alive just long
+// enough to read one adjacent generation. It grants no action or desktop
+// scope and cannot back an ordinary read before verification.
+#[derive(Clone, Copy)]
+struct FollowRefreshPermit {
+    generation: u64,
+    expires: Instant,
+}
+
+impl FollowRefreshPermit {
+    fn new(previous: u64, now: Instant) -> Option<Self> {
+        Some(Self {
+            generation: previous.checked_add(1)?,
+            expires: now.checked_add(IPC_BUDGET)?,
+        })
+    }
+
+    fn permits(self, generation: u64, until: Instant, now: Instant) -> bool {
+        generation == self.generation
+            && now < self.expires
+            && until > now
+            && until.saturating_duration_since(now) <= IPC_BUDGET
+    }
 }
 
 enum Reply {
@@ -780,6 +808,14 @@ struct Session {
 }
 
 impl Session {
+    fn may_follow_click(&self, token: SelectionToken) -> bool {
+        self.click_follow
+            && !self.saved_board
+            && !self.scroll_mode
+            && self.submitted_query.is_none()
+            && self.action.permits_click_followup(token.candidate)
+    }
+
     fn selection_source(&self) -> SelectionSource {
         if self.submitted_query.is_some() {
             SelectionSource::Search
@@ -1166,7 +1202,20 @@ impl Runtime {
                 {
                     return;
                 }
-                while let Ok(command) = command_rx.recv_timeout(SESSION_BUDGET) {
+                let mut follow_permit: Option<FollowRefreshPermit> = None;
+                loop {
+                    let timeout = follow_permit.map_or(SESSION_BUDGET, |permit| {
+                        permit.expires.saturating_duration_since(Instant::now())
+                    });
+                    let Ok(command) = command_rx.recv_timeout(timeout) else {
+                        break;
+                    };
+                    match (follow_permit.take(), &command) {
+                        (Some(permit), Command::DiscoverOrdinary { generation, until })
+                            if permit.permits(*generation, *until, Instant::now()) => {}
+                        (Some(_), _) | (None, Command::DiscoverOrdinary { .. }) => break,
+                        (None, _) => {}
+                    }
                     match command {
                         Command::DiscoverOrdinary { generation, until } => {
                             let result = worker.discover(generation, until).map(|snapshot| {
@@ -1236,10 +1285,23 @@ impl Runtime {
                             let _ = reply_tx.send(Reply::Focused(result));
                             break;
                         }
-                        Command::Verify(verify) => {
-                            let result = worker.verify(verify.token, verify.source, verify.until);
-                            let _ = reply_tx.send(Reply::Verified(result));
-                            break;
+                        Command::Verify {
+                            request,
+                            keep_for_follow,
+                        } => {
+                            let result =
+                                worker.verify(request.token, request.source, request.until);
+                            if keep_for_follow && result.as_ref().ok() == Some(&request.token) {
+                                follow_permit = FollowRefreshPermit::new(
+                                    request.token.generation,
+                                    Instant::now(),
+                                );
+                            }
+                            if reply_tx.send(Reply::Verified(result)).is_err()
+                                || follow_permit.is_none()
+                            {
+                                break;
+                            }
                         }
                     }
                 }
@@ -1982,7 +2044,10 @@ impl Runtime {
                     };
                     match session.action {
                         Action::Click(_) => Command::PrepareClick(verify),
-                        Action::Move => Command::Verify(verify),
+                        Action::Move => Command::Verify {
+                            request: verify,
+                            keep_for_follow: false,
+                        },
                         Action::Focus => {
                             // An action runs in a worker only after the
                             // independent daemon-side hit check, with the
@@ -2436,11 +2501,14 @@ impl Runtime {
                 // Same original deadline; a second UIA check after hover.
                 session
                     .commands
-                    .try_send(Command::Verify(Verify {
-                        token,
-                        until,
-                        source: session.selection_source(),
-                    }))
+                    .try_send(Command::Verify {
+                        request: Verify {
+                            token,
+                            until,
+                            source: session.selection_source(),
+                        },
+                        keep_for_follow: session.may_follow_click(token),
+                    })
                     .map_err(|_| "Post-move click verification unavailable".to_string())?;
                 Ok(())
             }
@@ -2482,11 +2550,7 @@ impl Runtime {
                         // A failed or uncertain delivery must never start a new
                         // board. This call sends only the already verified click.
                         out.click_verified_physical_button(point.0, point.1, button)?;
-                        if session.click_follow
-                            && !session.saved_board
-                            && session.submitted_query.is_none()
-                            && action.permits_click_followup(token.candidate)
-                        {
+                        if session.may_follow_click(token) {
                             return self.continue_after_click(clock);
                         }
                     }
@@ -3355,6 +3419,19 @@ mod tests {
         capture.key(key(TAB, true, false), true, false, false);
         capture.key(key(ENTER, true, false), true, false, false);
         assert!(!capture.pending_matches_presentation(false));
+    }
+
+    #[test]
+    fn verified_worker_only_accepts_the_adjacent_read_within_its_follow_lease() {
+        let now = Instant::now();
+        let permit = FollowRefreshPermit::new(41, now).unwrap();
+        assert!(permit.permits(42, now + IPC_BUDGET, now));
+        assert!(!permit.permits(41, now + IPC_BUDGET, now));
+        assert!(!permit.permits(43, now + IPC_BUDGET, now));
+        assert!(!permit.permits(42, now, now));
+        assert!(!permit.permits(42, now + IPC_BUDGET + Duration::from_millis(1), now));
+        assert!(!permit.permits(42, now + IPC_BUDGET * 2, now + IPC_BUDGET));
+        assert!(FollowRefreshPermit::new(u64::MAX, now).is_none());
     }
 
     #[test]

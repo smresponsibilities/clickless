@@ -233,7 +233,11 @@ impl QueryDraft {
         };
         self.remember_edit();
         self.text = corrected;
-        self.caret = usize::from(at) + 2;
+        self.caret = self
+            .text
+            .char_indices()
+            .nth(usize::from(at) + 2)
+            .map_or(self.text.len(), |(byte, _)| byte);
         true
     }
 
@@ -354,22 +358,42 @@ pub enum SearchAnswer {
     Swap { at: u8, witness: u64 },
 }
 
-fn swap_word(query: &str) -> bool {
-    (4..=MAX_TYPED_QUERY).contains(&query.len()) && query.bytes().all(|b| b.is_ascii_alphabetic())
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SwapAlphabet {
+    PlainLatin,
+    RussianCyrillic,
+}
+
+fn swap_alphabet(query: &str) -> Option<SwapAlphabet> {
+    let mut letters = query.chars();
+    let classify = |ch: char| match ch {
+        'a'..='z' | 'A'..='Z' => Some(SwapAlphabet::PlainLatin),
+        'А'..='я' | 'Ё' | 'ё' => Some(SwapAlphabet::RussianCyrillic),
+        _ => None,
+    };
+    let first = classify(letters.next()?)?;
+    ((4..=MAX_TYPED_QUERY).contains(&query.chars().count())
+        && letters.all(|letter| classify(letter) == Some(first)))
+    .then_some(first)
 }
 
 /// A peer may describe only a legal adjacent swap of user-supplied text.
+/// The index is a scalar ordinal. For existing ASCII offers it is identical
+/// to the original byte index; a mixed-alphabet or combining sequence has
+/// no correction.
 pub fn swap_preview(query: &str, at: u8) -> Option<String> {
+    swap_alphabet(query)?;
     let left = usize::from(at);
-    if !swap_word(query) || left + 1 >= query.len() {
+    let mut letters: Vec<char> = query.chars().collect();
+    if left + 1 >= letters.len()
+        || letters[left]
+            .to_lowercase()
+            .eq(letters[left + 1].to_lowercase())
+    {
         return None;
     }
-    let mut bytes = query.as_bytes().to_vec();
-    if bytes[left].eq_ignore_ascii_case(&bytes[left + 1]) {
-        return None;
-    }
-    bytes.swap(left, left + 1);
-    String::from_utf8(bytes).ok()
+    letters.swap(left, left + 1);
+    Some(letters.into_iter().collect())
 }
 
 /// Admit a displayed edit offer only for an eligible witness in the
@@ -558,16 +582,15 @@ pub fn rank_or_offer(
     complete: bool,
 ) -> Result<SearchAnswer, SearchError> {
     let matches = rank(entries, query)?;
-    if !matches.is_empty() || !complete || !swap_word(query) {
+    let Some(alphabet) = swap_alphabet(query).filter(|_| matches.is_empty() && complete) else {
         return Ok(SearchAnswer::Matches(
             matches.into_iter().map(|m| m.target_id).collect(),
         ));
-    }
-    let query = query.to_ascii_lowercase();
-    let swaps: HashMap<_, _> = (0..query.len() - 1)
+    };
+    let swaps: HashMap<_, _> = (0..query.chars().count() - 1)
         .filter_map(|at| {
             let at = at as u8;
-            swap_preview(&query, at).map(|text| (text, at))
+            swap_preview(query, at).map(|text| (canonical_lower(&text), at))
         })
         .collect();
     let mut answer = None;
@@ -580,10 +603,11 @@ pub fn rank_or_offer(
         }
         let name = canonical_lower(name);
         for word in name_words(&name) {
-            let at = if word.is_ascii() {
-                swaps.get(word)
-            } else {
-                swaps.get(&latin_keyboard_fold(word))
+            let at = match alphabet {
+                SwapAlphabet::PlainLatin if !word.is_ascii() => {
+                    swaps.get(&latin_keyboard_fold(word))
+                }
+                _ => swaps.get(word),
             };
             if let Some(&at) = at {
                 let witness = (at, candidate.target.id);
@@ -993,6 +1017,43 @@ mod tests {
         assert_eq!(draft.as_str(), "tSet");
         assert!(!draft.apply_swap(3));
         assert_eq!(draft.as_str(), "tSet");
+    }
+
+    #[test]
+    fn russian_typo_offers_are_scalar_safe_private_and_never_cross_alphabets() {
+        let button = |id| candidate(id, SemanticRole::Button, false);
+        let entries = [
+            (button(1), "Тест окно"),
+            (button(2), "Tect lookalike"),
+            (button(3), "теcт mixed"),
+            (candidate(4, SemanticRole::Button, true), "тсет"),
+        ];
+        assert_eq!(
+            rank_or_offer(&entries, "тСет", true),
+            Ok(SearchAnswer::Swap { at: 1, witness: 1 })
+        );
+        assert_eq!(
+            rank_or_offer(&entries, "тсет", false),
+            Ok(SearchAnswer::Matches(vec![]))
+        );
+        assert_eq!(
+            rank_or_offer(
+                &[(button(1), "Тест"), (button(2), "Тест ещё")],
+                "тсет",
+                true
+            ),
+            Ok(SearchAnswer::Matches(vec![]))
+        );
+        for unsupported in ["тcет", "тсе́т", "тсе т", "тсет2", "σητα"] {
+            assert!(swap_preview(unsupported, 1).is_none(), "{unsupported}");
+        }
+        assert!(swap_preview("тсет", 6).is_none()); // UTF-8 byte offset, not a legal ordinal.
+        let mut draft = draft("тСет");
+        assert!(draft.apply_swap(1));
+        assert_eq!(draft.around_caret(), ("теС", "т"));
+        draft.edit(QueryEdit::Undo);
+        assert_eq!(draft.as_str(), "тСет");
+        assert_eq!(swap_preview("тсеё", 2).as_deref(), Some("тсёе"));
     }
 
     #[test]

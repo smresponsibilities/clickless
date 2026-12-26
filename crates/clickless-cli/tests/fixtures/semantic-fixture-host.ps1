@@ -70,9 +70,11 @@ public sealed class SemanticFixtureHost : IDisposable {
                 window.KeyPreview = true;
                 window.KeyDown += delegate(object sender, KeyEventArgs args) {
                     if (args.KeyCode == Keys.F12) Interlocked.Increment(ref f12Down);
+                    if (args.KeyCode == Keys.F2) Interlocked.Increment(ref f2Down);
                 };
                 window.KeyUp += delegate(object sender, KeyEventArgs args) {
                     if (args.KeyCode == Keys.F12) Interlocked.Increment(ref f12Up);
+                    if (args.KeyCode == Keys.F2) Interlocked.Increment(ref f2Up);
                 };
                 window.Shown += delegate { handle = window.Handle; ready.Set(); };
                 Application.Run(window);
@@ -99,6 +101,9 @@ public sealed class SemanticFixtureHost : IDisposable {
     public IntPtr Handle { get { return handle; } }
     public int ClickCount { get { return Volatile.Read(ref clicks); } }
     public int DialogEnterCount { get { return Volatile.Read(ref dialogEnterCount); } }
+    private int f2Down, f2Up;
+    public int F2DownCount { get { return Volatile.Read(ref f2Down); } }
+    public int F2UpCount { get { return Volatile.Read(ref f2Up); } }
     public int F12DownCount { get { return Volatile.Read(ref f12Down); } }
     public int F12UpCount { get { return Volatile.Read(ref f12Up); } }
     public void Activate() { OnUi(delegate { form.Activate(); }); }

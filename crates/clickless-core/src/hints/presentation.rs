@@ -678,6 +678,20 @@ pub fn search_edit_frame(
     }
     if let SearchPanel::OfferSwap(at) = panel {
         let corrected = swap_preview(draft.as_str(), at).ok_or("Invalid semantic swap offer")?;
+        if !corrected.is_ascii() {
+            let preview = query_preview(&corrected);
+            let mut frame = search_rows(
+                monitors,
+                "no matches / possible swap / esc",
+                Some((&preview, "tab edits draft / then enter")),
+            )?;
+            let row = frame.frame.cells[1].rect;
+            frame.native_query = Some(NativeQuery {
+                rect: Rect::new(row.x + 2, row.y + 1, row.width - 4, row.height - 2),
+                text: corrected,
+            });
+            return Ok(frame);
+        }
         let help = format!("tab uses {corrected} / then enter");
         return search_rows(
             monitors,
@@ -1198,6 +1212,15 @@ mod tests {
         );
         crate::backend::overlay::render_frame(frame.frame()).unwrap();
         assert!(search_edit_frame(&[monitor], &draft, SearchPanel::OfferSwap(3)).is_err());
+        let mut localized = QueryDraft::default();
+        for ch in "тсет".chars() {
+            assert!(localized.insert(ch));
+        }
+        let frame = search_edit_frame(&[monitor], &localized, SearchPanel::OfferSwap(1)).unwrap();
+        assert_eq!(frame.native_query().unwrap().text, "тест");
+        assert_eq!(frame.frame().cells[2].label, "tab edits draft / then enter");
+        assert!(!frame.directly_visible(1));
+        assert_eq!(localized.as_str(), "тсет");
     }
 
     #[test]
