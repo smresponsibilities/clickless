@@ -62,6 +62,23 @@ fn submit_verified_pair<T>(pair: [T; 2], mut send: impl FnMut(&[T]) -> u32) -> R
     }
 }
 
+#[cfg(any(test, all(windows, feature = "semantic-hints")))]
+fn submit_verified_move(
+    target: (i32, i32),
+    move_once: impl FnOnce() -> bool,
+    read_once: impl FnOnce() -> Option<(i32, i32)>,
+) -> Result<(), String> {
+    if !move_once() {
+        return Err("Physical pointer move failed".into());
+    }
+    // Windows can clamp SetCursorPos even on success. An observed
+    // discrepancy never authorizes a follow-up click or a retry.
+    if read_once() != Some(target) {
+        return Err("Physical pointer did not reach the verified point".into());
+    }
+    Ok(())
+}
+
 impl OutputBackend for EnigoAdapter {
     fn move_rel(&mut self, dx: i32, dy: i32) -> Result<(), String> {
         self.enigo
@@ -77,9 +94,11 @@ impl OutputBackend for EnigoAdapter {
 
     #[cfg(all(windows, feature = "semantic-hints"))]
     fn move_abs_physical(&mut self, x: i32, y: i32) -> Result<(), String> {
-        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::Foundation::{POINT, RECT};
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{GetClipCursor, SetCursorPos};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetClipCursor, GetCursorPos, SetCursorPos,
+        };
 
         // A move while any physical mouse button is down can be a drag.
         // Reject clipped points rather than letting Windows clamp them.
@@ -98,10 +117,14 @@ impl OutputBackend for EnigoAdapter {
         // Enigo 0.6.1 normalizes against SM_CXSCREEN/SM_CYSCREEN without
         // VIRTUALDESK. SetCursorPos uses signed virtual-screen coordinates.
         // The daemon has already checked the input desktop and native hit.
-        if unsafe { SetCursorPos(x, y) } == 0 {
-            return Err("Physical pointer move failed".into());
-        }
-        Ok(())
+        submit_verified_move(
+            (x, y),
+            || unsafe { SetCursorPos(x, y) } != 0,
+            || {
+                let mut observed = POINT::default();
+                (unsafe { GetCursorPos(&mut observed) } != 0).then_some((observed.x, observed.y))
+            },
+        )
     }
 
     #[cfg(all(windows, feature = "semantic-hints"))]
@@ -182,6 +205,40 @@ impl OutputBackend for EnigoAdapter {
 mod tests {
     use super::*;
     use clickless_core::backend::OutputBackend;
+
+    #[test]
+    fn semantic_move_does_not_replay_or_authorize_an_unobserved_destination() {
+        for (set_ok, observation, expected) in [
+            (true, Some((-200, 50)), Ok(())),
+            (
+                true,
+                Some((-199, 50)),
+                Err("Physical pointer did not reach the verified point".into()),
+            ),
+            (
+                true,
+                None,
+                Err("Physical pointer did not reach the verified point".into()),
+            ),
+            (false, None, Err("Physical pointer move failed".into())),
+        ] {
+            let (mut moves, mut reads) = (0, 0);
+            let actual = submit_verified_move(
+                (-200, 50),
+                || {
+                    moves += 1;
+                    set_ok
+                },
+                || {
+                    reads += 1;
+                    observation
+                },
+            );
+            assert_eq!(actual, expected);
+            assert_eq!(moves, 1);
+            assert_eq!(reads, u8::from(set_ok));
+        }
+    }
 
     #[test]
     fn semantic_click_respects_logical_primary_secondary_and_middle() {

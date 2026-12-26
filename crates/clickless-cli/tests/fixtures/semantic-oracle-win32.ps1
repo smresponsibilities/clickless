@@ -71,6 +71,15 @@ public static class SemanticOracle {
     }
     [DllImport("user32.dll")] private static extern bool GetGUIThreadInfo(uint thread, ref GUITHREADINFO info);
     [DllImport("user32.dll")] private static extern bool IsChild(IntPtr parent, IntPtr child);
+    [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(POINT point);
+    public static bool ExactFixtureChildHit(IntPtr root, IntPtr child, uint ownerPid, int x, int y) {
+        uint rootPid, childPid;
+        uint thread = GetWindowThreadProcessId(root, out rootPid);
+        if (thread == 0 || rootPid != ownerPid ||
+            GetWindowThreadProcessId(child, out childPid) != thread || childPid != ownerPid ||
+            child == root || !IsChild(root, child) || GetForegroundWindow() != root) return false;
+        return WindowFromPoint(new POINT { X = x, Y = y }) == child && GetForegroundWindow() == root;
+    }
     // Read only the synthetic fixture's GUI queue. Return classes, never
     // handles, titles, contents, or the foreground app's private state.
     public static string FixtureKeyboardFocus(IntPtr root, IntPtr field, uint ownerPid) {

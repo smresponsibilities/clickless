@@ -314,6 +314,61 @@ $witness | ConvertTo-Json | Set-Content -LiteralPath $Result -Encoding UTF8
         $client.Dispose()
     }
 }
+function Get-QuietRankedPoints($controls) {
+    Assert-Foreground
+    if ($controls.Count -ne 14 -or [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) {
+        throw 'Ranked reference points must be measured before the overlay paints'
+    }
+    $queryFile = Join-Path $fixtureDir 'ranked-quiet-uia.ps1'
+    $requestFile = Join-Path $fixtureDir 'ranked-quiet-request.json'
+    $resultFile = Join-Path $fixtureDir 'ranked-quiet-result.json'
+    $controls | ForEach-Object { $_.Handle.ToInt64() } |
+        ConvertTo-Json | Set-Content -LiteralPath $requestFile -Encoding UTF8
+    @'
+param([long]$Root, [int]$Owner, [string]$Request, [string]$Result)
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase
+$rootElement = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$Root)
+[long[]]$handles = Get-Content -LiteralPath $Request -Raw | ConvertFrom-Json
+if ($null -eq $rootElement -or $rootElement.Current.ProcessId -ne $Owner -or $handles.Count -ne 14) {
+    throw 'Quiet ranked fixture root or request did not match'
+}
+$points = foreach ($hwnd in $handles) {
+    $element = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr][long]$hwnd)
+    $point = New-Object Windows.Point
+    if ($null -eq $element -or $element.Current.ProcessId -ne $Owner -or
+        $element.Current.NativeWindowHandle -ne $hwnd -or -not $element.TryGetClickablePoint([ref]$point)) {
+        throw 'Quiet ranked fixture point did not match its native button'
+    }
+    [pscustomobject]@{ x = [int][Math]::Round($point.X, [MidpointRounding]::AwayFromZero)
+                      y = [int][Math]::Round($point.Y, [MidpointRounding]::AwayFromZero) }
+}
+$points | ConvertTo-Json | Set-Content -LiteralPath $Result -Encoding UTF8
+'@ | Set-Content -LiteralPath $queryFile -Encoding UTF8
+    $arguments = @('-NoProfile', '-NonInteractive', '-Mta', '-File', ('"' + $queryFile + '"'),
+        '-Root', $form.Handle.ToInt64(), '-Owner', $PID,
+        '-Request', ('"' + $requestFile + '"'), '-Result', ('"' + $resultFile + '"'))
+    $client = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList $arguments -WindowStyle Hidden -PassThru
+    try {
+        Until 'independent unobstructed ranked UIA points' 10000 { $client.HasExited }
+        if ($client.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $resultFile)) {
+            throw 'Independent ranked UIA point batch failed'
+        }
+        Assert-Foreground
+        if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) { throw 'Overlay entered the ranked point baseline' }
+        $points = Get-Content -LiteralPath $resultFile -Raw | ConvertFrom-Json
+        if ($points.Count -ne $controls.Count) { throw 'Independent ranked point count changed' }
+        for ($i = 0; $i -lt $points.Count; $i++) {
+            if (-not [SemanticOracle]::ExactFixtureChildHit($form.Handle,$controls[$i].Handle,[uint32]$PID,$points[$i].x,$points[$i].y)) {
+                throw 'Quiet ranked UIA point is not the exact owned button'
+            }
+        }
+        return $points
+    } finally {
+        if (-not $client.HasExited) { Stop-Process -Id $client.Id -Force }
+        $client.Dispose()
+    }
+}
 function Save-Fixture([string]$name) {
     $image = Capture-Fixture
     try { $image.Save((Join-Path $Evidence $name), [Drawing.Imaging.ImageFormat]::Png) }
@@ -1441,6 +1496,7 @@ label = "g"
             $paging += $control
         }
         Pump 100
+        $quietRankedPoints = @(Get-QuietRankedPoints $paging)
         [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
         Until 'all 14 new WinForms controls have physical labels' 2500 {
             (Get-RankedSearchPaint $paging).visible.Count -eq 14
@@ -1513,13 +1569,38 @@ label = "g"
             $script:pagedFocus = $paging[$paint.focused]
             return $true
         }
-        $pageDestination = Get-IndependentPoint $script:pagedFocus
-        [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
-        Until 'new page result moved to its independent point' 1500 {
-            $cursor = [SemanticOracle]::Cursor()
-            $cursor.X -eq $pageDestination.X -and $cursor.Y -eq $pageDestination.Y
+        $pageDestination = $quietRankedPoints[$lastPage[0]]
+        # Do not ask UIA for a new expected point through the painted badge.
+        # On a 125x42 button its center falls inside the 64x36 overlay cell.
+        # The dispatch itself hides the overlay before verifying the point.
+        $mouseBeforePageEnter = @($script:pagedFocus.MouseDownCount, $script:pagedFocus.MouseUpCount,
+            $script:pagedFocus.RightDownCount, $script:pagedFocus.RightUpCount,
+            $script:pagedFocus.MiddleDownCount, $script:pagedFocus.MiddleUpCount) -join ','
+        try {
+            [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
+            Until 'new page result reached its unobstructed independent point' 1800 {
+                Assert-Foreground
+                $cursor = [SemanticOracle]::Cursor()
+                $cursor.X -eq $pageDestination.X -and $cursor.Y -eq $pageDestination.Y -and
+                    -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id) -and
+                    [SemanticOracle]::ExactFixtureChildHit($form.Handle,$script:pagedFocus.Handle,[uint32]$PID,$cursor.X,$cursor.Y)
+            }
+        } finally {
+            $actualRankedPoint = [SemanticOracle]::Cursor()
+            $mouseAfterPageEnter = @($script:pagedFocus.MouseDownCount, $script:pagedFocus.MouseUpCount,
+                $script:pagedFocus.RightDownCount, $script:pagedFocus.RightUpCount,
+                $script:pagedFocus.MiddleDownCount, $script:pagedFocus.MiddleUpCount) -join ','
+            [ordered]@{
+                quiet_reference_count = $quietRankedPoints.Count
+                exact_reference_match = ($actualRankedPoint.X -eq $pageDestination.X -and $actualRankedPoint.Y -eq $pageDestination.Y)
+                exact_child_hit = [SemanticOracle]::ExactFixtureChildHit($form.Handle,$script:pagedFocus.Handle,[uint32]$PID,$actualRankedPoint.X,$actualRankedPoint.Y)
+                stayed_at_prior_point = ($actualRankedPoint.X -eq $pageStartPoint.X -and $actualRankedPoint.Y -eq $pageStartPoint.Y)
+                offset_from_quiet_reference = @(([long]$actualRankedPoint.X - $pageDestination.X), ([long]$actualRankedPoint.Y - $pageDestination.Y))
+                mouse_button_counts_unchanged = $mouseBeforePageEnter -ceq $mouseAfterPageEnter
+                click_delta = $form.ClickCount - $pageStartClicks
+            } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'ranked-point-dispatch-result.json')
         }
-        if ($form.ClickCount -ne $pageStartClicks) {
+        if ($form.ClickCount -ne $pageStartClicks -or $mouseBeforePageEnter -cne $mouseAfterPageEnter) {
             throw 'A Click armed on the previous page escaped onto the new target'
         }
         [ordered]@{
