@@ -2283,7 +2283,7 @@ impl Runtime {
                     .controller
                     .selection()
                     .ok_or("Selection token missing")?;
-                self.watch.still_current(&session.local)?;
+                self.watch.still_current_after_focus(&session.local)?;
                 self.controller
                     .take_verified(requested, scope, millis(clock), Some(observed))
                     .ok_or("Native focus receipt did not match")?;
@@ -2451,7 +2451,15 @@ impl Runtime {
                 return Err("Semantic search deadline expired".into());
             }
             if session.last_check.elapsed() >= Duration::from_millis(100) {
-                self.watch.still_current(&session.local)?;
+                if session.verify_until.is_some() && session.selected_action == Some(Action::Focus)
+                {
+                    // No subsequent action can use the session while the
+                    // already-enqueued strict worker operation is pending.
+                    // Readback still independently validates this interval.
+                    self.watch.still_current_after_focus(&session.local)?;
+                } else {
+                    self.watch.still_current(&session.local)?;
+                }
                 session.last_check = Instant::now();
             }
             if let Some(scope) = session.scope {

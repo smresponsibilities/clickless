@@ -53,6 +53,7 @@ pub mod daemon_scope;
 pub mod fixture_validation;
 mod focus_scope;
 mod foreground;
+mod foreground_journal;
 mod integrity;
 mod keyboard_layout;
 mod occlusion;
@@ -1666,6 +1667,43 @@ impl ProbeSession {
         self.verify_mode(token, source, VerifyMode::Focus(deadline))
     }
 
+    fn check_focus_completion(
+        &self,
+        window: HWND,
+        started: Instant,
+        revision: u64,
+        thread: u32,
+    ) -> Result<(), String> {
+        if started.elapsed() >= BUDGET {
+            return Err("UIA scan exceeded its cooperative time budget.".into());
+        }
+        // Keep the raw HWND check even with a classified event interval.
+        let actual = || unsafe { GetForegroundWindow() }.0 as usize;
+        let target = window.0 as usize;
+        let phase = Some(focus_scope::Phase::AfterReadback);
+        focus_scope::check_window(target, actual(), phase)?;
+        let latest = self.watch.revision()?;
+        if latest != revision {
+            let same_scope = self
+                .watch
+                .only_current_focus_events(target, thread, revision, latest)?;
+            #[cfg(feature = "test-fixture-target")]
+            crate::gui_error::log_event(if same_scope {
+                "semantic focus completion: exact window notifications only"
+            } else {
+                "semantic focus completion: foreign or incomplete notification interval"
+            });
+            if !same_scope {
+                return Err(focus_scope::AFTER_REVISION.into());
+            }
+        }
+        focus_scope::check_window(target, actual(), phase)?;
+        if self.watch.revision()? != latest {
+            return Err(focus_scope::AFTER_REVISION.into());
+        }
+        Ok(())
+    }
+
     fn verify_mode(
         &mut self,
         token: SelectionToken,
@@ -1910,16 +1948,19 @@ impl ProbeSession {
                             return Err("Native focus did not resolve to selected control".into());
                         }
                         check_focus_deadline()?;
-                        guard(
-                            window,
-                            started,
-                            &self.watch,
-                            revision,
-                            Some(focus_scope::Phase::AfterReadback),
-                        )?;
-                        if WindowIdentity::capture(window)? != generation.identity {
+                        if WindowIdentity::capture(window)? != generation.identity
+                            || window_bounds(window)? != generation.window_bounds
+                            || super::display::displays() != generation.displays
+                        {
                             return Err("Native window or display identity changed".into());
                         }
+                        self.check_focus_completion(
+                            window,
+                            started,
+                            revision,
+                            generation.identity.thread,
+                        )?;
+                        check_focus_deadline()?;
                     }
                 }
                 return Ok(token);

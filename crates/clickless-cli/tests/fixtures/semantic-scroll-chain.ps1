@@ -6,6 +6,7 @@ $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true') { throw 'Scroll chain requires an isolated CI desktop' }
 Add-Type -AssemblyName System.Drawing
 . (Join-Path $PSScriptRoot 'semantic-oracle-win32.ps1')
+. (Join-Path $PSScriptRoot 'semantic-scroll-receipt.ps1')
 $oldDpi = [SemanticOracle]::SetThreadDpiAwarenessContext([IntPtr](-4))
 if ($oldDpi -eq [IntPtr]::Zero) { throw 'Cannot establish physical-pixel fixture DPI' }
 $directory = Join-Path $env:RUNNER_TEMP ('clickless-scroll-chain-' + [guid]::NewGuid().ToString('N'))
@@ -34,15 +35,13 @@ function Wait-For([string]$description, [int]$milliseconds, [scriptblock]$test) 
     throw "Timed out: $description"
 }
 function Read-Numbers([string]$name, [int]$count) {
-    $file = Join-Path $directory $name
-    if (-not (Test-Path -LiteralPath $file)) { return }
-    try {
-        $parts = (Get-Content -LiteralPath $file -Raw -ErrorAction Stop).Trim().Split(' ')
-        if ($parts.Count -ne $count) { return }
-        $parts | ForEach-Object { [int]$_ }
-    } catch [System.IO.IOException] {
-        # The fixture replaces the oracle atomically on its own UI timer.
-        # A concurrent file-open error is no observation.
+    $sample = [SemanticScrollReceipt]::Read((Join-Path $directory $name))
+    if ($null -eq $sample) { return }
+    $parts = $sample.Split(' ')
+    if ($parts.Count -ne $count) { throw 'Invalid WPF snapshot shape' }
+    $parts | ForEach-Object {
+        if ($_ -cnotmatch '^-?[0-9]+$') { throw 'Invalid WPF snapshot value' }
+        [int]$_
     }
 }
 function Assert-Foreground {

@@ -124,6 +124,27 @@ impl DaemonWatch {
         Ok(())
     }
 
+    /// Just a terminal Focus receipt. Discovery, pre-dispatch, and all
+    /// mouse/scroll actions still require exact raw revision equality.
+    pub fn still_current_after_focus(&self, expected: &DaemonScope) -> Result<(), String> {
+        let mut current = self.capture()?;
+        let latest = current.local_revision;
+        current.local_revision = expected.local_revision;
+        if &current != expected
+            || !self.watch.only_current_focus_events(
+                expected.hwnd,
+                expected.identity.thread,
+                expected.local_revision,
+                latest,
+            )?
+            || unsafe { GetForegroundWindow() }.0 as usize != expected.hwnd
+            || self.watch.revision()? != latest
+        {
+            return Err("Daemon scope changed after native focus".into());
+        }
+        Ok(())
+    }
+
     /// Pair the independently captured daemon scope with the worker's
     /// snapshot identity. The controller uses the worker's revision only
     /// as a correlation token; still_current checks our own event counter.

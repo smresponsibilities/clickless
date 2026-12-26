@@ -82,6 +82,8 @@ function Save-NativeFocusEvidence {
             $script:nativeFocus.worker_focus_phase = $failure.Matches[0].Groups[1].Value
             $script:nativeFocus.worker_focus_reason = $failure.Matches[0].Groups[2].Value
         }
+        $completion = Select-String -LiteralPath $readyLog -Pattern '^semantic focus completion: (exact window notifications only|foreign or incomplete notification interval)$' | Select-Object -Last 1
+        if ($completion) { $script:nativeFocus.worker_focus_notification = $completion.Matches[0].Groups[1].Value }
         $script:nativeFocus.worker_receipt_accepted = [bool](Select-String -LiteralPath $readyLog -SimpleMatch 'semantic fixture: exact focus receipt accepted' -Quiet)
     }
     $script:nativeFocus | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'native-focus-result.json')
@@ -1033,6 +1035,7 @@ label = "g"
             field_mouse_down = $null
             worker_focus_phase = $null
             worker_focus_reason = $null
+            worker_focus_notification = $null
             worker_receipt_accepted = $false
         }
         $startFocus = $form.PointToScreen((New-Object Drawing.Point(30, 35)))
@@ -1060,6 +1063,7 @@ label = "g"
             if (-not $fieldLabel) { throw 'No exact visible field badge on the armed Focus frame' }
         } finally { $image.Dispose() }
         $script:nativeFocus.stage = 'selecting-painted-label'
+        $preparedBeforeFocus = Worker-PreparedCount
         foreach ($letter in $fieldLabel.ToUpperInvariant().ToCharArray()) {
             Assert-Foreground
             [SemanticOracle]::Key($form.Handle, [byte]$letter, $nonce)
@@ -1082,6 +1086,49 @@ label = "g"
         $script:nativeFocus.stage = 'typed-after-focus'
         Save-NativeFocusEvidence
         Save-Fixture 'parity-focus-and-type.png'
+
+        # A real foreign HWND still invalidates an armed Focus generation
+        # even if the owner reactivates before the old chosen label is typed.
+        $other.FocusControl()
+        $seenFocus = $field.GotFocusCount
+        $acceptedFocus = @(Select-String -LiteralPath $readyLog -SimpleMatch 'semantic fixture: exact focus receipt accepted').Count
+        Until 'fresh worker before armed focus invalidation' 3500 { (Worker-PreparedCount) -gt $preparedBeforeFocus }
+        $preparedBeforeInterruption = Worker-PreparedCount
+        [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+        Until 'fresh visible focus-negative labels' 2000 { Has-Label }
+        [SemanticOracle]::Key($form.Handle, 0x79, $nonce)
+        Pump 150
+        $image = Capture-Fixture
+        try { $oldFocusLabel = Read-SemanticPaintedBadge $image $field.Left $field.Top }
+        finally { $image.Dispose() }
+        if (-not $oldFocusLabel) { throw 'No exact painted field in focus-loss control' }
+        $interrupt = New-Object Windows.Forms.Form
+        $interrupt.Text = 'Synthetic interruption of armed Focus'
+        $interrupt.ShowInTaskbar = $false
+        try {
+            $interrupt.Show()
+            $interrupt.Activate()
+            [void][SemanticOracle]::SetForegroundWindow($interrupt.Handle)
+            Until 'real foreign foreground for the armed focus check' 1500 { [SemanticOracle]::GetForegroundWindow() -eq $interrupt.Handle }
+            Until 'armed focus session closed on foreign foreground' 1500 {
+                -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+            }
+        } finally { $interrupt.Close(); $interrupt.Dispose() }
+        $form.Activate()
+        [void][SemanticOracle]::SetForegroundWindow($form.Handle)
+        Until 'known fixture foreground returned' 1500 { [SemanticOracle]::GetForegroundWindow() -eq $form.Handle }
+        $oldFocusLabel.ToUpperInvariant().ToCharArray() | ForEach-Object {
+            [SemanticOracle]::Key($form.Handle, [byte]$_, $nonce)
+        }
+        Pump 150
+        $pointAfterReentry = [SemanticOracle]::Cursor()
+        if ($field.Focused -or $field.GotFocusCount -ne $seenFocus -or $field.Text -cne '7' -or
+            $acceptedFocus -ne @(Select-String -LiteralPath $readyLog -SimpleMatch 'semantic fixture: exact focus receipt accepted').Count -or
+            $pointAfterReentry.X -ne $startFocus.X -or $pointAfterReentry.Y -ne $startFocus.Y -or $field.MouseDownCount -ne 0) {
+            throw 'Retired focus label regained authority after an actual foreground transition'
+        }
+        Assert-ButtonReceipts 1 1
+        Until 'fresh worker after real focus loss' 3500 { (Worker-PreparedCount) -gt $preparedBeforeInterruption }
         $originalLayout = $form.KeyboardLayout
         $fixturePointer = [SemanticOracle]::Cursor()
         $fixtureClicks = $form.ClickCount
@@ -1391,6 +1438,7 @@ label = "g"
             focus_armed_without_output = $true
             exact_focus_without_move_or_click = $true
             ordinary_key_typed_after_focus = $true
+            armed_focus_did_not_survive_foreign_window_and_return = $true
             typo_corrected_without_reactivation = $true
             rapid_edits_remained_non_invoking_before_submit = $true
             undo_redo_changed_only_the_draft_until_explicit_submit = $true

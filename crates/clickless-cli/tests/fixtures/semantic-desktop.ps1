@@ -46,6 +46,7 @@ function Publish-Window([IntPtr]$Window) {
     return $false
 }
 if ($Mode -eq 'native-scroll') {
+    . (Join-Path $PSScriptRoot 'semantic-scroll-receipt.ps1')
     Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
     $window = New-Object Windows.Window
     $window.Title = $token
@@ -128,11 +129,9 @@ if ($Mode -eq 'native-scroll') {
         $values = @([int]$a.X,[int]$a.Y,[int]$z.X,[int]$z.Y,
             [int]$inner.VerticalOffset,[int]$outer.VerticalOffset,[int]$sibling.VerticalOffset,
             [int]$inner.ViewportHeight)
-        [IO.File]::WriteAllText($oraclePath + '.tmp', ($values -join ' '))
-        Move-Item -LiteralPath ($oraclePath + '.tmp') -Destination $oraclePath -Force
+        [SemanticScrollReceipt]::Publish($oraclePath, ($values -join ' '))
         $p = $starter.PointToScreen([Windows.Point]::new(0,0))
-        [IO.File]::WriteAllText($starterOracle + '.tmp', (@([int]$p.X, [int]$p.Y, $script:scrollStarterClicks) -join ' '))
-        Move-Item -LiteralPath ($starterOracle + '.tmp') -Destination $starterOracle -Force
+        [SemanticScrollReceipt]::Publish($starterOracle, (@([int]$p.X, [int]$p.Y, $script:scrollStarterClicks) -join ' '))
     })
     $timer.Start()
     try { [void]$window.ShowDialog() } finally { $timer.Stop() }

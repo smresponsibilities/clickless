@@ -15,11 +15,9 @@ pub(super) const AFTER_WINDOW: &str = "Native focus after readback: foreground w
 pub(super) const AFTER_REVISION: &str = "Native focus after readback: foreground revision changed";
 const CHANGED: &str = "Foreground window changed; discarded scan.";
 
-pub(super) fn check(
+pub(super) fn check_window(
     expected: usize,
     actual: usize,
-    revision: u64,
-    read_revision: impl FnOnce() -> Result<u64, String>,
     focus_phase: Option<Phase>,
 ) -> Result<(), String> {
     if actual != expected || actual == 0 {
@@ -32,6 +30,17 @@ pub(super) fn check(
         }
         .into());
     }
+    Ok(())
+}
+
+pub(super) fn check(
+    expected: usize,
+    actual: usize,
+    revision: u64,
+    read_revision: impl FnOnce() -> Result<u64, String>,
+    focus_phase: Option<Phase>,
+) -> Result<(), String> {
+    check_window(expected, actual, focus_phase)?;
     if read_revision()? != revision {
         return Err(match focus_phase {
             Some(Phase::BeforeDispatch) => BEFORE_REVISION,

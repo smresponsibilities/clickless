@@ -1,6 +1,8 @@
 //! Process-local foreground revision, with a real Win32 message pump.
 //! No COM, input injection, or application names in the callback.
+use super::foreground_journal::{Event, Journal};
 use std::ptr::null_mut;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::thread::JoinHandle;
@@ -15,18 +17,37 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static REVISION: AtomicU64 = AtomicU64::new(1);
+static JOURNAL: Mutex<Journal> = Mutex::new(Journal::new());
 
 unsafe extern "system" fn changed(
     _hook: HWINEVENTHOOK,
     _event: u32,
-    _window: HWND,
-    _object: i32,
-    _child: i32,
-    _thread: u32,
+    window: HWND,
+    object: i32,
+    child: i32,
+    thread: u32,
     _time: u32,
 ) {
-    let _ = REVISION.try_update(Ordering::SeqCst, Ordering::SeqCst, |r| {
-        Some(r.saturating_add(1))
+    // Preserve the immediate, lock-free invalidation used by every
+    // pre-dispatch check. A reader who sees the revision before its
+    // corresponding entry must treat the receipt as incomplete.
+    let Ok(previous) = REVISION.try_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
+        Some(value.saturating_add(1))
+    }) else {
+        return;
+    };
+    // Dedicated event pump, never the low-level input callback. No
+    // Win32/UIA calls while holding the small terminal-receipt journal.
+    let Ok(mut journal) = JOURNAL.lock() else {
+        REVISION.store(u64::MAX, Ordering::SeqCst);
+        return;
+    };
+    journal.record(Event {
+        revision: previous.saturating_add(1),
+        hwnd: window as usize,
+        thread,
+        object,
+        child,
     });
 }
 
@@ -100,6 +121,21 @@ impl Watch {
             return Err("Foreground revision unavailable".into());
         }
         Ok(revision)
+    }
+
+    /// Allow only exact scope notifications in the interval after a
+    /// previously strict Focus check. No gap, overflow or foreign event.
+    pub(super) fn only_current_focus_events(
+        &self,
+        hwnd: usize,
+        thread: u32,
+        start: u64,
+        end: u64,
+    ) -> Result<bool, String> {
+        let journal = JOURNAL
+            .lock()
+            .map_err(|_| "Foreground revision unavailable")?;
+        Ok(self.revision()? == end && journal.same_scope(start, end, hwnd, thread))
     }
 }
 
