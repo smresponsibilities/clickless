@@ -272,7 +272,7 @@ function Has-DenseFrame([bool]$narrowed) {
 # documentation warns that same-process queries on the UI thread can
 # stall message dispatch. Query the synthetic control in a separate
 # process while continuously pumping the WinForms provider thread.
-function Get-IndependentPoint($control, [switch]$IncludeIdentity) {
+function Get-IndependentPoint($control, [switch]$IncludeIdentity, [switch]$RequireIntegral) {
     $queryFile = Join-Path $fixtureDir 'query-point.ps1'
     $resultFile = Join-Path $fixtureDir 'query-point.json'
     Remove-Item -LiteralPath $resultFile -Force -ErrorAction SilentlyContinue
@@ -308,6 +308,10 @@ $witness | ConvertTo-Json | Set-Content -LiteralPath $Result -Encoding UTF8
         }
         Assert-Foreground
         $point = Get-Content -LiteralPath $resultFile -Raw | ConvertFrom-Json
+        if ($RequireIntegral -and ($point.X -ne [Math]::Truncate($point.X) -or
+            $point.Y -ne [Math]::Truncate($point.Y))) {
+            throw 'Independent UIA returned a fractional point for an exact native witness'
+        }
         if ($IncludeIdentity) { return $point }
         return (New-Object Drawing.Point(
             ([int][Math]::Round($point.x, [MidpointRounding]::AwayFromZero)),
@@ -563,7 +567,7 @@ try {
     if ($ParityOnly -or $ClickFollowOnly) {
         # U+0435 is Cyrillic, not an accented form of Latin e.
         $other = $form.AddButton('T' + [char]0x0435 + 'st decoy')
-        $other.SetBounds(120, 165, 200, 65)
+        $other.SetBounds(120, 165, 200, $(if ($ClickFollowOnly) { 66 } else { 65 }))
     }
     Pump 100
     Remove-Item Env:CLICKLESS_SEMANTIC_HOTKEY -ErrorAction SilentlyContinue
@@ -623,9 +627,11 @@ try {
         function Follow-PaintCount {
             @(Select-String -LiteralPath $readyLog -SimpleMatch 'semantic fixture: labels presented').Count
         }
+        $script:followKeystrokes = 0
         function Follow-Key([byte]$vk) {
             Assert-Foreground
             [SemanticOracle]::Key($form.Handle, $vk, $nonce)
+            $script:followKeystrokes++
         }
         function Follow-Assert([int]$first, [int]$second) {
             if ($button.ClickCount -ne $first -or $other.ClickCount -ne $second -or
@@ -635,15 +641,19 @@ try {
                 throw 'Follow-through emitted a missing, duplicate, or wrong-target click'
             }
         }
+        $followWorkflow = [Diagnostics.Stopwatch]::StartNew()
         Follow-Key 0x77
         Until 'first ordinary board before optional continuation' 2000 { Has-Label }
         $paint = Follow-PaintCount
         Follow-Key 0x7b
         Until 'explicit F12 switch paints without output' 1500 { (Follow-PaintCount) -gt $paint }
         Assert-Cursor $start.X $start.Y
-        $oldSecond = Get-IndependentPoint $other
-        $other.SetBounds(225, 178, 170, 65)
-        $newSecond = Get-IndependentPoint $other
+        $oldSecond = Get-IndependentPoint $other -RequireIntegral
+        # A 65px-high WinForms button can report a fractional managed UIA
+        # center, whereas native UIA delivers an integer POINT. An even
+        # height and an explicitly integral witness keep exact equality.
+        $other.SetBounds(225, 178, 170, 66)
+        $newSecond = Get-IndependentPoint $other -RequireIntegral
         if ($oldSecond.X -eq $newSecond.X -or $oldSecond.Y -eq $newSecond.Y) {
             throw 'Relocated native second target failed its independent point oracle'
         }
@@ -679,18 +689,40 @@ try {
         Until 'fresh second click requires a new arm' 1500 { (Follow-PaintCount) -gt $paint }
         Follow-Assert 1 0
         [SemanticOracle]::ShiftTab($form.Handle, $nonce)
+        $script:followKeystrokes++
         Until 'reverse Tab highlights only the relocated control' 1500 { (Get-FocusedButton) -eq 'other' }
         Follow-Assert 1 0
         $beforeSecondWorker = @(Select-String -LiteralPath $readyLog -SimpleMatch 'semantic fixture: worker prepared').Count
         $secondLatency = [Diagnostics.Stopwatch]::StartNew()
-        Follow-Key 0x0d
-        Until 'separate final Enter clicks exactly once and closes the ordinary board' 2500 {
-            $p = [SemanticOracle]::Cursor()
-            $other.ClickCount -eq 1 -and $p.X -eq $newSecond.X -and $p.Y -eq $newSecond.Y -and
-                -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+        try {
+            Follow-Key 0x0d
+            Until 'separate final Enter delivers the relocated button down/up and hides the board' 2500 {
+                Assert-Foreground
+                $other.MouseUpCount -eq 1 -and
+                    -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+            }
+            $secondLatency.Stop()
+            $followWorkflow.Stop()
+            Follow-Assert 1 1
+        } finally {
+            $actual = [SemanticOracle]::Cursor()
+            $secondPointExact = $actual.X -eq $newSecond.X -and $actual.Y -eq $newSecond.Y
+            $secondChildExact = [SemanticOracle]::ExactFixtureChildHit(
+                $form.Handle, $other.Handle, [uint32]$PID, $actual.X, $actual.Y)
+            [ordered]@{
+                exact_reference_point = $secondPointExact
+                exact_child_hit = $secondChildExact
+                pointer_delta_from_integral_reference = @(($actual.X - $newSecond.X), ($actual.Y - $newSecond.Y))
+                first_button_events = @($button.MouseDownCount, $button.MouseUpCount, $button.ClickCount)
+                second_button_events = @($other.MouseDownCount, $other.MouseUpCount, $other.ClickCount)
+                overlay_closed = -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+                verified_first_confirm_to_fresh_painted_board_ms = [Math]::Round($firstLatency.Elapsed.TotalMilliseconds, 3)
+            } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'click-follow-second-point.json')
         }
-        $secondLatency.Stop()
-        Follow-Assert 1 1
+        if (-not $secondPointExact -or -not $secondChildExact) {
+            throw 'Second Follow click did not reach the exact integral UIA point and Win32 child'
+        }
+        $positiveKeystrokes = $script:followKeystrokes
         Until 'worker available for independent foreign-scope negative' 3500 {
             @(Select-String -LiteralPath $readyLog -SimpleMatch 'semantic fixture: worker prepared').Count -gt $beforeSecondWorker
         }
@@ -725,6 +757,9 @@ try {
             first_confirm_to_fresh_painted_board_ms = [Math]::Round($firstLatency.Elapsed.TotalMilliseconds, 3)
             second_confirm_to_exact_click_and_close_ms = [Math]::Round($secondLatency.Elapsed.TotalMilliseconds, 3)
             timing_scope = 'marked OS keyboard input through independent check; includes 20 ms poll cadence'
+            positive_workflow_elapsed_ms = [Math]::Round($followWorkflow.Elapsed.TotalMilliseconds, 3)
+            positive_workflow_keystrokes = $positiveKeystrokes
+            keystroke_scope = 'one key or chord; includes both arming and confirmation gestures'
             first_button_pairs = $button.MouseUpCount
             second_button_pairs = $other.MouseUpCount
         } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'click-follow-result.json')
@@ -1561,13 +1596,25 @@ label = "g"
             $beforeCyrillicField = $field.Text
             $localizedDraftPaint = 'semantic fixture: localized draft painted'
             $beforeCyrillicPaint = @(Select-String -LiteralPath $readyLog -SimpleMatch $localizedDraftPaint).Count
-            [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+            $script:cyrillicKeystrokes = 0
+            function Cyrillic-Key([byte]$vk) {
+                Assert-Foreground
+                [SemanticOracle]::Key($form.Handle, $vk, $nonce)
+                $script:cyrillicKeystrokes++
+            }
+            $cyrillicTargetClicks = $button.ClickCount
+            $cyrillicDecoyClicks = $other.ClickCount
+            $cyrillicDecoyDown = $other.MouseDownCount
+            $cyrillicDecoyUp = $other.MouseUpCount
+            $cyrillicDialogEnter = $form.DialogEnterCount
+            $cyrillicWorkflow = [Diagnostics.Stopwatch]::StartNew()
+            Cyrillic-Key 0x77
             Until 'ordinary Cyrillic-layout hints before F7' 2000 { Has-Label }
-            [SemanticOracle]::Key($form.Handle, 0x76, $nonce)
+            Cyrillic-Key 0x76
             Pump 100
             $cyrillicTypo = -join @($cyrillicWord[0], $cyrillicWord[2], $cyrillicWord[1], $cyrillicWord[3])
             foreach ($letter in $cyrillicTypo.ToCharArray()) {
-                [SemanticOracle]::Key($form.Handle, ([SemanticFixtureHost]::PlainFixtureLetter($letter, $russian)), $nonce)
+                Cyrillic-Key ([SemanticFixtureHost]::PlainFixtureLetter($letter, $russian))
                 Pump 30
             }
             Until 'native Cyrillic draft glyph layer complete' 1500 {
@@ -1626,7 +1673,7 @@ label = "g"
             $cyrillicSwapMarker = 'semantic fixture: query swap offer presented'
             $cyrillicSwapBefore = @(Select-String -LiteralPath $readyLog -SimpleMatch $cyrillicSwapMarker).Count
             $cyrillicLatency = [Diagnostics.Stopwatch]::StartNew()
-            [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
+            Cyrillic-Key 0x0d
             Until 'Cyrillic typo offers a same-alphabet text-only edit' 2000 {
                 @(Select-String -LiteralPath $readyLog -SimpleMatch $cyrillicSwapMarker).Count -eq ($cyrillicSwapBefore + 1) -and
                     @(Select-String -LiteralPath $readyLog -SimpleMatch $localizedDraftPaint).Count -gt ($beforeCyrillicPaint + 4) -and
@@ -1634,7 +1681,7 @@ label = "g"
             }
             $cyrillicLatency.Stop()
             $cyrillicOfferPaint = @(Select-String -LiteralPath $readyLog -SimpleMatch $localizedDraftPaint).Count
-            [SemanticOracle]::Key($form.Handle, 0x09, $nonce)
+            Cyrillic-Key 0x09
             Until 'Tab corrected the Cyrillic draft without a second provider query' 1500 {
                 @(Select-String -LiteralPath $readyLog -SimpleMatch $localizedDraftPaint).Count -gt $cyrillicOfferPaint -and
                     @(Select-String -LiteralPath $readyLog -SimpleMatch $nameMetrics).Count -eq ($beforeCyrillicMetrics + 1) -and
@@ -1645,7 +1692,7 @@ label = "g"
                 $form.ClickCount -ne $nonLatinClickCount -or $field.Text -cne $beforeCyrillicField) {
                 throw 'The corrected Cyrillic draft produced output before a second Enter'
             }
-            [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
+            Cyrillic-Key 0x0d
             Until 'unmodified Cyrillic finds its own name only after separate Enter' 2000 {
                 if (@(Select-String -LiteralPath $readyLog -SimpleMatch $nameMetrics).Count -ne ($beforeCyrillicMetrics + 2)) { return $false }
                 if (-not (Has-Label)) { return $false }
@@ -1653,7 +1700,14 @@ label = "g"
                 try { return ((Test-BadgePanel $image $button) -and -not (Test-BadgePanel $image $other)) }
                 finally { $image.Dispose() }
             }
-            [SemanticOracle]::Key($form.Handle, 0x09, $nonce)
+            if ((Get-FocusedButton) -ne 'neither') { throw 'Corrected query was implicitly selected' }
+            $armPaintBefore = @(Select-String -LiteralPath $readyLog -SimpleMatch 'semantic fixture: labels presented').Count
+            Cyrillic-Key 0x0d
+            Until 'separate Enter arms primary click without selecting the Cyrillic result' 1500 {
+                @(Select-String -LiteralPath $readyLog -SimpleMatch 'semantic fixture: labels presented').Count -eq ($armPaintBefore + 1) -and
+                    (Get-FocusedButton) -eq 'neither'
+            }
+            Cyrillic-Key 0x09
             Until 'Cyrillic name result explicitly highlighted without clicks' 1500 { (Get-FocusedButton) -eq 'target' }
             $still = [SemanticOracle]::Cursor()
             if ($still.X -ne $nonLatinStart.X -or $still.Y -ne $nonLatinStart.Y -or
@@ -1661,10 +1715,42 @@ label = "g"
                 throw 'Cyrillic filtered badge acted before a separate selection'
             }
             Save-Fixture 'parity-alt-layout-cyrillic-search.png'
-            [SemanticOracle]::Key($form.Handle, 0x1b, $nonce)
-            Until 'Cyrillic result close without dispatch' 2000 {
-                -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+            if ($button.MouseDownCount -ne $nonLatinDown -or $button.MouseUpCount -ne $nonLatinUp -or
+                $other.MouseDownCount -ne $cyrillicDecoyDown -or $other.MouseUpCount -ne $cyrillicDecoyUp -or
+                $form.DialogEnterCount -ne $cyrillicDialogEnter) {
+                throw 'Cyrillic arming or highlight delivered premature native input'
             }
+            $workerBeforeCyrillicConfirm = Worker-PreparedCount
+            $cyrillicConfirm = [Diagnostics.Stopwatch]::StartNew()
+            Cyrillic-Key 0x0d
+            Until 'fresh Cyrillic confirmation delivers one native button release' 2000 {
+                Assert-Foreground
+                $button.MouseUpCount -eq ($nonLatinUp + 1) -and
+                    -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+            }
+            $cyrillicConfirm.Stop()
+            $cyrillicWorkflow.Stop()
+            $point = [SemanticOracle]::Cursor()
+            if ($point.X -ne $expectedX -or $point.Y -ne $expectedY -or
+                -not [SemanticOracle]::ExactFixtureChildHit($form.Handle, $button.Handle, [uint32]$PID, $point.X, $point.Y) -or
+                $button.ClickCount -ne ($cyrillicTargetClicks + 1) -or $button.MouseDownCount -ne ($nonLatinDown + 1) -or
+                $other.ClickCount -ne $cyrillicDecoyClicks -or $form.ClickCount -ne ($nonLatinClickCount + 1) -or
+                $other.MouseDownCount -ne $cyrillicDecoyDown -or $other.MouseUpCount -ne $cyrillicDecoyUp -or
+                $field.Text -cne $beforeCyrillicField -or $form.DialogEnterCount -ne $cyrillicDialogEnter) {
+                throw 'Cyrillic typo confirmation failed the exact native point/button/input receipt'
+            }
+            [ordered]@{
+                source = $env:GITHUB_SHA
+                exact_child_primary_click = $true
+                no_preconfirmation_pointer_or_button_output = $true
+                no_latin_decoy_input = $true
+                quiet_independent_point = $true
+                workflow_keystrokes = $script:cyrillicKeystrokes
+                first_submit_to_swap_offer_ms = [Math]::Round($cyrillicLatency.Elapsed.TotalMilliseconds, 3)
+                confirm_to_exact_click_and_close_ms = [Math]::Round($cyrillicConfirm.Elapsed.TotalMilliseconds, 3)
+                workflow_elapsed_ms = [Math]::Round($cyrillicWorkflow.Elapsed.TotalMilliseconds, 3)
+                timing_scope = 'fixture inputs and visual checkpoints; includes deliberate waits, screenshot and poll work'
+            } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'parity-cyrillic-confirmed-click.json')
         } finally {
             $button.SetName($targetText)
             $other.SetName($cyrillicDecoy)
@@ -1689,6 +1775,9 @@ label = "g"
         }
         Pump 100
         $quietRankedPoints = @(Get-QuietRankedPoints $paging)
+        Until 'worker prepared before independent dense-search activation' 3500 {
+            (Worker-PreparedCount) -gt $workerBeforeCyrillicConfirm
+        }
         [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
         Until 'all 14 new WinForms controls have physical labels' 2500 {
             (Get-RankedSearchPaint $paging).visible.Count -eq 14
@@ -1831,6 +1920,8 @@ label = "g"
             no_latin_layout_tab_and_separate_enter_moved_to_exact_point_without_click = $true
             direct_cyrillic_search_matched_only_real_name_after_explicit_submit = $true
             direct_cyrillic_input_and_result_highlight_never_dispatched = $true
+            separate_cyrillic_confirm_clicked_exactly_once = $true
+            cyrillic_typo_workflow_keystrokes = $script:cyrillicKeystrokes
             direct_cyrillic_draft_painted_bounded_native_glyphs = $true
             cyrillic_swap_was_text_only_until_separate_submit = $true
             cyrillic_first_submit_to_swap_offer_ms = [Math]::Round($cyrillicLatency.Elapsed.TotalMilliseconds, 3)
@@ -1870,9 +1961,28 @@ label = "g"
     }
     Assert-Cursor $start.X $start.Y
 
+    $traceDir = Split-Path $readyLog -Parent
+    $coldMarker = Join-Path $traceDir 'discover-benchmark.enabled'
     $activation = [Diagnostics.Stopwatch]::StartNew()
-    [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
-    Until 'visible actual a badge' 2000 { Has-Label }
+    try {
+        [IO.File]::WriteAllText($coldMarker, '')
+        $activation.Restart()
+        [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+        Until 'visible actual a badge' 2000 { Has-Label }
+        $activation.Stop()
+    } finally {
+        Remove-Item -LiteralPath $coldMarker -Force -ErrorAction SilentlyContinue
+        try {
+            $coldDaemonPath = Join-Path $traceDir 'discover-daemon.v1'
+            $coldProviderPath = Join-Path $traceDir 'discover-provider.v1'
+            $coldTrace = Get-SemanticDiscoverTrace @(Read-SemanticDiscoverRows $coldDaemonPath) `
+                @(Read-SemanticDiscoverRows $coldProviderPath) 0
+            $coldTrace | ConvertTo-Json -Depth 7 |
+                Set-Content -LiteralPath (Join-Path $Evidence 'first-cold-discover.json')
+            # Keep the existing later 50-control benchmark correlation isolated.
+            Remove-Item -LiteralPath $coldDaemonPath, $coldProviderPath -Force -ErrorAction SilentlyContinue
+        } catch { Write-Warning 'Cold Discover trace unavailable; primary oracle unchanged' }
+    }
     $visibleMs = $activation.ElapsedMilliseconds
     Assert-Cursor $start.X $start.Y
     $image = Capture-Fixture
