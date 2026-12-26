@@ -146,8 +146,18 @@ jobs:
         run: |
           & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-edge-interaction.ps1" -Executable "$env:GITHUB_WORKSPACE\target\debug\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence"
 
+      # On the two owner drafts only, collect independent production
+      # evidence after a different fixture failed. The failed job/merge
+      # gate is unchanged; no artifact or release is published here.
       - name: Windows semantic build without fixture input
-        if: ${{ !cancelled() && steps.semantic_cli_check.outcome == 'success' && steps.semantic_platform_check.outcome == 'success' && (success() || (github.repository == 'smresponsibilities/clickless' && github.event_name == 'pull_request' && github.event.pull_request.number == 22 && github.event.pull_request.draft == true && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'feat/semantic-homerow-parity')) }}
+        if: >-
+          ${{ !cancelled() && steps.semantic_cli_check.outcome == 'success' &&
+              steps.semantic_platform_check.outcome == 'success' &&
+              (success() || (github.repository == 'smresponsibilities/clickless' &&
+              github.event_name == 'pull_request' && github.event.pull_request.draft == true &&
+              github.event.pull_request.head.repo.full_name == github.repository &&
+              ((github.event.pull_request.number == 22 && github.event.pull_request.head.ref == 'feat/semantic-homerow-parity') ||
+               (github.event.pull_request.number == 43 && github.event.pull_request.head.ref == 'feat/semantic-word-navigation')))) }}
         run: |
           cargo test -p clickless --no-default-features --features semantic-hints --locked --test semantic_worker packaged_gui_worker_authenticates_and_replies_twice
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -155,7 +165,14 @@ jobs:
         shell: pwsh
 
       - name: Stage and launch production semantic binaries
-        if: ${{ !cancelled() && steps.semantic_cli_check.outcome == 'success' && steps.semantic_platform_check.outcome == 'success' && (success() || (github.repository == 'smresponsibilities/clickless' && github.event_name == 'pull_request' && github.event.pull_request.number == 22 && github.event.pull_request.draft == true && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'feat/semantic-homerow-parity')) }}
+        if: >-
+          ${{ !cancelled() && steps.semantic_cli_check.outcome == 'success' &&
+              steps.semantic_platform_check.outcome == 'success' &&
+              (success() || (github.repository == 'smresponsibilities/clickless' &&
+              github.event_name == 'pull_request' && github.event.pull_request.draft == true &&
+              github.event.pull_request.head.repo.full_name == github.repository &&
+              ((github.event.pull_request.number == 22 && github.event.pull_request.head.ref == 'feat/semantic-homerow-parity') ||
+               (github.event.pull_request.number == 43 && github.event.pull_request.head.ref == 'feat/semantic-word-navigation')))) }}
         shell: powershell
         run: |
           cargo build -p clickless --no-default-features --features semantic-hints --bins --locked

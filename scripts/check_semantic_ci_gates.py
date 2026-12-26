@@ -72,6 +72,37 @@ PARITY_STEPS = [
     "Independent WPF nested-scroll native fixture",
 ]
 
+# The diagnostic escape is intentionally narrower than a release gate.
+# These isolated binaries produce evidence only; any native step failure
+# still leaves preflight-semantic failed for certification.
+PRODUCTION_DIAGNOSTIC_STEPS = (
+    "Windows semantic build without fixture input",
+    "Stage and launch production semantic binaries",
+)
+PRODUCTION_DIAGNOSTIC_SCOPE = """
+!cancelled() && steps.semantic_cli_check.outcome == 'success' &&
+steps.semantic_platform_check.outcome == 'success' &&
+(success() || (github.repository == 'smresponsibilities/clickless' &&
+github.event_name == 'pull_request' && github.event.pull_request.draft == true &&
+github.event.pull_request.head.repo.full_name == github.repository &&
+((github.event.pull_request.number == 22 && github.event.pull_request.head.ref == 'feat/semantic-homerow-parity') ||
+ (github.event.pull_request.number == 43 && github.event.pull_request.head.ref == 'feat/semantic-word-navigation'))))
+"""
+
+
+def production_diagnostic_errors(source: str) -> list[str]:
+    errors = []
+    expected = "".join(PRODUCTION_DIAGNOSTIC_SCOPE.split())
+    for name in PRODUCTION_DIAGNOSTIC_STEPS:
+        match = re.search(
+            rf"(?ms)^      - name: {re.escape(name)}\n(.*?)(?=^      - |\Z)", source
+        )
+        condition = re.search(r"(?s)\$\{\{(.+?)}}", match[1]) if match else None
+        if not condition or "".join(condition[1].split()) != expected:
+            errors.append(f"unsafe or unavailable production diagnostic scope: {name!r}")
+    return errors
+
+
 def gate_errors(source: str, tier: str) -> list[str]:
     matches = list(re.finditer(r"(?m)^  ([a-z][\w-]+):\s*$", source))
     jobs = {
@@ -104,6 +135,7 @@ def gate_errors(source: str, tier: str) -> list[str]:
     if "needs:" not in jobs.get("certify-semantic-gates", ""):
         errors.append("missing certification dependency")
     if tier == "parity":
+        errors.extend(production_diagnostic_errors(preflight))
         for gate in ("-ParityOnly", "native_nested_scroll_changes_only_selected_region", "--ignored"):
             if gate not in preflight:
                 errors.append(f"missing parity execution: {gate}")
@@ -346,6 +378,16 @@ def main() -> None:
                                      "      - name: Removed WPF gate", 1)
             if not gate_errors(removed, args.tier):
                 raise ValueError("negative fixture failed to catch removed parity gate")
+            for old, new in (
+                ("github.event.pull_request.draft == true", "true"),
+                ("github.event.pull_request.number == 43", "true"),
+                ("github.event.pull_request.head.repo.full_name == github.repository", "true"),
+                ("steps.semantic_cli_check.outcome == 'success'", "true"),
+            ):
+                mutated = source.replace(old, new, 1)
+                if not production_diagnostic_errors(mutated):
+                    raise ValueError(f"negative control failed to catch widened diagnostics: {old}")
+
     print(f"Semantic {args.tier} workflow gate inventory and self-tests passed")
 
 if __name__ == "__main__":

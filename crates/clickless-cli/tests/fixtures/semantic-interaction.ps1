@@ -340,8 +340,12 @@ $points = foreach ($hwnd in $handles) {
         $element.Current.NativeWindowHandle -ne $hwnd -or -not $element.TryGetClickablePoint([ref]$point)) {
         throw 'Quiet ranked fixture point did not match its native button'
     }
-    [pscustomobject]@{ x = [int][Math]::Round($point.X, [MidpointRounding]::AwayFromZero)
-                      y = [int][Math]::Round($point.Y, [MidpointRounding]::AwayFromZero) }
+    # Compare the native POINT against an actually integral managed
+    # witness. Do not round a one-half-pixel provider choice in the oracle.
+    if ($point.X -ne [Math]::Truncate($point.X) -or $point.Y -ne [Math]::Truncate($point.Y)) {
+        throw 'Quiet ranked provider returned a fractional physical point'
+    }
+    [pscustomobject]@{ x = [int]$point.X; y = [int]$point.Y }
 }
 $points | ConvertTo-Json | Set-Content -LiteralPath $Result -Encoding UTF8
 '@ | Set-Content -LiteralPath $queryFile -Encoding UTF8
@@ -1492,7 +1496,10 @@ label = "g"
         $paging = @()
         for ($idx = 0; $idx -lt 14; $idx++) {
             $control = $form.AddButton(("Paging {0:00}" -f $idx))
-            $control.SetBounds((14 + 145 * ($idx % 4)), (14 + 54 * [Math]::Floor($idx / 4)), 125, 42)
+            # A button of odd width gives the managed UIA oracle a
+            # half-pixel center, but native UIA delivers an integer POINT.
+            # Use an even-sized fixture so exact comparison needs no tolerance.
+            $control.SetBounds((14 + 145 * ($idx % 4)), (14 + 54 * [Math]::Floor($idx / 4)), 126, 42)
             $paging += $control
         }
         Pump 100
@@ -1571,7 +1578,7 @@ label = "g"
         }
         $pageDestination = $quietRankedPoints[$lastPage[0]]
         # Do not ask UIA for a new expected point through the painted badge.
-        # On a 125x42 button its center falls inside the 64x36 overlay cell.
+        # The small ranked button's center falls inside the 64x36 overlay cell.
         # The dispatch itself hides the overlay before verifying the point.
         $mouseBeforePageEnter = @($script:pagedFocus.MouseDownCount, $script:pagedFocus.MouseUpCount,
             $script:pagedFocus.RightDownCount, $script:pagedFocus.RightUpCount,
@@ -1592,6 +1599,7 @@ label = "g"
                 $script:pagedFocus.MiddleDownCount, $script:pagedFocus.MiddleUpCount) -join ','
             [ordered]@{
                 quiet_reference_count = $quietRankedPoints.Count
+                independent_points_integral = $true
                 exact_reference_match = ($actualRankedPoint.X -eq $pageDestination.X -and $actualRankedPoint.Y -eq $pageDestination.Y)
                 exact_child_hit = [SemanticOracle]::ExactFixtureChildHit($form.Handle,$script:pagedFocus.Handle,[uint32]$PID,$actualRankedPoint.X,$actualRankedPoint.Y)
                 stayed_at_prior_point = ($actualRankedPoint.X -eq $pageStartPoint.X -and $actualRankedPoint.Y -eq $pageStartPoint.Y)
