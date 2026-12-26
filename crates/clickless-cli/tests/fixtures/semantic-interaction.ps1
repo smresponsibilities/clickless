@@ -1255,6 +1255,9 @@ label = "g"
             if ($french -eq $originalLayout) { throw 'French controls must run against a different starting layout' }
             $form.SetFixtureLayout($french)
             $deadKey = [SemanticFixtureHost]::FixtureDeadKey($french)
+            # Hold only the visual retirement briefly if the native layout
+            # notification beats the key. Hook input and action guards stay real.
+            [IO.File]::WriteAllText($faultFile, 'hold-layout-retirement')
             [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
             Until 'French layout admits visible hints with Latin key evidence' 2000 { Has-Label }
             [SemanticOracle]::Key($form.Handle, 0x76, $nonce)
@@ -1290,6 +1293,7 @@ label = "g"
                 $field.MouseDownCount) -join ','
             $marker = '^semantic fixture: stale layout confirmation discarded$'
             $discardedBefore = @(Select-String -LiteralPath $readyLog -Pattern $marker).Count
+            if (Test-Path -LiteralPath $faultFile) { throw 'Layout race fixture barrier was not armed' }
             $form.SwitchFixtureLayoutAndConfirm($french, $originalLayout, $nonce)
             Pump 180
             Assert-Foreground
@@ -1301,6 +1305,7 @@ label = "g"
                 $field.MouseDownCount) -join ','
             $layoutReceipt = [ordered]@{
                 restored_layout_observed = $form.KeyboardLayout -eq $originalLayout
+                visual_retirement_barrier_armed = $true
                 overlay_closed = $overlayClosed
                 stale_confirm_discarded = (@(Select-String -LiteralPath $readyLog -Pattern $marker).Count -eq ($discardedBefore + 1))
                 pointer_unchanged = ($observed.X -eq $fixturePointer.X -and $observed.Y -eq $fixturePointer.Y)
@@ -1327,6 +1332,17 @@ label = "g"
         Until 'previous layout session fully closed' 3500 {
             -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
         }
+        $ordinaryDown = $form.F12DownCount
+        $ordinaryUp = $form.F12UpCount
+        $ordinaryClicks = $form.ClickCount
+        [SemanticOracle]::Key($form.Handle, 0x7b, $nonce)
+        Until 'normal keyboard pair reaches the app after layout retirement' 1200 {
+            $form.F12DownCount -eq ($ordinaryDown + 1) -and
+                $form.F12UpCount -eq ($ordinaryUp + 1)
+        }
+        if ($form.ClickCount -ne $ordinaryClicks) { throw 'A normal key after layout retirement clicked' }
+        $layoutReceipt['ordinary_keyboard_restored_after_close'] = $true
+        $layoutReceipt | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'stale-layout-confirmation-result.json')
         # Real layout without the unmodified Latin label map. Use the
         # fixture's own foreground thread on this disposable desktop only.
         $nonLatinStart = [SemanticOracle]::Cursor()

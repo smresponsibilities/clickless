@@ -114,12 +114,29 @@ jobs:
         run: |
           cargo build -p clickless --no-default-features --features semantic-hints,test-fixture-target --locked
           if ($LASTEXITCODE -ne 0) { throw 'Semantic fixture build failed' }
+          # A later production Cargo build uses a different feature set
+          # and can overwrite target/debug/clickless.exe in place.
+          $sourceDir = "$env:GITHUB_WORKSPACE\target\debug"
+          $dir = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\semantic-fixture-bin" -ErrorAction Stop
+          $hashes = @{}
+          # The ranked WinForms fixture also invokes its colocated CLI.
+          foreach ($name in @('clickless.exe','clicklessctl.exe')) {
+            $source = Join-Path $sourceDir $name
+            $fixture = Join-Path $dir.FullName $name
+            $hashes[$name] = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant()
+            Copy-Item -LiteralPath $source -Destination $fixture -ErrorAction Stop
+            if ((Get-FileHash -LiteralPath $fixture -Algorithm SHA256).Hash.ToLowerInvariant() -cne $hashes[$name]) {
+              throw 'Staged semantic fixture bytes do not match the fixture build'
+            }
+          }
+          $sha = $hashes['clickless.exe']
+          [IO.File]::AppendAllText($env:GITHUB_OUTPUT, "sha256=$sha`n", [Text.UTF8Encoding]::new($false))
 
       - name: Windows semantic hook interaction oracle
         if: ${{ !cancelled() && steps.semantic_fixture_build.outcome == 'success' }}
         shell: powershell
         run: |
-          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-interaction.ps1" -Executable "$env:GITHUB_WORKSPACE\target\debug\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence"
+          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-interaction.ps1" -Executable "$env:RUNNER_TEMP\semantic-fixture-bin\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence"
 
       - name: Native hung-provider containment and recovery
         if: ${{ !cancelled() && steps.semantic_fixture_build.outcome == 'success' }}
@@ -129,7 +146,7 @@ jobs:
         if: ${{ !cancelled() && steps.semantic_fixture_build.outcome == 'success' }}
         shell: powershell
         run: |
-          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-interaction.ps1" -Executable "$env:GITHUB_WORKSPACE\target\debug\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence" -ParityOnly
+          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-interaction.ps1" -Executable "$env:RUNNER_TEMP\semantic-fixture-bin\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence" -ParityOnly
 
       - name: Independent WPF nested-scroll native fixture
         if: ${{ !cancelled() && steps.semantic_fixture_build.outcome == 'success' }}
@@ -137,14 +154,14 @@ jobs:
         run: |
           cargo test -p clickless --no-default-features --features semantic-hints,test-fixture-target --locked --test semantic_worker native_nested_scroll_changes_only_selected_region -- --exact --ignored --show-output
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          powershell.exe -NoProfile -STA -File "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-scroll-chain.ps1" -Executable "$env:GITHUB_WORKSPACE\target\debug\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence"
+          powershell.exe -NoProfile -STA -File "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-scroll-chain.ps1" -Executable "$env:RUNNER_TEMP\semantic-fixture-bin\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Edge semantic hook interaction oracle
         if: ${{ !cancelled() && steps.semantic_fixture_build.outcome == 'success' }}
         shell: powershell
         run: |
-          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-edge-interaction.ps1" -Executable "$env:GITHUB_WORKSPACE\target\debug\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence"
+          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-edge-interaction.ps1" -Executable "$env:RUNNER_TEMP\semantic-fixture-bin\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence"
 
       # On the two owner drafts only, collect independent production
       # evidence after a different fixture failed. The failed job/merge
@@ -188,8 +205,13 @@ jobs:
               github.event.pull_request.head.repo.full_name == github.repository &&
               github.event.pull_request.head.ref == 'feat/semantic-word-navigation' }}
         shell: powershell
+        env:
+          CLICKLESS_FIXTURE_SHA256: ${{ steps.semantic_fixture_build.outputs.sha256 }}
         run: |
-          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-alias-interaction.ps1" -Executable "$env:GITHUB_WORKSPACE\target\debug\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence" -ExpectedSha "$env:GITHUB_SHA"
+          $binary = "$env:RUNNER_TEMP\semantic-fixture-bin\clickless.exe"
+          $sha256 = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($sha256 -cne $env:CLICKLESS_FIXTURE_SHA256) { throw 'Wrong native binary for packaged alias proof' }
+          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-alias-interaction.ps1" -Executable $binary -Evidence "$env:RUNNER_TEMP\semantic-evidence" -ExpectedSha "$env:GITHUB_SHA"
 
       - name: Observe genuine Windows mixed-DPI topology
         if: >-
@@ -200,10 +222,13 @@ jobs:
               github.event.pull_request.head.repo.full_name == github.repository &&
               github.event.pull_request.head.ref == 'feat/semantic-word-navigation' }}
         shell: powershell
+        env:
+          CLICKLESS_FIXTURE_SHA256: ${{ steps.semantic_fixture_build.outputs.sha256 }}
         run: |
-          $binary = "$env:GITHUB_WORKSPACE\target\debug\clickless.exe"
+          $binary = "$env:RUNNER_TEMP\semantic-fixture-bin\clickless.exe"
           $sha256 = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
-          $path = "$env:RUNNER_TEMP\semantic-evidence"
+          if ($sha256 -cne $env:CLICKLESS_FIXTURE_SHA256) { throw 'Wrong native binary for mixed-DPI proof' }
+          $path = "$env:RUNNER_TEMP\semantic-evidence\mixed-dpi"
           & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-interaction.ps1" -Executable $binary -Evidence $path -MixedDpiOnly -ExpectedSha "$env:GITHUB_SHA"
           python scripts/check_semantic_mixed_dpi.py "$path\mixed-dpi-result.json" --expected-sha "$env:GITHUB_SHA" --expected-binary $sha256 --allow-observed-prerequisite-absence
           if ($LASTEXITCODE -ne 0) { throw 'Invalid native mixed-DPI receipt' }

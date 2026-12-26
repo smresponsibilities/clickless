@@ -691,12 +691,13 @@ impl ReplyBoundary {
 }
 
 // Fault controls exist only in the separately compiled, scoped fixture.
-// They delay daemon reply acceptance, never bypass the real provider.
+// They delay a daemon observation, never grant an action or bypass a provider.
 #[cfg(feature = "test-fixture-target")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FixtureFault {
     HoldDiscovery,
     HoldVerification,
+    HoldLayoutRetirement,
     HideFailure,
 }
 
@@ -715,6 +716,7 @@ fn take_fixture_fault() -> Result<Option<FixtureFault>, String> {
     match raw.trim() {
         "hold-discovery" => Ok(Some(FixtureFault::HoldDiscovery)),
         "hold-verification" => Ok(Some(FixtureFault::HoldVerification)),
+        "hold-layout-retirement" => Ok(Some(FixtureFault::HoldLayoutRetirement)),
         "hide-failure" => Ok(Some(FixtureFault::HideFailure)),
         _ => Err("Unknown fixture fault".into()),
     }
@@ -2572,6 +2574,25 @@ impl Runtime {
             }
             if session.search_until.is_some_and(|until| now >= until) {
                 return Err("Semantic search deadline expired".into());
+            }
+            #[cfg(feature = "test-fixture-target")]
+            if session.fixture_fault == Some(FixtureFault::HoldLayoutRetirement)
+                && self.capture.ready
+                && self.capture.result_focused
+                && session.verify_until.is_none()
+                && session.saved_until.is_none()
+                && session.search_until.is_none()
+                && session.last_check.elapsed() < Duration::from_millis(600)
+                && !session.local.input_layout_current()
+            {
+                // Hold only the painted board, not authority. This makes
+                // the fixture's actual layout-change/key ordering deterministic
+                // even if the periodic check wins the race with SendInput.
+                // The above cancellation path wins, then this returns
+                // before receiving a reply or processing any intent.
+                self.watch
+                    .still_current_except_layout_for_fixture(&session.local)?;
+                return Ok(());
             }
             if session.last_check.elapsed() >= Duration::from_millis(100) {
                 if session.verify_until.is_some() && session.selected_action == Some(Action::Focus)

@@ -103,6 +103,35 @@ def production_diagnostic_errors(source: str) -> list[str]:
     return errors
 
 
+def fixture_isolation_errors(source: str) -> list[str]:
+    steps = dict(re.findall(r"(?ms)^      - name: ([^\n]+)\n(.*?)(?=^      - |\Z)", source))
+    staged = r"$env:RUNNER_TEMP\semantic-fixture-bin\clickless.exe"
+    fixture_build = steps.get("Build Windows semantic fixture binary", "")
+    errors = []
+    if not all(x in fixture_build for x in (
+        "semantic-fixture-bin", "Copy-Item", "Get-FileHash", "sha256=$sha", "$env:GITHUB_OUTPUT",
+    )):
+        errors.append("missing independently hashed Windows fixture executable")
+    for name in (
+        "Windows semantic hook interaction oracle",
+        "Independent search-to-click native fixture",
+        "Independent WPF nested-scroll native fixture",
+        "Edge semantic hook interaction oracle",
+        "Packaged Windows saved-label relaunch and edit",
+        "Observe genuine Windows mixed-DPI topology",
+    ):
+        body = steps.get(name, "")
+        if staged not in body or r"$env:GITHUB_WORKSPACE\target\debug\clickless.exe" in body:
+            errors.append(f"Windows oracle can launch mutable Cargo output: {name!r}")
+        if name in (
+            "Packaged Windows saved-label relaunch and edit",
+            "Observe genuine Windows mixed-DPI topology",
+        ) and ("steps.semantic_fixture_build.outputs.sha256" not in body
+               or "$sha256 -cne $env:CLICKLESS_FIXTURE_SHA256" not in body):
+            errors.append(f"missing audited Windows fixture identity: {name!r}")
+    return errors
+
+
 def gate_errors(source: str, tier: str) -> list[str]:
     matches = list(re.finditer(r"(?m)^  ([a-z][\w-]+):\s*$", source))
     jobs = {
@@ -136,6 +165,7 @@ def gate_errors(source: str, tier: str) -> list[str]:
         errors.append("missing certification dependency")
     if tier == "parity":
         errors.extend(production_diagnostic_errors(preflight))
+        errors.extend(fixture_isolation_errors(preflight))
         for gate in ("-ParityOnly", "native_nested_scroll_changes_only_selected_region", "--ignored"):
             if gate not in preflight:
                 errors.append(f"missing parity execution: {gate}")
@@ -387,6 +417,14 @@ def main() -> None:
                 mutated = source.replace(old, new, 1)
                 if not production_diagnostic_errors(mutated):
                     raise ValueError(f"negative control failed to catch widened diagnostics: {old}")
+            mutable = source.replace(
+                r"$env:RUNNER_TEMP\semantic-fixture-bin\clickless.exe",
+                r"$env:GITHUB_WORKSPACE\target\debug\clickless.exe",
+                1,
+            )
+            unhashed = source.replace("$sha256 -cne $env:CLICKLESS_FIXTURE_SHA256", "$false", 1)
+            if not fixture_isolation_errors(mutable) or not fixture_isolation_errors(unhashed):
+                raise ValueError("negative control failed to catch reused or unaudited fixture")
 
     print(f"Semantic {args.tier} workflow gate inventory and self-tests passed")
 

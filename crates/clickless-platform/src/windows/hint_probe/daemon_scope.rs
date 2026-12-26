@@ -124,6 +124,25 @@ impl DaemonWatch {
         Ok(())
     }
 
+    /// Fixture-only visual barrier. Every native field except the changed
+    /// layout is still checked. The caller may not handle an intent or a
+    /// worker response while the barrier is active.
+    #[cfg(feature = "test-fixture-target")]
+    pub fn still_current_except_layout_for_fixture(
+        &self,
+        expected: &DaemonScope,
+    ) -> Result<(), String> {
+        let mut current = self.capture()?;
+        if current.keyboard_layout == expected.keyboard_layout {
+            return Err("Fixture performed no keyboard layout change".into());
+        }
+        current.keyboard_layout = expected.keyboard_layout;
+        if &current != expected {
+            return Err("Daemon scope changed".into());
+        }
+        Ok(())
+    }
+
     /// Just a terminal Focus receipt. Discovery, pre-dispatch, and all
     /// mouse/scroll actions still require exact raw revision equality.
     pub fn still_current_after_focus(&self, expected: &DaemonScope) -> Result<(), String> {
