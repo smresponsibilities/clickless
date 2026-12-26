@@ -11,8 +11,9 @@ use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GetMessageW, GetWindowThreadProcessId, MSG,
-    PM_NOREMOVE, PeekMessageW, PostThreadMessageW, WINEVENT_OUTOFCONTEXT, WM_QUIT,
+    DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GA_ROOT, GetAncestor, GetMessageW,
+    GetWindowThreadProcessId, IsWindowVisible, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
+    WINEVENT_OUTOFCONTEXT, WM_QUIT,
 };
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -59,6 +60,19 @@ unsafe extern "system" fn changed(
         object,
         child,
     });
+}
+
+pub(super) fn owned_focus_hit(root: HWND, hit: HWND, owner: Owner) -> bool {
+    let mut pid = 0;
+    !root.is_null()
+        && !hit.is_null()
+        && hit != root
+        && unsafe {
+            IsWindowVisible(hit) != 0
+                && GetAncestor(hit, GA_ROOT) == root
+                && GetWindowThreadProcessId(hit, &mut pid) == owner.thread
+                && pid == owner.pid
+        }
 }
 
 pub(super) struct Watch {
@@ -150,6 +164,21 @@ impl Watch {
             return Ok(Continuity::InvalidInterval);
         }
         Ok(journal.continuity(start, end, hwnd, owner, selected_hit))
+    }
+    pub(super) fn terminal_focus_history(
+        &self,
+        root: usize,
+        hit: usize,
+        owner: Owner,
+        start: u64,
+        end: u64,
+        require_hit: bool,
+    ) -> Result<bool, String> {
+        let journal = JOURNAL
+            .lock()
+            .map_err(|_| "Foreground revision unavailable")?;
+        Ok(self.revision()? == end
+            && journal.terminal_focus_history(start, end, root, hit, owner, require_hit))
     }
 }
 

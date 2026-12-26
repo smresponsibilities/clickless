@@ -1,6 +1,7 @@
 //! Fixed allowlist of text-free provider failure codes. Never forward arbitrary errors.
 use super::super::focus_scope::{
     AFTER_MISSING, AFTER_REVISION, AFTER_WINDOW, BEFORE_MISSING, BEFORE_REVISION, BEFORE_WINDOW,
+    TERMINAL_DELIVERED,
 };
 const REASONS: &[&str] = &[
     "AccessDenied",
@@ -271,13 +272,14 @@ const SEARCH_POLICY_UNAVAILABLE: [u8; 2] = [255, 3];
 // Keep established single-byte failure codes stable. Focus scope has
 // its own contiguous subtypes in the existing extended-code space.
 const FIRST_FOCUS_SUBTYPE: u8 = 5;
-const FOCUS_SCOPES: [&str; 6] = [
+const FOCUS_SCOPES: [&str; 7] = [
     BEFORE_MISSING,
     BEFORE_WINDOW,
     BEFORE_REVISION,
     AFTER_MISSING,
     AFTER_WINDOW,
     AFTER_REVISION,
+    TERMINAL_DELIVERED,
 ];
 
 // Code zero is the unknown failure; 255 has no standalone meaning. Prevent wraparound
@@ -348,7 +350,8 @@ mod tests {
             assert_eq!(encode(reason), wire);
             assert_eq!(decode(&wire), reason);
         }
-        assert_eq!(decode(&[255, 11]), "Invalid worker failure payload");
+        assert_eq!(decode(&[255, 12]), "Invalid worker failure payload");
+        assert_eq!(encode(TERMINAL_DELIVERED), [255, 11]);
         assert_eq!(encode("Native focus before dispatch: HWND 4711"), [0]);
     }
 }

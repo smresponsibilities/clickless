@@ -769,6 +769,8 @@ struct Session {
     action: Action,
     // Frozen at selection, never inferred from a late worker reply.
     selected_action: Option<Action>,
+    // Daemon's independently verified native hit; terminal Focus only.
+    focus_native_hit: Option<usize>,
     click_positioned: bool,
     query: Option<QueryDraft>,
     unicode_entry: Option<UnicodeEntry>,
@@ -1259,6 +1261,7 @@ impl Runtime {
             verify_until: None,
             action: Action::Move,
             selected_action: None,
+            focus_native_hit: None,
             click_positioned: false,
             query: None,
             unicode_entry: None,
@@ -1900,7 +1903,7 @@ impl Runtime {
                             // An action runs in a worker only after the
                             // independent daemon-side hit check, with the
                             // overlay hidden and this exact label frozen.
-                            self.watch.checked_point(&session.local, token)?;
+                            let hit = self.watch.checked_focus_hit(&session.local, token)?;
                             if Instant::now() >= until
                                 || !self.capture.active
                                 || self.capture.cancelled
@@ -1908,6 +1911,7 @@ impl Runtime {
                             {
                                 return Err("Semantic focus interrupted before dispatch".into());
                             }
+                            session.focus_native_hit = Some(hit);
                             Command::Focus(verify)
                         }
                     }
@@ -2277,12 +2281,32 @@ impl Runtime {
                 {
                     return Err("Unexpected native focus receipt".into());
                 }
-                let observed = result?;
                 let scope = session.scope.ok_or("Semantic scope missing")?;
                 let requested = self
                     .controller
                     .selection()
                     .ok_or("Selection token missing")?;
+                let native_hit = session
+                    .focus_native_hit
+                    .take()
+                    .ok_or("Focus hit witness missing")?;
+                let observed = match result {
+                    Err(reason) if reason == super::hint_probe::FOCUS_TERMINAL_DELIVERED => {
+                        self.watch
+                            .still_current_after_terminal_focus(&session.local, native_hit)?;
+                        // A separate terminal outcome, not take_verified:
+                        // old scope remains invalid and can grant no output.
+                        self.stop();
+                        #[cfg(feature = "test-fixture-target")]
+                        if self.fixture_input.is_some() {
+                            crate::gui_error::log_event(
+                                "semantic fixture: terminal native-child focus delivery observed",
+                            );
+                        }
+                        return Ok(());
+                    }
+                    other => other?,
+                };
                 self.watch.still_current_after_focus(&session.local)?;
                 self.controller
                     .take_verified(requested, scope, millis(clock), Some(observed))
@@ -2456,7 +2480,15 @@ impl Runtime {
                     // No subsequent action can use the session while the
                     // already-enqueued strict worker operation is pending.
                     // Readback still independently validates this interval.
-                    self.watch.still_current_after_focus(&session.local)?;
+                    if let Err(error) = self.watch.still_current_after_focus(&session.local) {
+                        let Some(native_hit) = session.focus_native_hit else {
+                            return Err(error);
+                        };
+                        // Keep only a closing transaction pending here.
+                        // This cannot reopen input or rebase the selection.
+                        self.watch
+                            .still_current_after_terminal_focus(&session.local, native_hit)?;
+                    }
                 } else {
                     self.watch.still_current(&session.local)?;
                 }

@@ -156,6 +156,48 @@ impl Journal {
             Continuity::ExactWindow
         }
     }
+    /// This is not unchanged focus scope. It attests that an already
+    /// authorized action reached its exact native child without any other
+    /// event, solely to report terminal delivery and discard the session.
+    pub(super) fn terminal_focus_history(
+        &self,
+        start: u64,
+        end: u64,
+        root: usize,
+        hit: usize,
+        owner: Owner,
+        require_hit: bool,
+    ) -> bool {
+        if root == 0
+            || hit == 0
+            || root == hit
+            || !owner.known()
+            || start == 0
+            || end == u64::MAX
+            || !end
+                .checked_sub(start)
+                .is_some_and(|span| span <= LIMIT as u64)
+        {
+            return false;
+        }
+        let mut saw_hit = false;
+        for revision in (start + 1)..=end {
+            let Some(event) =
+                self.events[revision as usize % LIMIT].filter(|event| event.revision == revision)
+            else {
+                return false;
+            };
+            if event.owner != owner
+                || event.object != WINDOW_OBJECT
+                || event.child != SELF_CHILD
+                || (event.hwnd != root && event.hwnd != hit)
+            {
+                return false;
+            }
+            saw_hit |= event.hwnd == hit;
+        }
+        saw_hit || !require_hit
+    }
 }
 
 #[cfg(test)]
@@ -341,6 +383,58 @@ mod tests {
             let evidence = journal.continuity(1, 2, 10, EXPECTED, Some(30));
             assert_eq!(evidence, class);
             assert!(!evidence.preserved());
+        }
+    }
+
+    #[test]
+    fn exact_native_hit_is_terminal_evidence_never_unchanged_authority() {
+        let mut journal = Journal::new();
+        journal.record(event(2, 10));
+        journal.record(event(3, 30));
+        journal.record(event(4, 10));
+        assert!(journal.terminal_focus_history(1, 4, 10, 30, EXPECTED, true));
+        assert!(!journal.continuity(1, 4, 10, EXPECTED, Some(30)).preserved());
+        assert!(!journal.terminal_focus_history(1, 2, 10, 30, EXPECTED, true));
+        assert!(journal.terminal_focus_history(1, 2, 10, 30, EXPECTED, false));
+        assert!(!journal.terminal_focus_history(1, 4, 10, 31, EXPECTED, false));
+        assert!(!journal.terminal_focus_history(1, 4, 10, 10, EXPECTED, false));
+        assert!(!journal.terminal_focus_history(1, 5, 10, 30, EXPECTED, false));
+    }
+
+    #[test]
+    fn terminal_history_never_ignores_later_foreign_or_malformed_events() {
+        for event in [
+            event(4, 0),
+            event(4, 31),
+            Event {
+                owner: Owner {
+                    pid: 99,
+                    ..EXPECTED
+                },
+                ..event(4, 30)
+            },
+            Event {
+                owner: Owner {
+                    thread: 999,
+                    ..EXPECTED
+                },
+                ..event(4, 30)
+            },
+            Event {
+                child: 1,
+                ..event(4, 30)
+            },
+            Event {
+                object: -4,
+                ..event(4, 10)
+            },
+        ] {
+            let mut journal = Journal::new();
+            journal.record(self::event(2, 30));
+            journal.record(self::event(3, 10));
+            journal.record(event);
+            journal.record(self::event(5, 10));
+            assert!(!journal.terminal_focus_history(1, 5, 10, 30, EXPECTED, true));
         }
     }
 }

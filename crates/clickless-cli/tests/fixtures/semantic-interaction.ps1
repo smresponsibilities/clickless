@@ -70,6 +70,9 @@ function Until([string]$description, [int]$milliseconds, [scriptblock]$predicate
     } while ($watch.ElapsedMilliseconds -lt $milliseconds)
     throw "Timed out: $description"
 }
+function Focus-DeliveryCount {
+    @(Select-String -LiteralPath $readyLog -Pattern '^semantic fixture: (exact focus receipt accepted|terminal native-child focus delivery observed)$').Count
+}
 function Save-NativeFocusEvidence {
     if (-not $script:nativeFocus) { return }
     $script:nativeFocus.os_focus_at_receipt = [SemanticOracle]::FixtureKeyboardFocus($form.Handle, $field.Handle, [uint32]$PID)
@@ -85,6 +88,8 @@ function Save-NativeFocusEvidence {
         $completion = Select-String -LiteralPath $readyLog -Pattern '^semantic focus completion: (unchanged|exact-window|exact-window-other-generator|invalid-interval|missing-entry|window-unavailable|different-window|different-window-native-hit|different-window-same-thread|different-window-same-process|different-window-foreign-process|invalid-window-event|owner-unavailable|owner-changed)$' | Select-Object -Last 1
         if ($completion) { $script:nativeFocus.worker_focus_notification = $completion.Matches[0].Groups[1].Value }
         $script:nativeFocus.worker_receipt_accepted = [bool](Select-String -LiteralPath $readyLog -SimpleMatch 'semantic fixture: exact focus receipt accepted' -Quiet)
+        $script:nativeFocus.terminal_delivery_observed = [bool](Select-String -LiteralPath $readyLog -SimpleMatch 'semantic fixture: terminal native-child focus delivery observed' -Quiet)
+        $script:nativeFocus.deliveries = Focus-DeliveryCount
     }
     $script:nativeFocus | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'native-focus-result.json')
 }
@@ -1044,6 +1049,8 @@ label = "g"
             worker_focus_reason = $null
             worker_focus_notification = $null
             worker_receipt_accepted = $false
+            terminal_delivery_observed = $false
+            deliveries = 0
         }
         $startFocus = $form.PointToScreen((New-Object Drawing.Point(30, 35)))
         if (-not [SemanticOracle]::SetCursorPos($startFocus.X, $startFocus.Y)) { throw 'Cannot reset focus cursor' }
@@ -1076,10 +1083,16 @@ label = "g"
             [SemanticOracle]::Key($form.Handle, [byte]$letter, $nonce)
         }
         $script:nativeFocus.stage = 'awaiting-exact-focus'
-        Until 'exact keyboard focus confirmed and session closed' 2000 {
+        Until 'one exact keyboard focus delivery and closed session' 2000 {
             $field.Focused -and
                 -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id) -and
-                (Select-String -LiteralPath $readyLog -SimpleMatch 'semantic fixture: exact focus receipt accepted' -Quiet)
+                (Focus-DeliveryCount) -eq 1
+        }
+        # This is independently observed user-visible focus, not a
+        # claim that a retired worker scope was accepted as current.
+        if ($field.GotFocusCount -ne $script:nativeFocus.field_got_focus_before + 1 -or
+            [SemanticOracle]::FixtureKeyboardFocus($form.Handle,$field.Handle,[uint32]$PID) -cne 'selected-field') {
+            throw 'Focus was not independently witnessed on exactly the selected native field'
         }
         $script:nativeFocus.stage = 'exact-focus-confirmed'
         if ($field.Text -ne '') { throw 'The semantic label leaked into the field' }
@@ -1098,7 +1111,7 @@ label = "g"
         # even if the owner reactivates before the old chosen label is typed.
         $other.FocusControl()
         $seenFocus = $field.GotFocusCount
-        $acceptedFocus = @(Select-String -LiteralPath $readyLog -SimpleMatch 'semantic fixture: exact focus receipt accepted').Count
+        $acceptedFocus = (Focus-DeliveryCount)
         Until 'fresh worker before armed focus invalidation' 3500 { (Worker-PreparedCount) -gt $preparedBeforeFocus }
         $preparedBeforeInterruption = Worker-PreparedCount
         [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
@@ -1130,7 +1143,7 @@ label = "g"
         Pump 150
         $pointAfterReentry = [SemanticOracle]::Cursor()
         if ($field.Focused -or $field.GotFocusCount -ne $seenFocus -or $field.Text -cne '7' -or
-            $acceptedFocus -ne @(Select-String -LiteralPath $readyLog -SimpleMatch 'semantic fixture: exact focus receipt accepted').Count -or
+            $acceptedFocus -ne (Focus-DeliveryCount) -or
             $pointAfterReentry.X -ne $startFocus.X -or $pointAfterReentry.Y -ne $startFocus.Y -or $field.MouseDownCount -ne 0) {
             throw 'Retired focus label regained authority after an actual foreground transition'
         }

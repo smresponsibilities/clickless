@@ -13,6 +13,8 @@ pub(super) const BEFORE_REVISION: &str =
 pub(super) const AFTER_MISSING: &str = "Native focus after readback: no foreground window";
 pub(super) const AFTER_WINDOW: &str = "Native focus after readback: foreground window changed";
 pub(super) const AFTER_REVISION: &str = "Native focus after readback: foreground revision changed";
+pub(super) const TERMINAL_DELIVERED: &str =
+    "Native focus delivered to exact child; old scope retired";
 const CHANGED: &str = "Foreground window changed; discarded scan.";
 
 pub(super) fn check_window(

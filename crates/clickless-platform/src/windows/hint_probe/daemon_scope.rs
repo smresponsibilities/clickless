@@ -152,6 +152,38 @@ impl DaemonWatch {
         Ok(())
     }
 
+    /// Independent check for closure of a one-use Focus transaction.
+    /// This cannot be used to check a point or resume a session.
+    pub fn still_current_after_terminal_focus(
+        &self,
+        expected: &DaemonScope,
+        hit: usize,
+    ) -> Result<(), String> {
+        let mut current = self.capture()?;
+        let latest = current.local_revision;
+        current.local_revision = expected.local_revision;
+        let owner = Owner {
+            thread: expected.identity.thread,
+            pid: expected.identity.pid,
+        };
+        if &current != expected
+            || !foreground::owned_focus_hit(expected.hwnd as _, hit as _, owner)
+            || !self.watch.terminal_focus_history(
+                expected.hwnd,
+                hit,
+                owner,
+                expected.local_revision,
+                latest,
+                false,
+            )?
+            || unsafe { GetForegroundWindow() }.0 as usize != expected.hwnd
+            || self.watch.revision()? != latest
+        {
+            return Err("Daemon could not independently close delivered focus".into());
+        }
+        Ok(())
+    }
+
     /// Pair the independently captured daemon scope with the worker's
     /// snapshot identity. The controller uses the worker's revision only
     /// as a correlation token; still_current checks our own event counter.
@@ -192,6 +224,24 @@ impl DaemonWatch {
         expected: &DaemonScope,
         token: SelectionToken,
     ) -> Result<(i32, i32), String> {
+        let (x, y, _) = self.checked_native_point(expected, token)?;
+        Ok((x, y))
+    }
+
+    pub fn checked_focus_hit(
+        &self,
+        expected: &DaemonScope,
+        token: SelectionToken,
+    ) -> Result<usize, String> {
+        let (_, _, hwnd) = self.checked_native_point(expected, token)?;
+        Ok(hwnd)
+    }
+
+    fn checked_native_point(
+        &self,
+        expected: &DaemonScope,
+        token: SelectionToken,
+    ) -> Result<(i32, i32, usize), String> {
         let _dpi = DpiContext::enter()?;
         self.still_current(expected)?;
         let (x, y) = token.candidate.point;
@@ -217,7 +267,7 @@ impl DaemonWatch {
             return Err("Semantic point belongs to another window".into());
         }
         self.still_current(expected)?;
-        Ok((point.x, point.y))
+        Ok((point.x, point.y, hit as usize))
     }
 }
 

@@ -81,6 +81,7 @@ const MAX_NODES: usize = 2048;
 const MAX_PROVIDER_CHILDREN: usize = 20_000;
 const MAX_DEPTH: usize = 40;
 const BUDGET: Duration = Duration::from_secs(5);
+pub(super) const FOCUS_TERMINAL_DELIVERED: &str = focus_scope::TERMINAL_DELIVERED;
 
 #[derive(Debug)]
 pub struct ProbeStats {
@@ -1685,12 +1686,13 @@ impl ProbeSession {
         focus_scope::check_window(target, actual(), phase)?;
         let latest = self.watch.revision()?;
         if latest != revision {
+            let owner = foreground_journal::Owner {
+                thread: identity.thread,
+                pid: identity.pid,
+            };
             let evidence = self.watch.focus_event_history(
                 target,
-                foreground_journal::Owner {
-                    thread: identity.thread,
-                    pid: identity.pid,
-                },
+                owner,
                 revision,
                 latest,
                 (!selected_hit.0.is_null()).then_some(selected_hit.0 as usize),
@@ -1701,6 +1703,24 @@ impl ProbeSession {
                 evidence.label()
             ));
             if !evidence.preserved() {
+                if evidence == foreground_journal::Continuity::DifferentWindowHit
+                    && foreground::owned_focus_hit(window.0, selected_hit.0, owner)
+                    && self.watch.terminal_focus_history(
+                        target,
+                        selected_hit.0 as usize,
+                        owner,
+                        revision,
+                        latest,
+                        true,
+                    )?
+                {
+                    focus_scope::check_window(target, actual(), phase)?;
+                    if self.watch.revision()? == latest {
+                        // Still a rejected scope, not a successful token.
+                        // The exact focus already happened; retire only.
+                        return Err(FOCUS_TERMINAL_DELIVERED.into());
+                    }
+                }
                 return Err(focus_scope::AFTER_REVISION.into());
             }
         }
@@ -1961,14 +1981,15 @@ impl ProbeSession {
                         {
                             return Err("Native window or display identity changed".into());
                         }
-                        self.check_focus_completion(
+                        let completion = self.check_focus_completion(
                             window,
                             started,
                             revision,
                             generation.identity,
                             HWND(hit_window),
-                        )?;
+                        );
                         check_focus_deadline()?;
+                        completion?;
                     }
                 }
                 return Ok(token);
