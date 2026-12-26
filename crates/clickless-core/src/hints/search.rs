@@ -1152,6 +1152,29 @@ mod tests {
     }
 
     #[test]
+    fn direct_cyrillic_draft_matches_same_script_and_keeps_name_eligibility() {
+        let entries = [
+            (candidate(1, SemanticRole::Button, false), "ТЕСТ"),
+            (candidate(2, SemanticRole::Button, false), "Test"),
+            (candidate(3, SemanticRole::Button, true), "тест"),
+            (candidate(4, SemanticRole::Edit, false), "тест"),
+            (candidate(5, SemanticRole::Button, false), "Теcт"), // Latin c.
+        ];
+        let mut query = draft("те");
+        for ch in ['с', 'т'] {
+            assert!(query.insert(ch));
+        }
+        assert_eq!(
+            rank_or_offer(&entries, query.as_str(), true),
+            Ok(SearchAnswer::Matches(vec![1]))
+        );
+        assert_eq!(
+            rank_or_offer(&entries, "тестт", true),
+            Ok(SearchAnswer::Matches(vec![]))
+        );
+    }
+
+    #[test]
     fn ascii_keyboard_finds_accented_names_without_cross_script_folding() {
         let button = |id| candidate(id, SemanticRole::Button, false);
         let entries = [

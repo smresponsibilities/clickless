@@ -114,6 +114,12 @@ public sealed class SemanticFixtureHost : IDisposable {
                 throw new InvalidOperationException("Fixture layout did not activate");
         });
     }
+    public static byte PlainFixtureLetter(char letter, IntPtr layout) {
+        short key = VkKeyScanEx(letter, layout);
+        if (key < 0x41 || key > 0x5a)
+            throw new InvalidOperationException("Fixture letter does not have an unmodified alphabetic virtual key");
+        return (byte)key;
+    }
     public static bool HasDirectLabelKeys(IntPtr layout) {
         foreach (char label in "asdfghjkl")
             if (VkKeyScanEx(label, layout) != (short)Char.ToUpperInvariant(label)) return false;

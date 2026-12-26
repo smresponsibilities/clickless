@@ -1116,6 +1116,7 @@ label = "g"
         $nonLatinClickCount = $form.ClickCount
         $nonLatinDown = $button.MouseDownCount
         $nonLatinUp = $button.MouseUpCount
+        $cyrillicDecoy = 'T' + [char]0x0435 + 'st decoy'
         try {
             Assert-Foreground
             $russian = $form.LoadFixtureLayout('00000419')
@@ -1150,6 +1151,7 @@ label = "g"
                 $form.ClickCount -ne $nonLatinClickCount) {
                 throw 'Cyrillic Tab emitted output before Enter'
             }
+            $workerBeforeSearch = Worker-PreparedCount
             [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
             Until 'separate Enter moves to the exact independently verified point' 2000 {
                 $moved = [SemanticOracle]::Cursor()
@@ -1160,7 +1162,61 @@ label = "g"
                 $button.MouseUpCount -ne $nonLatinUp) {
                 throw 'Alternate-layout move recorded unexpected button input'
             }
+
+            # With exactly the same real Cyrillic layout and synthetic
+            # controls, F7 must accept direct unmodified letters privately.
+            # Keep a Latin-only decoy to prove it did not guess physical keys.
+            $cyrillicWord = -join @([char]0x0442, [char]0x0435, [char]0x0441, [char]0x0442)
+            $button.SetName($cyrillicWord)
+            $other.SetName('test')
+            if ((Get-IndependentPoint $button -IncludeIdentity).name -cne $cyrillicWord -or
+                (Get-IndependentPoint $other -IncludeIdentity).name -cne 'test') {
+                throw 'Independent UIA did not see the synthetic Cyrillic and Latin names'
+            }
+            Assert-Foreground
+            if (-not [SemanticOracle]::SetCursorPos($nonLatinStart.X, $nonLatinStart.Y)) {
+                throw 'Cannot reset native cursor to the fixture witness'
+            }
+            Until 'worker ready for Cyrillic F7 query' 3500 { (Worker-PreparedCount) -gt $workerBeforeSearch }
+            $beforeCyrillicMetrics = @(Select-String -LiteralPath $readyLog -SimpleMatch $nameMetrics).Count
+            $beforeCyrillicField = $field.Text
+            [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+            Until 'ordinary Cyrillic-layout hints before F7' 2000 { Has-Label }
+            [SemanticOracle]::Key($form.Handle, 0x76, $nonce)
+            Pump 100
+            foreach ($letter in $cyrillicWord.ToCharArray()) {
+                [SemanticOracle]::Key($form.Handle, ([SemanticFixtureHost]::PlainFixtureLetter($letter, $russian)), $nonce)
+                Pump 30
+            }
+            $still = [SemanticOracle]::Cursor()
+            if ($still.X -ne $nonLatinStart.X -or $still.Y -ne $nonLatinStart.Y -or
+                $form.ClickCount -ne $nonLatinClickCount -or $field.Text -cne $beforeCyrillicField -or
+                @(Select-String -LiteralPath $readyLog -SimpleMatch $nameMetrics).Count -ne $beforeCyrillicMetrics) {
+                throw 'Cyrillic text escaped the explicitly opened search draft or submitted early'
+            }
+            [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
+            Until 'unmodified Cyrillic finds its own name only after Enter' 2000 {
+                if (@(Select-String -LiteralPath $readyLog -SimpleMatch $nameMetrics).Count -ne ($beforeCyrillicMetrics + 1)) { return $false }
+                if (-not (Has-Label)) { return $false }
+                $image = Capture-Fixture
+                try { return ((Test-BadgePanel $image $button) -and -not (Test-BadgePanel $image $other)) }
+                finally { $image.Dispose() }
+            }
+            [SemanticOracle]::Key($form.Handle, 0x09, $nonce)
+            Until 'Cyrillic name result explicitly highlighted without clicks' 1500 { (Get-FocusedButton) -eq 'target' }
+            $still = [SemanticOracle]::Cursor()
+            if ($still.X -ne $nonLatinStart.X -or $still.Y -ne $nonLatinStart.Y -or
+                $form.ClickCount -ne $nonLatinClickCount -or $field.Text -cne $beforeCyrillicField) {
+                throw 'Cyrillic filtered badge acted before a separate selection'
+            }
+            Save-Fixture 'parity-alt-layout-cyrillic-search.png'
+            [SemanticOracle]::Key($form.Handle, 0x1b, $nonce)
+            Until 'Cyrillic result close without dispatch' 2000 {
+                -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+            }
         } finally {
+            $button.SetName($targetText)
+            $other.SetName($cyrillicDecoy)
             if ($form.KeyboardLayout -ne $originalLayout) {
                 Assert-Foreground
                 $form.SetFixtureLayout($originalLayout)
@@ -1277,6 +1333,8 @@ label = "g"
             layout_change_before_selection_caused_zero_output = $true
             no_latin_layout_letter_did_not_dispatch = $true
             no_latin_layout_tab_and_separate_enter_moved_to_exact_point_without_click = $true
+            direct_cyrillic_search_matched_only_real_name_after_explicit_submit = $true
+            direct_cyrillic_input_and_result_highlight_never_dispatched = $true
             ranked_search_pages_showed_disjoint_results = $true
             ranked_keyboard_edges_crossed_both_directions_without_output = $true
             page_change_cleared_previously_armed_click = $true

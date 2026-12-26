@@ -86,3 +86,7 @@ The isolated WinForms native assertions cover excluded query, ordinary hints whi
 ## Keyboard-only hints on non-Latin Windows layouts (#43)
 
 A stable Windows layout that cannot supply the ordinary unmodified Latin labels now has a Tab/arrow tour of directly painted ordinary badges; no physical-position letter guesses. Enter after a fresh visible highlight uses the existing native verification pipeline. The existing search/scroll, saved move-only, layout-change cancellation, and assigned modifier protections remain. This does not add IME composition. The isolated WinForms Cyrillic positive/no-letter-dispatch fixture is authored, not yet certified; see [Homerow parity](docs/semantic-homerow-parity.md#browse-windows-hints-when-the-layout-has-no-direct-latin-label-keys).
+
+## Direct non-Latin letters in Windows F7 (#43)
+
+An off-hook, non-mutating `ToUnicodeEx` fallback is used only for unmodified A–Z virtual-key slots that cannot be proven to represent Latin letters. It accepts one valid mapped character only after a strict, modifier-free round-trip through `VkKeyScanExW`; invalid, dead-key, multi-character, or unverified responses do not change the query. The exact existing activation, focus/layout, name privacy and native output rules remain. The WinForms Cyrillic-vs-Latin F7 test is authored and still requires isolated Windows execution; see [Homerow parity](docs/semantic-homerow-parity.md#type-direct-non-latin-letters-into-windows-name-search).
