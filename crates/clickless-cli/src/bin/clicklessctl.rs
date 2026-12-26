@@ -207,6 +207,52 @@ fn preview_semantic_aliases() -> Result<(), String> {
     }
 }
 
+#[cfg(all(windows, feature = "semantic-hints"))]
+fn supervise_probe() -> Result<(), String> {
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    println!("Switch to the window to inspect within three seconds. No input will be injected.");
+    std::thread::sleep(Duration::from_secs(3));
+    let exe = std::env::current_exe().map_err(|_| "Cannot resolve diagnostic executable")?;
+    let mut child = Command::new(exe)
+        .arg("--inspect-hints-worker")
+        .spawn()
+        .map_err(|_| "Cannot start hint diagnostic worker")?;
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return if status.success() {
+                    Ok(())
+                } else {
+                    Err("Hint diagnostic did not complete successfully.".into())
+                };
+            }
+            Ok(None) if start.elapsed() < Duration::from_secs(8) => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            _ => {
+                if child.kill().is_err() {
+                    return Err("Hint worker termination failed; cleanup is unconfirmed.".into());
+                }
+                let cleanup = Instant::now();
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) => {
+                            return Err("Hint diagnostic timed out; worker exited.".into());
+                        }
+                        Ok(None) if cleanup.elapsed() < Duration::from_secs(1) => {
+                            std::thread::sleep(Duration::from_millis(25));
+                        }
+                        _ => return Err("Hint worker exit could not be confirmed.".into()),
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod preview_tests {
     use super::alias_preview_message;
@@ -271,52 +317,6 @@ mod preview_tests {
             assert!(!pass);
             assert!(message.contains(text));
             assert!(message.contains("No labels activated"));
-        }
-    }
-}
-
-#[cfg(all(windows, feature = "semantic-hints"))]
-fn supervise_probe() -> Result<(), String> {
-    use std::process::Command;
-    use std::time::{Duration, Instant};
-
-    println!("Switch to the window to inspect within three seconds. No input will be injected.");
-    std::thread::sleep(Duration::from_secs(3));
-    let exe = std::env::current_exe().map_err(|_| "Cannot resolve diagnostic executable")?;
-    let mut child = Command::new(exe)
-        .arg("--inspect-hints-worker")
-        .spawn()
-        .map_err(|_| "Cannot start hint diagnostic worker")?;
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                return if status.success() {
-                    Ok(())
-                } else {
-                    Err("Hint diagnostic did not complete successfully.".into())
-                };
-            }
-            Ok(None) if start.elapsed() < Duration::from_secs(8) => {
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            _ => {
-                if child.kill().is_err() {
-                    return Err("Hint worker termination failed; cleanup is unconfirmed.".into());
-                }
-                let cleanup = Instant::now();
-                loop {
-                    match child.try_wait() {
-                        Ok(Some(_)) => {
-                            return Err("Hint diagnostic timed out; worker exited.".into());
-                        }
-                        Ok(None) if cleanup.elapsed() < Duration::from_secs(1) => {
-                            std::thread::sleep(Duration::from_millis(25));
-                        }
-                        _ => return Err("Hint worker exit could not be confirmed.".into()),
-                    }
-                }
-            }
         }
     }
 }

@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import struct
 import sys
 import zipfile
 import zlib
@@ -32,6 +33,7 @@ REQUIRED_STEPS = {
     "preflight-semantic": [
         "Check native CLI and test targets before linking",
         "Early Windows semantic compile gate",
+        "Lint native CLI and test targets before linking",
         "Run native semantic phase and settings lifecycle regressions",
         "Build Windows semantic fixture binary",
         "Windows semantic hook interaction oracle",
@@ -161,8 +163,19 @@ def gate_errors(source: str, tier: str) -> list[str]:
         errors.append("missing main desktop capture evidence")
     if "--allow-unavailable-macos" in source:
         errors.append("macOS native desktop acceptance cannot tolerate unavailable GUI")
-    if "needs:" not in jobs.get("certify-semantic-gates", ""):
+    certification = jobs.get("certify-semantic-gates", "")
+    if "needs:" not in certification:
         errors.append("missing certification dependency")
+    if '--expected-source "$GITHUB_SHA"' not in certification:
+        errors.append("candidate verifier must consume the exact workflow checkout SHA")
+    cancel_line = re.search(r"(?m)^  cancel-in-progress: (.*)$", source)
+    draft_queue = (
+        "!(github.repository == 'smresponsibilities/clickless' && github.event_name == 'pull_request' "
+        "&& github.event.pull_request.number == 43 && github.event.pull_request.head.repo.full_name "
+        "== github.repository && github.head_ref == 'feat/semantic-word-navigation')"
+    )
+    if tier == "parity" and (not cancel_line or draft_queue not in cancel_line[1]):
+        errors.append("draft #43 must queue without canceling useful native acceptance evidence")
     if tier == "parity":
         errors.extend(production_diagnostic_errors(preflight))
         errors.extend(fixture_isolation_errors(preflight))
@@ -185,6 +198,7 @@ RECEIPTS = {
     "semantic-scoop-result.json": (
         "archive_sha256", ("installed", "installed_bytes_launch_passed", "uninstalled_and_shims_removed"),
     ),
+    "semantic-winget-installed-identity.json": ("archive_sha256", ()),
     "semantic-winget-result.json": (
         "archive_sha256", ("installed", "installed_path_launch_passed",
                            "uninstalled_and_links_removed", "local_manifest_restored"),
@@ -192,8 +206,103 @@ RECEIPTS = {
 }
 
 
-def artifact_errors(read_bytes) -> tuple[list[str], str | None]:
+SETTINGS_HOSTS = ("WinUI", "GPUI")
+SETTINGS_STEPS = (("Off", "F8"), ("F8", "F9"), ("F9", "Off"), ("Off", "Off"))
+HASH64 = re.compile(r"[0-9a-fA-F]{64}\Z")
+SOURCE_SHA = re.compile(r"[0-9a-f]{40}\Z")
+
+
+def unique_fields(pairs):
+    fields = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ValueError("duplicate JSON field")
+        fields[key] = value
+    return fields
+
+
+def screenshot_error(data, receipt):
+    digest = receipt.get("sha256")
+    if (len(data) < 33 or data[:16] != b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+            or not isinstance(digest, str) or hashlib.sha256(data).hexdigest() != digest.lower()):
+        return "screenshot bytes or SHA256 do not match the captured PNG"
+    width, height = struct.unpack(">II", data[16:24])
+    if (width != receipt.get("width") or height != receipt.get("height")
+            or width < 200 or height < 150 or width * height > 33554432
+            or type(receipt.get("pid")) is not int or receipt["pid"] <= 0):
+        return "screenshot has invalid geometry or owner receipt"
+    return None
+
+
+def settings_errors(receipt, read) -> list[str]:
+    if receipt.get("failures") != []:
+        return ["failures is not an empty list"]
+    cases = receipt.get("cases")
+    if not isinstance(cases, list) or len(cases) != len(SETTINGS_HOSTS) * len(SETTINGS_STEPS):
+        return ["need all eight native WinUI/GPUI settings trials"]
+    errors = []
+    expected = [(host, trial, old, new) for host in SETTINGS_HOSTS
+                for trial, (old, new) in enumerate(SETTINGS_STEPS, 1)]
+    for row, (host, trial, old, new) in zip(cases, expected):
+        key = f"{host} trial {trial}"
+        if (not isinstance(row, dict)
+                or (row.get("host"), row.get("previous"), row.get("next")) != (host, old, new)):
+            errors.append(f"{key}: native transition missing or out of order")
+            continue
+        if any(row.get(flag) is not True for flag in ("readback", "persisted", "config_valid", "clean_close")):
+            errors.append(f"{key}: missing readback, persisted config, validity or clean close")
+        if row.get("save_invoked") is not (old != new):
+            errors.append(f"{key}: wrong Save evidence")
+        digest = row.get("config_sha256")
+        if not isinstance(digest, str) or HASH64.fullmatch(digest) is None:
+            errors.append(f"{key}: invalid persisted config SHA256")
+        pids = []
+        for phase in ("before", "after"):
+            frame = row.get(f"{phase}_screenshot")
+            name = f"{host}-{trial}-{phase}.png"
+            if not isinstance(frame, dict) or frame.get("file") != name:
+                errors.append(f"{key}: missing expected {phase} screenshot")
+                continue
+            pic = read(name)
+            if pic is not None:
+                error = screenshot_error(pic, frame)
+                if error:
+                    errors.append(f"{key}: {name}: {error}")
+                else:
+                    pids.append(frame["pid"])
+        if len(pids) == 2 and pids[0] != pids[1]:
+            errors.append(f"{key}: screenshot owner changed mid-trial")
+    return errors
+
+
+def installed_identity_errors(receipt, members) -> list[str]:
+    rows = receipt.get("members")
+    if not isinstance(rows, list):
+        return ["missing observed installed bytes"]
+    seen = set()
+    errors = []
+    for row in rows:
+        key = row.get("member") if isinstance(row, dict) else None
+        if not isinstance(key, str) or key not in ARCHIVE_MEMBERS or key in seen:
+            errors.append("unexpected or duplicate installed member")
+            continue
+        seen.add(key)
+        if row.get("matched") is not True or row.get("issues") != []:
+            errors.append(f"{key}: installed-member oracle did not verify")
+        for label in ("expected", "installed"):
+            size, digest = row.get(f"{label}_bytes"), row.get(f"{label}_sha256")
+            if (type(size) is not int or size <= 0 or not isinstance(digest, str)
+                    or HASH64.fullmatch(digest) is None
+                    or (key in members and (size, digest.lower()) != members[key])):
+                errors.append(f"{key}: {label} identity does not match ZIP member bytes")
+    errors.extend(f"missing installed member {key}" for key in sorted(ARCHIVE_MEMBERS - seen))
+    return errors
+
+
+def artifact_errors(read_bytes, expected_source: str) -> tuple[list[str], str | None]:
     """Validate each available artifact even when an independent one failed."""
+    if SOURCE_SHA.fullmatch(expected_source) is None:
+        raise ValueError("expected checkout source must be a lowercase 40-digit SHA")
     errors = []
 
     def read(name):
@@ -249,7 +358,7 @@ def artifact_errors(read_bytes) -> tuple[list[str], str | None]:
         if data is None:
             continue
         try:
-            receipt = json.loads(decode(data))
+            receipt = json.loads(decode(data), object_pairs_hook=unique_fields)
         except (UnicodeError, ValueError):
             errors.append(f"{name}: invalid JSON or encoding")
             continue
@@ -266,6 +375,8 @@ def artifact_errors(read_bytes) -> tuple[list[str], str | None]:
             if receipt.get(flag) is not True:
                 errors.append(f"{name}: {flag} is not true")
         if name == "semantic-release-archive-result.json":
+            if receipt.get("source_sha") != expected_source:
+                errors.append(f"{name}: source_sha does not match the workflow checkout")
             rows = receipt.get("members")
             found = set()
             if not isinstance(rows, list):
@@ -285,8 +396,10 @@ def artifact_errors(read_bytes) -> tuple[list[str], str | None]:
                         errors.append(f"{name}: {key} does not match ZIP member bytes")
                 for key in sorted(ARCHIVE_MEMBERS - found):
                     errors.append(f"{name}: missing member record {key}")
-        if name == "semantic-settings-hosts-result.json" and receipt.get("failures") != []:
-            errors.append(f"{name}: failures is not an empty list")
+        if name == "semantic-settings-hosts-result.json":
+            errors.extend(f"{name}: {error}" for error in settings_errors(receipt, read))
+        if name == "semantic-winget-installed-identity.json":
+            errors.extend(f"{name}: {error}" for error in installed_identity_errors(receipt, members))
         if name == "semantic-winget-result.json":
             for key in ("primary_error", "cleanup_error"):
                 if key not in receipt or receipt[key] is not None:
@@ -296,11 +409,11 @@ def artifact_errors(read_bytes) -> tuple[list[str], str | None]:
     return errors, actual
 
 
-def verify_artifact(root: Path) -> None:
-    errors, actual = artifact_errors(lambda name: (root / name).read_bytes())
+def verify_artifact(root: Path, expected_source: str) -> None:
+    errors, actual = artifact_errors(lambda name: (root / name).read_bytes(), expected_source)
     if errors:
         raise ValueError("acceptance evidence failed:\n  - " + "\n  - ".join(errors))
-    print(f"Semantic candidate ZIP and {len(RECEIPTS)} JSON evidence files verified SHA256 {actual}")
+    print(f"Semantic candidate ZIP for {expected_source} and {len(RECEIPTS)} JSON evidence files verified SHA256 {actual}")
 
 
 def test_artifact_verifier() -> None:
@@ -310,6 +423,7 @@ def test_artifact_verifier() -> None:
             z.writestr(key, key.encode())
     candidate = archive.getvalue()
     sha = hashlib.sha256(candidate).hexdigest()
+    source = "4" * 40
     fixture = {ARCHIVE: candidate, ARCHIVE + ".sha256": sha.encode()}
     for name, (hash_key, flags) in RECEIPTS.items():
         receipt = dict.fromkeys(flags, True)
@@ -320,6 +434,29 @@ def test_artifact_verifier() -> None:
                 {"name": k, "bytes": len(k), "sha256": hashlib.sha256(k.encode()).hexdigest().upper()}
                 for k in sorted(ARCHIVE_MEMBERS)
             ]
+            receipt["source_sha"] = source
+        if name == "semantic-settings-hosts-result.json":
+            # Tiny byte/header fixtures exercise association, not PNG rendering.
+            receipt["cases"] = []
+            for host in SETTINGS_HOSTS:
+                for trial, (old, new) in enumerate(SETTINGS_STEPS, 1):
+                    case = dict(host=host, previous=old, next=new, readback=True, persisted=True,
+                                config_valid=True, clean_close=True, save_invoked=old != new,
+                                config_sha256="c" * 64)
+                    for phase in ("before", "after"):
+                        pic = f"{host}-{trial}-{phase}.png"
+                        fixture[pic] = (b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+                                        + struct.pack(">II", 320, 240) + pic.encode())
+                        case[f"{phase}_screenshot"] = dict(file=pic, width=320, height=240, pid=trial,
+                            sha256=hashlib.sha256(fixture[pic]).hexdigest().upper())
+                    receipt["cases"].append(case)
+        if name == "semantic-winget-installed-identity.json":
+            receipt["members"] = [
+                dict(member=k, expected_bytes=len(k), installed_bytes=len(k),
+                     expected_sha256=hashlib.sha256(k.encode()).hexdigest().upper(),
+                     installed_sha256=hashlib.sha256(k.encode()).hexdigest(), matched=True, issues=[])
+                for k in sorted(ARCHIVE_MEMBERS)
+            ]
         receipt.update(failures=[], primary_error=None, cleanup_error=None, restoration_errors=[])
         fixture[name] = json.dumps(receipt).encode("utf-16" if hash_key is None else "utf-8")
 
@@ -328,21 +465,21 @@ def test_artifact_verifier() -> None:
             raise FileNotFoundError(name)
         return fixture[name]
 
-    assert artifact_errors(read) == ([], sha)
+    assert artifact_errors(read, source) == ([], sha)
     # An internally consistent checksum and six files are insufficient if the
     # package layout is wrong or the extraction evidence describes other bytes.
     wrong = io.BytesIO()
     with zipfile.ZipFile(wrong, "w") as z:
         for key in sorted(ARCHIVE_MEMBERS):
             z.writestr("nested/README.md" if key == "README.md" else key, key.encode())
-    invalid_layout, _ = artifact_errors(lambda k: wrong.getvalue() if k == ARCHIVE else read(k))
+    invalid_layout, _ = artifact_errors(lambda k: wrong.getvalue() if k == ARCHIVE else read(k), source)
     assert "semantic candidate ZIP does not have the six distinct expected root members" in invalid_layout
     archive_result = "semantic-release-archive-result.json"
     forged = json.loads(fixture[archive_result])
     for row in forged["members"]:
         if row["name"] in {"clickless.exe", "clickless-settings.exe"}:
             row["sha256"] = "1" * 64
-    substitutions, _ = artifact_errors(lambda k: json.dumps(forged).encode() if k == archive_result else read(k))
+    substitutions, _ = artifact_errors(lambda k: json.dumps(forged).encode() if k == archive_result else read(k), source)
     assert sorted(substitutions) == sorted(
         f"{archive_result}: {k} does not match ZIP member bytes"
         for k in ("clickless.exe", "clickless-settings.exe")
@@ -350,9 +487,41 @@ def test_artifact_verifier() -> None:
     duplicate = json.loads(fixture[archive_result])
     duplicate["members"] = [r for r in duplicate["members"] if r["name"] != "LICENSE-MIT"]
     duplicate["members"].append(duplicate["members"][0])
-    row_errors, _ = artifact_errors(lambda k: json.dumps(duplicate).encode() if k == archive_result else read(k))
+    row_errors, _ = artifact_errors(lambda k: json.dumps(duplicate).encode() if k == archive_result else read(k), source)
     assert row_errors == [f"{archive_result}: unexpected or duplicate member record",
                           f"{archive_result}: missing member record LICENSE-MIT"], row_errors
+    wrong_source, _ = artifact_errors(read, "5" * 40)
+    assert wrong_source == [f"{archive_result}: source_sha does not match the workflow checkout"]
+    settings, installed = "semantic-settings-hosts-result.json", "semantic-winget-installed-identity.json"
+
+    def change_receipt(name, mutate):
+        doc = json.loads(fixture[name].decode("utf-16") if name == settings else fixture[name])
+        mutate(doc)
+        return artifact_errors(lambda k: json.dumps(doc).encode() if k == name else read(k), source)[0]
+
+    for mutant, message in (
+        (lambda d: d.update(cases=[]), "need all eight native WinUI/GPUI settings trials"),
+        (lambda d: d["cases"][4].update(host="WinUI"), "GPUI trial 1: native transition missing"),
+        (lambda d: d["cases"][-1].update(save_invoked=True), "GPUI trial 4: wrong Save evidence"),
+        (lambda d: d["cases"][0]["after_screenshot"].update(pid=99), "screenshot owner changed"),
+        (lambda d: d["cases"][0]["after_screenshot"].update(file="../outside.png"), "missing expected after screenshot"),
+    ):
+        assert any(message in error for error in change_receipt(settings, mutant)), message
+    for mutant, message in (
+        (lambda d: d["members"].pop(), "missing installed member"),
+        (lambda d: d["members"].append(d["members"][0]), "duplicate installed member"),
+        (lambda d: d["members"][0].update(installed_sha256="f" * 64), "installed identity does not match"),
+        (lambda d: d["members"][0].update(matched=1), "oracle did not verify"),
+    ):
+        assert any(message in error for error in change_receipt(installed, mutant)), message
+    changed_image, _ = artifact_errors(
+        lambda k: read(k) + b"altered" if k == "WinUI-1-after.png" else read(k), source)
+    assert changed_image == [f"{settings}: WinUI trial 1: WinUI-1-after.png: screenshot bytes or SHA256 do not match the captured PNG"]
+    duplicate_json, _ = artifact_errors(
+        lambda k: read(k).replace(b'"source_sha":', b'"source_sha":null,"source_sha":')
+        if k == archive_result else read(k), source)
+    assert duplicate_json == [f"{archive_result}: invalid JSON or encoding"]
+
     fixture[ARCHIVE + ".sha256"] = b"0" * 64
     fixture["windows-dependencies.json"] = b"invalid json"
     fixture["semantic-release-archive-result.json"] = fixture["semantic-release-archive-result.json"].replace(
@@ -363,7 +532,7 @@ def test_artifact_verifier() -> None:
     winget["installed_path_launch_passed"] = False
     winget["primary_error"] = "shell launch failed"
     fixture["semantic-winget-result.json"] = json.dumps(winget).encode()
-    errors, _ = artifact_errors(read)
+    errors, _ = artifact_errors(read, source)
     assert errors == [
         "semantic candidate SHA256 mismatch",
         "semantic-release-archive-result.json: archive_sha256 does not match candidate ZIP",
@@ -380,6 +549,7 @@ def main() -> None:
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--check-results", action="store_true")
     parser.add_argument("--verify-artifact", type=Path)
+    parser.add_argument("--expected-source", help="exact workflow checkout SHA (PR merge SHA on pull_request)")
     args = parser.parse_args()
     if args.check_results:
         needs = json.loads(os.environ.get("NEEDS_JSON", "{}"))
@@ -391,7 +561,9 @@ def main() -> None:
         print(f"All {len(expected)} required CI job conclusions: success")
         return
     if args.verify_artifact:
-        verify_artifact(args.verify_artifact)
+        if args.expected_source is None:
+            parser.error("--verify-artifact requires --expected-source")
+        verify_artifact(args.verify_artifact, args.expected_source)
         return
     source = WORKFLOW.read_text(encoding="utf-8")
     errors = gate_errors(source, args.tier)
@@ -403,6 +575,9 @@ def main() -> None:
                                  "      - name: Removed semantic gate", 1)
         if not gate_errors(removed, args.tier):
             raise ValueError("negative fixture failed to catch removed mandatory gate")
+        wrong_source = source.replace('--expected-source "$GITHUB_SHA"', '--expected-source "$GITHUB_HEAD_SHA"', 1)
+        if not gate_errors(wrong_source, args.tier):
+            raise ValueError("negative fixture failed to catch non-checkout SHA")
         if args.tier == "parity":
             removed = source.replace("      - name: Independent WPF nested-scroll native fixture",
                                      "      - name: Removed WPF gate", 1)
@@ -414,8 +589,9 @@ def main() -> None:
                 ("github.event.pull_request.head.repo.full_name == github.repository", "true"),
                 ("steps.semantic_cli_check.outcome == 'success'", "true"),
             ):
-                mutated = source.replace(old, new, 1)
-                if not production_diagnostic_errors(mutated):
+                # Don't mutate a coincidentally identical guard in concurrency.
+                diagnostic_steps = source[source.index("  preflight-semantic:"):]
+                if not production_diagnostic_errors(diagnostic_steps.replace(old, new, 1)):
                     raise ValueError(f"negative control failed to catch widened diagnostics: {old}")
             mutable = source.replace(
                 r"$env:RUNNER_TEMP\semantic-fixture-bin\clickless.exe",

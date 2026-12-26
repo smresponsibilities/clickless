@@ -15,7 +15,7 @@ on:
 # can remain in cancellation and indefinitely block later parity CI.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}-${{ (github.ref_type == 'tag' || github.ref_protected || (github.head_ref || github.ref_name) == 'main' || (github.head_ref || github.ref_name) == 'master' || startsWith(github.head_ref || github.ref_name, 'release') || (github.head_ref || github.ref_name) == 'feat/semantic-homerow-parity') && github.run_id || 'branch' }}
-  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' && github.ref_type != 'tag' && !github.ref_protected && (github.head_ref || github.ref_name) != 'main' && (github.head_ref || github.ref_name) != 'master' && !startsWith(github.head_ref || github.ref_name, 'release') && (github.head_ref || github.ref_name) != 'feat/semantic-element-hints' && (github.head_ref || github.ref_name) != 'feat/semantic-windows-mvp' && (github.head_ref || github.ref_name) != 'feat/semantic-homerow-parity' }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' && github.ref_type != 'tag' && !github.ref_protected && (github.head_ref || github.ref_name) != 'main' && (github.head_ref || github.ref_name) != 'master' && !startsWith(github.head_ref || github.ref_name, 'release') && (github.head_ref || github.ref_name) != 'feat/semantic-element-hints' && (github.head_ref || github.ref_name) != 'feat/semantic-windows-mvp' && (github.head_ref || github.ref_name) != 'feat/semantic-homerow-parity' && !(github.repository == 'smresponsibilities/clickless' && github.event_name == 'pull_request' && github.event.pull_request.number == 43 && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'feat/semantic-word-navigation') }}
 
 env:
   CARGO_BUILD_JOBS: 2
@@ -94,12 +94,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - name: Check native CLI and test targets before linking
         id: semantic_cli_check
         run: cargo check -p clickless --no-default-features --features semantic-hints,test-fixture-target --all-targets --locked
       - name: Early Windows semantic compile gate
         id: semantic_platform_check
         run: cargo check -p clickless-platform --no-default-features --features semantic-hints,test-fixture-target --locked
+      - name: Lint native CLI and test targets before linking
+        run: cargo clippy -p clickless --no-default-features --features semantic-hints,test-fixture-target --all-targets --locked -- -D warnings
       - name: Run native semantic phase and settings lifecycle regressions
         shell: pwsh
         run: |
@@ -840,7 +844,7 @@ jobs:
           path: ${{ runner.temp }}/semantic-release
       - name: Verify semantic release ZIP and evidence
         if: ${{ !cancelled() && steps.acceptance_evidence.outcome == 'success' }}
-        run: python scripts/check_semantic_ci_gates.py --verify-artifact "${{ runner.temp }}/semantic-release"
+        run: python scripts/check_semantic_ci_gates.py --verify-artifact "${{ runner.temp }}/semantic-release" --expected-source "$GITHUB_SHA"
       - name: Enforce all required CI job conclusions
         if: ${{ !cancelled() }}
         env:
