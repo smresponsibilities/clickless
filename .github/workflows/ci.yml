@@ -375,6 +375,78 @@ jobs:
           ruby -c "$GITHUB_WORKSPACE/Formula/clickless.rb"
           ruby -c "$GITHUB_WORKSPACE/packaging/homebrew-tap/Casks/clickless.rb"
           ruby -c "$GITHUB_WORKSPACE/packaging/homebrew-tap/Formula/clickless.rb"
+      # Keep real installer evidence ahead of the slow all-feature debug fuzz
+      # and later release tests. All independent test steps still run.
+      - name: Build feature-enabled Windows release archive and test extracted binaries
+        id: semantic_archive
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.checkout.outcome == 'success' && steps.rust.outcome == 'success' && steps.windows_runtime.outcome == 'success' }}
+        timeout-minutes: 35
+        shell: powershell
+        run: |
+          cargo build --release --locked -p clickless --bins --features semantic-hints
+          if ($LASTEXITCODE -ne 0) { throw 'Semantic release candidate build failed' }
+          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-release-archive.ps1" -BinaryDirectory "$env:GITHUB_WORKSPACE\target\release" -Evidence "$env:RUNNER_TEMP\semantic-release-evidence"
+
+      - name: Verify WinUI and GPUI settings through independent UI Automation
+        id: semantic_ui
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.semantic_archive.outcome == 'success' }}
+        timeout-minutes: 8
+        shell: powershell
+        run: |
+          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-settings-hosts.ps1" -BinaryDirectory "$env:GITHUB_WORKSPACE\target\release" -Evidence "$env:RUNNER_TEMP\semantic-release-evidence"
+
+      - name: Audit release PE dependencies and verify archive checksum
+        id: semantic_pe_audit
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.semantic_archive.outcome == 'success' }}
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          python -m pip install pefile==2024.8.26
+          if ($LASTEXITCODE -ne 0) { throw 'PE audit dependency install failed' }
+          python scripts/test_audit_windows_package.py
+          if ($LASTEXITCODE -ne 0) { throw 'PE audit unit tests failed' }
+          $evidence = Join-Path $env:RUNNER_TEMP 'semantic-release-evidence'
+          $archive = Join-Path $evidence 'Clickless-windows-x64-semantic-candidate.zip'
+          python scripts/audit_windows_package.py $archive "$archive.sha256" --prerequisites-doc README.md --report "$evidence/windows-dependencies.json"
+          if ($LASTEXITCODE -ne 0) { throw 'Semantic release dependency audit failed' }
+
+      - name: Install and uninstall audited candidate via isolated Scoop
+        id: semantic_scoop
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.semantic_pe_audit.outcome == 'success' }}
+        timeout-minutes: 12
+        shell: pwsh
+        run: |
+          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-scoop-install.ps1" -Evidence "$env:RUNNER_TEMP\semantic-release-evidence"
+
+      - name: Install and uninstall audited candidate via local WinGet manifest
+        id: semantic_winget
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.semantic_pe_audit.outcome == 'success' }}
+        timeout-minutes: 12
+        shell: pwsh
+        run: |
+          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-winget-install.ps1" -Evidence "$env:RUNNER_TEMP\semantic-release-evidence"
+
+      - name: Retain WinGet failure diagnostics
+        id: winget_diagnostics
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.semantic_winget.outcome == 'failure' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-winget-acceptance-diagnostics
+          path: |
+            ${{ runner.temp }}/semantic-release-evidence/semantic-winget-result.json
+            ${{ runner.temp }}/semantic-release-evidence/winget-production-launch-*
+            ${{ runner.temp }}/semantic-release-evidence/winget-launch/installed-launch-progress.log
+          if-no-files-found: error
+
+      - name: Retain semantic release candidate and acceptance evidence
+        id: semantic_evidence
+        if: always() && runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-semantic-release-candidate
+          path: ${{ runner.temp }}/semantic-release-evidence
+          if-no-files-found: warn
+
       - name: Test
         id: test
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.rust.outcome == 'success' && (runner.os != 'Linux' || steps.linux_setup.outcome == 'success') }}
@@ -437,82 +509,10 @@ jobs:
         if: ${{ !cancelled() && runner.os != 'Windows' && steps.checkout.outcome == 'success' && steps.rust.outcome == 'success' && (runner.os != 'Linux' || steps.linux_setup.outcome == 'success') }}
         run: cargo test --locked --release --workspace -- bfs_covers_canonical_states seeded_fuzz_reports_every_failure
 
-      - name: Build feature-enabled Windows release archive and test extracted binaries
-        id: semantic_archive
-        if: ${{ !cancelled() && runner.os == 'Windows' && steps.checkout.outcome == 'success' && steps.rust.outcome == 'success' && steps.windows_runtime.outcome == 'success' }}
-        timeout-minutes: 35
-        shell: powershell
-        run: |
-          cargo build --release --locked -p clickless --bins --features semantic-hints
-          if ($LASTEXITCODE -ne 0) { throw 'Semantic release candidate build failed' }
-          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-release-archive.ps1" -BinaryDirectory "$env:GITHUB_WORKSPACE\target\release" -Evidence "$env:RUNNER_TEMP\semantic-release-evidence"
-
-      - name: Verify WinUI and GPUI settings through independent UI Automation
-        id: semantic_ui
-        if: ${{ !cancelled() && runner.os == 'Windows' && steps.semantic_archive.outcome == 'success' }}
-        timeout-minutes: 8
-        shell: powershell
-        run: |
-          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-settings-hosts.ps1" -BinaryDirectory "$env:GITHUB_WORKSPACE\target\release" -Evidence "$env:RUNNER_TEMP\semantic-release-evidence"
-
-      - name: Audit release PE dependencies and verify archive checksum
-        id: semantic_pe_audit
-        if: ${{ !cancelled() && runner.os == 'Windows' && steps.semantic_archive.outcome == 'success' }}
-        timeout-minutes: 5
-        shell: pwsh
-        run: |
-          python -m pip install pefile==2024.8.26
-          if ($LASTEXITCODE -ne 0) { throw 'PE audit dependency install failed' }
-          python scripts/test_audit_windows_package.py
-          if ($LASTEXITCODE -ne 0) { throw 'PE audit unit tests failed' }
-          $evidence = Join-Path $env:RUNNER_TEMP 'semantic-release-evidence'
-          $archive = Join-Path $evidence 'Clickless-windows-x64-semantic-candidate.zip'
-          python scripts/audit_windows_package.py $archive "$archive.sha256" --prerequisites-doc README.md --report "$evidence/windows-dependencies.json"
-          if ($LASTEXITCODE -ne 0) { throw 'Semantic release dependency audit failed' }
-
-      - name: Install and uninstall audited candidate via isolated Scoop
-        id: semantic_scoop
-        if: ${{ !cancelled() && runner.os == 'Windows' && steps.semantic_pe_audit.outcome == 'success' }}
-        timeout-minutes: 12
-        shell: pwsh
-        run: |
-          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-scoop-install.ps1" -Evidence "$env:RUNNER_TEMP\semantic-release-evidence"
-
-      - name: Install and uninstall audited candidate via local WinGet manifest
-        id: semantic_winget
-        if: ${{ !cancelled() && runner.os == 'Windows' && steps.semantic_pe_audit.outcome == 'success' }}
-        timeout-minutes: 12
-        shell: pwsh
-        run: |
-          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-winget-install.ps1" -Evidence "$env:RUNNER_TEMP\semantic-release-evidence"
-
-      - name: Retain WinGet failure diagnostics
-        id: winget_diagnostics
-        if: ${{ !cancelled() && runner.os == 'Windows' && steps.semantic_winget.outcome == 'failure' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-winget-acceptance-diagnostics
-          path: |
-            ${{ runner.temp }}/semantic-release-evidence/semantic-winget-result.json
-            ${{ runner.temp }}/semantic-release-evidence/winget-production-launch-*
-            ${{ runner.temp }}/semantic-release-evidence/winget-launch/installed-launch-progress.log
-          if-no-files-found: error
-
-      # Run the previously late WinGet/Scoop acceptance before the expensive
-      # canonical fuzz suite, without dropping that suite from Windows CI.
       - name: Slow canonical state and fuzz tests in release mode (Windows)
         id: fuzz_windows
         if: ${{ !cancelled() && runner.os == 'Windows' && steps.checkout.outcome == 'success' && steps.rust.outcome == 'success' }}
         run: cargo test --locked --release --workspace -- bfs_covers_canonical_states seeded_fuzz_reports_every_failure
-
-      - name: Retain semantic release candidate and acceptance evidence
-        id: semantic_evidence
-        if: always() && runner.os == 'Windows'
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-semantic-release-candidate
-          path: ${{ runner.temp }}/semantic-release-evidence
-          if-no-files-found: warn
 
       - name: Build and package Windows portable archive
         id: windows_package

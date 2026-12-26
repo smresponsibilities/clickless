@@ -159,6 +159,20 @@ def gate_errors(source: str, tier: str) -> list[str]:
             errors.append(f"missing release oracle: {gate}")
     if "windows-semantic-release-candidate" not in matrix:
         errors.append("missing semantic candidate artifact name")
+    matrix_steps = re.findall(r"(?m)^      - name: (.+?)\s*$", matrix)
+    release_order = (
+        "Build feature-enabled Windows release archive and test extracted binaries",
+        "Verify WinUI and GPUI settings through independent UI Automation",
+        "Audit release PE dependencies and verify archive checksum",
+        "Install and uninstall audited candidate via isolated Scoop",
+        "Install and uninstall audited candidate via local WinGet manifest",
+        "Retain semantic release candidate and acceptance evidence",
+        "Test",
+    )
+    if any(name not in matrix_steps for name in release_order) or sorted(
+        release_order, key=matrix_steps.index
+    ) != list(release_order):
+        errors.append("complete installer receipts must be collected before the independent workspace test")
     if "clickless-desktop-evidence" not in matrix:
         errors.append("missing main desktop capture evidence")
     if "--allow-unavailable-macos" in source:
@@ -189,6 +203,12 @@ ARCHIVE_MEMBERS = {
     "clickless.exe", "clicklessctl.exe", "clickless-settings.exe",
     "README.md", "LICENSE-MIT", "LICENSE-APACHE",
 }
+INSTALLED_LAUNCH_RECEIPTS = (
+    "production-launch-result.json",
+    "scoop-launch/production-launch-result.json",
+    "winget-launch/production-launch-result.json",
+)
+LAUNCH_MODES = ("off", "F8", "F9", "off")
 RECEIPTS = {
     "semantic-release-archive-result.json": (
         "archive_sha256", ("extracted_launch_passed", "extracted_files_removed"),
@@ -203,6 +223,7 @@ RECEIPTS = {
         "archive_sha256", ("installed", "installed_path_launch_passed",
                            "uninstalled_and_links_removed", "local_manifest_restored"),
     ),
+    **dict.fromkeys(INSTALLED_LAUNCH_RECEIPTS, (None, ("direct_installed_path", "staged_binaries_removed"))),
 }
 
 
@@ -272,6 +293,46 @@ def settings_errors(receipt, read) -> list[str]:
                     pids.append(frame["pid"])
         if len(pids) == 2 and pids[0] != pids[1]:
             errors.append(f"{key}: screenshot owner changed mid-trial")
+    return errors
+
+
+def direct_launch_errors(receipt, read, name) -> list[str]:
+    """Check the child process witness, not just the installer's success flags."""
+    launches = receipt.get("launches")
+    if not isinstance(launches, list) or len(launches) != len(LAUNCH_MODES):
+        return ["need an observed installed launch in off, F8, F9 and final off"]
+    errors = []
+    for trial, (launch, mode) in enumerate(zip(launches, LAUNCH_MODES), 1):
+        label = f"launch {trial} ({mode})"
+        if not isinstance(launch, dict) or launch.get("mode") != mode:
+            errors.append(f"{label}: wrong installed launch sequence")
+            continue
+        if any(launch.get(flag) is not True for flag in (
+            "image_identity_verified", "injected_activation_rejected", "daemon_exited",
+        )):
+            errors.append(f"{label}: exact image, input rejection or daemon exit was not proved")
+        for flag in ("worker_observed", "observed_worker_exited"):
+            if launch.get(flag) is not (mode != "off"):
+                errors.append(f"{label}: wrong {flag} evidence")
+        clicks = launch.get("click_count")
+        samples = launch.get("rejection_samples")
+        if type(clicks) is not int or clicks != 0 or type(samples) is not int or samples < 2:
+            errors.append(f"{label}: no sampled zero-click evidence for both injected keys")
+        frame = launch.get("settings_screenshot")
+        if mode != "F8":
+            if frame is not None:
+                errors.append(f"{label}: unexpected installed Settings capture")
+            continue
+        screenshot = "installed-settings-F8.png"
+        if not isinstance(frame, dict) or frame.get("file") != screenshot:
+            errors.append(f"{label}: missing direct installed Settings capture")
+            continue
+        path = str(Path(name).with_name(screenshot).as_posix())
+        picture = read(path)
+        if picture is not None:
+            error = screenshot_error(picture, frame)
+            if error:
+                errors.append(f"{label}: {error}")
     return errors
 
 
@@ -400,6 +461,8 @@ def artifact_errors(read_bytes, expected_source: str) -> tuple[list[str], str | 
             errors.extend(f"{name}: {error}" for error in settings_errors(receipt, read))
         if name == "semantic-winget-installed-identity.json":
             errors.extend(f"{name}: {error}" for error in installed_identity_errors(receipt, members))
+        if name in INSTALLED_LAUNCH_RECEIPTS:
+            errors.extend(f"{name}: {error}" for error in direct_launch_errors(receipt, read, name))
         if name == "semantic-winget-result.json":
             for key in ("primary_error", "cleanup_error"):
                 if key not in receipt or receipt[key] is not None:
@@ -450,6 +513,19 @@ def test_artifact_verifier() -> None:
                         case[f"{phase}_screenshot"] = dict(file=pic, width=320, height=240, pid=trial,
                             sha256=hashlib.sha256(fixture[pic]).hexdigest().upper())
                     receipt["cases"].append(case)
+        if name in INSTALLED_LAUNCH_RECEIPTS:
+            label = "installed-settings-F8.png"
+            path = Path(name).with_name(label).as_posix()
+            fixture[path] = (b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+                             + struct.pack(">II", 400, 320) + path.encode())
+            screen = dict(file=label, width=400, height=320, pid=42,
+                          sha256=hashlib.sha256(fixture[path]).hexdigest().upper())
+            receipt["launches"] = [{
+                "mode": mode, "image_identity_verified": True, "injected_activation_rejected": True,
+                "daemon_exited": True, "worker_observed": mode != "off",
+                "observed_worker_exited": mode != "off", "settings_screenshot": screen if mode == "F8" else None,
+                "click_count": 0, "rejection_samples": 88,
+            } for mode in LAUNCH_MODES]
         if name == "semantic-winget-installed-identity.json":
             receipt["members"] = [
                 dict(member=k, expected_bytes=len(k), installed_bytes=len(k),
@@ -495,7 +571,8 @@ def test_artifact_verifier() -> None:
     settings, installed = "semantic-settings-hosts-result.json", "semantic-winget-installed-identity.json"
 
     def change_receipt(name, mutate):
-        doc = json.loads(fixture[name].decode("utf-16") if name == settings else fixture[name])
+        raw = fixture[name]
+        doc = json.loads(raw.decode("utf-16") if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else raw)
         mutate(doc)
         return artifact_errors(lambda k: json.dumps(doc).encode() if k == name else read(k), source)[0]
 
@@ -521,6 +598,23 @@ def test_artifact_verifier() -> None:
         lambda k: read(k).replace(b'"source_sha":', b'"source_sha":null,"source_sha":')
         if k == archive_result else read(k), source)
     assert duplicate_json == [f"{archive_result}: invalid JSON or encoding"]
+
+    for lane in INSTALLED_LAUNCH_RECEIPTS:
+        for mutate, message in (
+            (lambda d: d.update(direct_installed_path=False), "direct_installed_path is not true"),
+            (lambda d: d.update(launches=[]), "need an observed installed launch"),
+            (lambda d: d["launches"][-1].update(mode="F9"), "wrong installed launch sequence"),
+            (lambda d: d["launches"][2].update(observed_worker_exited=False), "wrong observed_worker_exited"),
+            (lambda d: d["launches"][0].update(worker_observed=True), "wrong worker_observed evidence"),
+            (lambda d: d["launches"][2].update(injected_activation_rejected=False), "input rejection"),
+            (lambda d: d["launches"][1].update(click_count=False), "sampled zero-click evidence"),
+            (lambda d: d["launches"][1].update(settings_screenshot=None), "missing direct installed Settings"),
+        ):
+            assert any(message in fail for fail in change_receipt(lane, mutate)), (lane, message)
+
+    missing_launch, _ = artifact_errors(
+        lambda k: read(k) if k != INSTALLED_LAUNCH_RECEIPTS[1] else read("missing_scoop"), source)
+    assert missing_launch == [f"{INSTALLED_LAUNCH_RECEIPTS[1]}: unreadable or missing (FileNotFoundError)"]
 
     fixture[ARCHIVE + ".sha256"] = b"0" * 64
     fixture["windows-dependencies.json"] = b"invalid json"
