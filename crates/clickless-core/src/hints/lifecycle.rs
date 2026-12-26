@@ -436,6 +436,42 @@ mod tests {
     }
 
     #[test]
+    fn spatial_keyboard_tour_still_needs_a_separate_current_selection() {
+        use super::super::presentation::semantic_frame;
+        let mut controller = Controller::default();
+        let request = controller.begin(SCOPE, 0, 500, 10_000).unwrap();
+        let first_snapshot = snapshot(request, SCOPE);
+        controller
+            .accept(request, SCOPE, 1, first_snapshot)
+            .unwrap();
+        let mut frame =
+            semantic_frame(controller.visible(), &[Rect::new(-200, 0, 600, 400)], false).unwrap();
+
+        let id = frame.step_spatial(false).unwrap();
+        assert!(frame.focus(id));
+        assert_eq!(frame.focused_target(), Some(CANDIDATE.target.id));
+        assert!(controller.selection().is_none()); // Highlight is not an action.
+        assert!(!frame.focus(999)); // An unpainted ID never replaces visible focus.
+        assert_eq!(controller.select_focused(999, SCOPE, 2), Outcome::NoMatch);
+        assert!(controller.selection().is_none());
+
+        let mut changed = SCOPE;
+        changed.window.revision += 1;
+        assert_eq!(controller.select_focused(id, changed, 3), Outcome::Closed);
+        assert!(controller.selection().is_none());
+
+        let request = controller.begin(SCOPE, 4, 500, 10_000).unwrap();
+        let new_snapshot = snapshot(request, SCOPE);
+        controller.accept(request, SCOPE, 5, new_snapshot).unwrap();
+        assert!(matches!(controller.select_focused(id, SCOPE, 6),
+            Outcome::Selected { generation, target } if generation == request.generation() && target.id == id));
+        assert_eq!(
+            controller.selection().unwrap().generation,
+            request.generation()
+        );
+    }
+
+    #[test]
     fn persisted_label_e2e_uses_only_current_id_after_relaunch_and_edit() {
         use crate::hints::alias_book::{
             AliasBook, AppScope, FreshGeneration, Observation, ObservedSelector, Survey,

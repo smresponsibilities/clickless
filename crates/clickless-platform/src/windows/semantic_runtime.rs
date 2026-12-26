@@ -201,6 +201,8 @@ struct Capture {
     search_results: bool,
     search_paged: bool,
     scroll_targets: bool,
+    spatial_targets: bool,
+    layout_fallback: bool,
     result_focused: bool,
     scroll_mode: bool,
     // A suppressed physical Shift may not be visible to GetAsyncKeyState.
@@ -222,6 +224,8 @@ impl Capture {
             search_results: false,
             search_paged: false,
             scroll_targets: false,
+            spatial_targets: false,
+            layout_fallback: false,
             result_focused: false,
             scroll_mode: false,
             result_shifts: [None; 2],
@@ -236,6 +240,7 @@ impl Capture {
         self.ready = false;
         self.query_mode = false;
         self.clear_results();
+        self.layout_fallback = false;
         self.scroll_mode = false;
         self.queue.clear();
     }
@@ -245,6 +250,7 @@ impl Capture {
         self.search_results = false;
         self.search_paged = false;
         self.scroll_targets = false;
+        self.spatial_targets = false;
         self.result_focused = false;
     }
 
@@ -332,7 +338,7 @@ impl Capture {
             && self.ready
             && !self.cancelled
             && !self.query_mode
-            && (self.search_results && !self.scroll_mode
+            && ((self.search_results || self.spatial_targets) && !self.scroll_mode
                 || self.scroll_targets && self.scroll_mode)
             && self.queue.is_empty();
         let repeat_shift = self.result_shifts.contains(&Some(key.id));
@@ -439,8 +445,15 @@ impl Capture {
             && if self.scroll_mode {
                 self.scroll_targets && key.vk == TAB
             } else {
-                self.search_results && matches!(key.vk, TAB | UP | DOWN)
+                (self.search_results || self.spatial_targets) && matches!(key.vk, TAB | UP | DOWN)
             };
+        // A layout without the exact unmodified keys may still browse
+        // badges. Its ordinary letter events must never resolve a badge.
+        let label_key = if self.query_mode || self.layout_fallback {
+            None
+        } else {
+            label(key.vk)
+        };
         let apply_swap = self.query_mode
             && self.query_swap_shown
             && !self.scroll_mode
@@ -460,7 +473,7 @@ impl Capture {
                 || if self.query_mode {
                     query_key.is_some()
                 } else {
-                    label(key.vk).is_some()
+                    label_key.is_some()
                 });
         let owner = if activation || semantic_key {
             Owner::Captured
@@ -516,7 +529,9 @@ impl Capture {
             } else if key.vk == ENTER {
                 if self.query_mode {
                     Intent::SubmitSearch
-                } else if self.result_focused && (self.search_results || self.scroll_targets) {
+                } else if self.result_focused
+                    && (self.search_results || self.scroll_targets || self.spatial_targets)
+                {
                     Intent::ActivateResult
                 } else if self.scroll_mode {
                     // No currently painted, directed selection. Do not pass
@@ -529,7 +544,7 @@ impl Capture {
                 Intent::EditQuery(edit)
             } else if let Some(vk) = query_key {
                 Intent::QueryKey(vk)
-            } else if let Some(letter) = label(key.vk) {
+            } else if let Some(letter) = label_key {
                 Intent::Letter(letter)
             } else {
                 self.cancel();
@@ -1208,6 +1223,7 @@ impl Runtime {
         if self.fixture_input.is_some() {
             crate::gui_error::log_event("semantic fixture: activation accepted");
         }
+        self.capture.layout_fallback = !local.has_label_keys();
         let pending = status_frame(&local.monitor_rects(), SemanticStatus::Scanning)?;
         self.show(&pending)?;
         let until = started + IPC_BUDGET;
@@ -1290,6 +1306,14 @@ impl Runtime {
         // Requesting the edge is not selecting a target: the renderer
         // establishes visibility for this new page before focus is chosen.
         let show_focus_action = session.focused_match.is_some() || backward_edge.is_some();
+        let layout_fallback = !session.local.has_label_keys();
+        let spatial_board =
+            layout_fallback && !session.scroll_mode && session.submitted_query.is_none();
+        let spatial_help = if show_focus_action {
+            "tab / enter"
+        } else {
+            "tab to highlight"
+        };
         let paged_status = |(page, total), focused| {
             format!(
                 "{} / {page} of {total} / pgup pgdn{}{}",
@@ -1306,6 +1330,7 @@ impl Runtime {
             let direction = session.scroll.direction.map(ScrollDirection::name);
             let help = match (direction, focused) {
                 (Some(_), true) => "enter scrolls / tab",
+                (Some(_), false) if layout_fallback => "tab to highlight",
                 (Some(_), false) => "tab or label",
                 (None, true) => "choose direction / tab",
                 (None, false) => "tab / arrows pgup pgdn / f4 f5",
@@ -1325,12 +1350,12 @@ impl Runtime {
             }
         };
         let mut frame = if session.saved_board {
-            semantic_frame_with_status(
-                self.controller.visible(),
-                &monitors,
-                false,
-                Some("saved labels / move only / esc"),
-            )?
+            let status = if spatial_board {
+                format!("saved / move only / {spatial_help}")
+            } else {
+                "saved labels / move only / esc".into()
+            };
+            semantic_frame_with_status(self.controller.visible(), &monitors, false, Some(&status))?
         } else if session.scroll_mode {
             let status = scroll_banner(session.focused_match.is_some() || scroll_offer.is_some());
             semantic_frame_with_status(
@@ -1342,6 +1367,13 @@ impl Runtime {
         } else {
             let text = if let Some(position) = page_position {
                 paged_status(position, show_focus_action)
+            } else if spatial_board {
+                let partial = if snapshot.truncated() {
+                    " / partial"
+                } else {
+                    ""
+                };
+                format!("{} / {spatial_help}{partial}", session.action.label())
             } else {
                 session.action.banner(
                     session.submitted_query.is_some(),
@@ -1385,7 +1417,9 @@ impl Runtime {
             )?;
         }
         if let Some(focused) = wanted_focus
-            && ((!session.scroll_mode && !session.ranked_matches.contains(&focused))
+            && ((!session.scroll_mode
+                && !spatial_board
+                && !session.ranked_matches.contains(&focused))
                 || !frame.focus(focused))
         {
             return Err("Focused semantic result is no longer directly visible".into());
@@ -1395,6 +1429,7 @@ impl Runtime {
             && (page_position.is_some()
                 || frame.step_ranked(&session.ranked_matches, false).is_some());
         let scroll_targets = session.scroll_mode && frame.step_spatial(false).is_some();
+        let spatial_targets = spatial_board && frame.step_spatial(false).is_some();
         let result_focused = frame.focused_target().is_some()
             && (!session.scroll_mode || session.scroll.direction.is_some());
         #[cfg(feature = "test-fixture-target")]
@@ -1422,6 +1457,7 @@ impl Runtime {
         self.capture.search_results = search_results;
         self.capture.search_paged = page_position.is_some();
         self.capture.scroll_targets = scroll_targets;
+        self.capture.spatial_targets = spatial_targets;
         self.capture.result_focused = result_focused;
         self.capture.ready = true;
         #[cfg(feature = "test-fixture-target")]
@@ -1436,7 +1472,14 @@ impl Runtime {
         let scope = session.scope.ok_or("Semantic labels are not ready")?;
         self.watch.still_current(&session.local)?;
         let now = millis(clock);
-        if session.saved_board && !matches!(intent, Intent::Letter(_) | Intent::Backspace) {
+        if session.saved_board
+            && !(matches!(intent, Intent::Letter(_) | Intent::Backspace)
+                || self.capture.spatial_targets
+                    && matches!(
+                        intent,
+                        Intent::NavigateResults { .. } | Intent::ActivateResult
+                    ))
+        {
             return Err("Saved labels move only; reopen standard hints for actions".into());
         }
         if intent == Intent::OpenSavedLabels {
@@ -1512,23 +1555,23 @@ impl Runtime {
             session.scroll.choose(direction);
             return self.redraw();
         }
-        if session.scroll_mode
+        if (session.scroll_mode || self.capture.spatial_targets)
             && let Intent::NavigateResults { backward } = intent
         {
             let frame = session
                 .presentation
                 .as_ref()
-                .ok_or("Scroll regions not presented")?;
-            if !self.capture.scroll_targets
+                .ok_or("Spatial badges not presented")?;
+            if !(self.capture.scroll_targets || self.capture.spatial_targets)
                 || !self.controller.touch(scope, now)
                 || frame.focused_target() != session.focused_match
             {
-                return Err("Scroll regions unavailable".into());
+                return Err("Spatial badges unavailable".into());
             }
             session.focused_match = Some(
                 frame
                     .step_spatial(backward)
-                    .ok_or("No visible scroll region")?,
+                    .ok_or("No directly visible spatial badge")?,
             );
             return self.redraw();
         }
@@ -1761,14 +1804,24 @@ impl Runtime {
                                 self.capture.scroll_targets
                                     && self.capture.result_focused
                                     && session.scroll.direction.is_some()
+                            } else if self.capture.spatial_targets {
+                                self.capture.layout_fallback
+                                    && !session.local.has_label_keys()
+                                    && session.submitted_query.is_none()
+                                    && self.capture.result_focused
                             } else {
-                                session.ranked_matches.contains(id)
+                                self.capture.search_results
+                                    && self.capture.result_focused
+                                    && session.ranked_matches.contains(id)
                             }
                     })
                     .ok_or("Semantic result not visibly focused")?;
                 self.controller.select_focused(focused, scope, now)
             }
             Intent::Letter(key) => {
+                if !session.local.has_label_keys() {
+                    return Err("Native letter-to-label mapping unavailable".into());
+                }
                 session.focused_match = None;
                 self.controller.press(key, scope, now)
             }
@@ -2881,6 +2934,82 @@ mod tests {
         assert!(capture.queue.is_empty());
         assert!(capture.cancelled);
         assert!(!capture.result_focused);
+    }
+
+    #[test]
+    fn alternate_layout_browses_only_painted_spatial_stops_and_never_uses_letters_as_labels() {
+        let setup = || {
+            let mut capture = Capture::new(ACTIVATION);
+            capture.active = true;
+            capture.ready = true;
+            capture.layout_fallback = true;
+            capture.spatial_targets = true;
+            capture
+        };
+
+        for letter in b"ASDFGHJKL" {
+            let mut capture = setup();
+            capture.result_focused = true;
+            assert_eq!(
+                capture.key(key(u32::from(*letter), true, false), true, false, false),
+                None
+            );
+            assert_eq!(
+                capture.key(key(u32::from(*letter), false, false), true, false, false),
+                None
+            );
+            assert!(capture.cancelled);
+            assert!(capture.queue.is_empty());
+        }
+
+        for (vk, expected) in [
+            (TAB, Intent::NavigateResults { backward: false }),
+            (DOWN, Intent::NavigateResults { backward: false }),
+            (UP, Intent::NavigateResults { backward: true }),
+        ] {
+            let mut capture = setup();
+            for down in [true, true, false] {
+                assert_eq!(
+                    capture.key(key(vk, down, false), true, false, false),
+                    Some(true)
+                );
+            }
+            assert_eq!(capture.queue.pop_front(), Some(expected));
+            assert!(capture.queue.is_empty());
+            assert!(capture.owners.is_empty());
+
+            assert_eq!(
+                capture.key(key(ENTER, true, false), true, false, false),
+                Some(true)
+            );
+            assert_eq!(
+                capture.queue.pop_front(),
+                Some(Intent::ToggleClick(Button::Left))
+            );
+            capture.key(key(ENTER, false, false), true, false, false);
+
+            capture.result_focused = true;
+            for down in [true, true, false] {
+                assert_eq!(
+                    capture.key(key(ENTER, down, false), true, false, false),
+                    Some(true)
+                );
+            }
+            assert_eq!(capture.queue.pop_front(), Some(Intent::ActivateResult));
+            assert!(capture.queue.is_empty());
+            assert!(capture.owners.is_empty());
+        }
+
+        let mut capture = setup();
+        capture.spatial_targets = false;
+        capture.result_focused = true; // A stale focus bool cannot authorize Enter.
+        capture.key(key(ENTER, true, false), true, false, false);
+        assert_ne!(capture.queue.pop_front(), Some(Intent::ActivateResult));
+
+        let mut capture = setup();
+        capture.key(key(TAB, true, false), true, false, false);
+        capture.key(key(ENTER, true, false), true, false, false);
+        assert!(!capture.pending_matches_presentation(false));
     }
 
     #[test]

@@ -90,7 +90,7 @@ impl DaemonWatch {
         }
         let identity = WindowIdentity::capture(window)?;
         let keyboard_layout = HintKeyboardLayout::capture(identity.thread)
-            .ok_or("Semantic hints need the unmodified letters asdfghjkl in this layout")?;
+            .ok_or("Semantic hints require a stable native keyboard layout")?;
         if !input_desktop(unsafe { GetCurrentThreadId() }) || !input_desktop(identity.thread) {
             return Err("Input desktop changed or unavailable".into());
         }
@@ -214,6 +214,10 @@ impl DaemonScope {
     /// translation, provider queries or input queue attachment in the hook.
     pub fn input_layout_current(&self) -> bool {
         self.keyboard_layout.matches_thread(self.identity.thread)
+    }
+
+    pub fn has_label_keys(&self) -> bool {
+        self.keyboard_layout.label_keys()
     }
 
     pub fn search_character(&self, vk: u8) -> Result<Option<char>, String> {

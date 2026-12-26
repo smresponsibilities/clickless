@@ -22,6 +22,8 @@ public sealed class SemanticFixtureHost : IDisposable {
     private static extern IntPtr ActivateKeyboardLayout(IntPtr layout, uint flags);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)]
     private static extern uint MapVirtualKeyEx(uint key, uint type, IntPtr layout);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    private static extern short VkKeyScanEx(char letter, IntPtr layout);
 
     private readonly Thread thread;
     private readonly ManualResetEventSlim ready = new ManualResetEventSlim(false);
@@ -111,6 +113,11 @@ public sealed class SemanticFixtureHost : IDisposable {
             if (ActivateKeyboardLayout(layout, 0) == IntPtr.Zero || GetKeyboardLayout(0) != layout)
                 throw new InvalidOperationException("Fixture layout did not activate");
         });
+    }
+    public static bool HasDirectLabelKeys(IntPtr layout) {
+        foreach (char label in "asdfghjkl")
+            if (VkKeyScanEx(label, layout) != (short)Char.ToUpperInvariant(label)) return false;
+        return true;
     }
     public static int FixtureDeadKey(IntPtr layout) {
         foreach (uint vk in new uint[] {0xba, 0xbb, 0xbc, 0xbd, 0xbe, 0xbf, 0xc0, 0xdb, 0xdc, 0xdd, 0xde, 0xdf, 0xe2})

@@ -40,29 +40,45 @@ fn direct_query_character(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct HintKeyboardLayout(usize);
+pub(super) struct HintKeyboardLayout {
+    handle: usize,
+    label_keys: bool,
+}
 
 impl HintKeyboardLayout {
     #[cfg(test)]
     pub(super) fn synthetic(layout: usize) -> Self {
-        Self(layout)
+        Self {
+            handle: layout,
+            label_keys: true,
+        }
     }
 
     pub(super) fn capture(thread: u32) -> Option<Self> {
         let layout = unsafe { GetKeyboardLayout(thread) };
-        if layout.is_null() || !label_alphabet_available(|ch| unsafe { VkKeyScanExW(ch, layout) }) {
+        if layout.is_null() {
             return None;
         }
-        // A layout change while reading mappings is not accepted.
-        (unsafe { GetKeyboardLayout(thread) } == layout).then_some(Self(layout as usize))
+        let label_keys = label_alphabet_available(|ch| unsafe { VkKeyScanExW(ch, layout) });
+        // A layout change while reading mappings is not accepted. A real
+        // stable layout without these letters can only tour painted badges
+        // using the named Tab/arrow keys, never guessed letter mappings.
+        (unsafe { GetKeyboardLayout(thread) } == layout).then_some(Self {
+            handle: layout as usize,
+            label_keys,
+        })
     }
 
     pub(super) fn matches_thread(self, thread: u32) -> bool {
-        (unsafe { GetKeyboardLayout(thread) }) as usize == self.0
+        (unsafe { GetKeyboardLayout(thread) }) as usize == self.handle
+    }
+
+    pub(super) fn label_keys(self) -> bool {
+        self.label_keys
     }
 
     pub(super) fn query_character(self, vk: u8) -> Option<char> {
-        let layout = self.0 as _;
+        let layout = self.handle as _;
         direct_query_character(
             vk,
             |ch| unsafe { VkKeyScanExW(ch, layout) },
@@ -80,7 +96,7 @@ mod tests {
     }
 
     #[test]
-    fn only_exact_unmodified_latin_label_keys_allow_the_global_hint_mode() {
+    fn only_exact_unmodified_latin_label_keys_allow_typed_badge_selection() {
         assert!(label_alphabet_available(latin));
         for invalid in [-1, i16::from(b'S') | 0x100, i16::from(b'T')] {
             assert!(!label_alphabet_available(|ch| if ch == u16::from(b's') {

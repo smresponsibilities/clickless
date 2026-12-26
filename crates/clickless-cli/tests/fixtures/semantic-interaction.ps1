@@ -1110,6 +1110,62 @@ label = "g"
         Until 'previous layout session fully closed' 3500 {
             -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
         }
+        # Real layout without the unmodified Latin label map. Use the
+        # fixture's own foreground thread on this disposable desktop only.
+        $nonLatinStart = [SemanticOracle]::Cursor()
+        $nonLatinClickCount = $form.ClickCount
+        $nonLatinDown = $button.MouseDownCount
+        $nonLatinUp = $button.MouseUpCount
+        try {
+            Assert-Foreground
+            $russian = $form.LoadFixtureLayout('00000419')
+            if ($russian -eq $originalLayout -or [SemanticFixtureHost]::HasDirectLabelKeys($russian)) {
+                throw 'Fixture did not obtain a distinct Cyrillic layout lacking direct Latin labels'
+            }
+            $form.SetFixtureLayout($russian)
+            $workerBeforeLetter = Worker-PreparedCount
+            [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+            Until 'ordinary hints with no direct Latin keys' 2500 { Has-Label }
+            [SemanticOracle]::Key($form.Handle, 0x09, $nonce)
+            Until 'Cyrillic Tab paints the first actual target focus' 1500 { (Get-FocusedButton) -eq 'target' }
+            # The exact virtual key used for label a with a Latin layout
+            # must not activate even when this spatial target is focused.
+            [SemanticOracle]::Key($form.Handle, 0x41, $nonce)
+            Until 'a Latin-position key closes without activating a spatial target' 2000 {
+                -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+            }
+            $still = [SemanticOracle]::Cursor()
+            if ($still.X -ne $nonLatinStart.X -or $still.Y -ne $nonLatinStart.Y -or
+                $form.ClickCount -ne $nonLatinClickCount) {
+                throw 'Unsupported letter activated the focused native target'
+            }
+            Until 'worker ready for fresh Cyrillic activation' 3500 { (Worker-PreparedCount) -gt $workerBeforeLetter }
+            [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+            Until 'fresh Cyrillic hints after cancel' 2000 { Has-Label }
+            [SemanticOracle]::Key($form.Handle, 0x09, $nonce)
+            Until 'fresh Cyrillic Tab highlights only the target' 1500 { (Get-FocusedButton) -eq 'target' }
+            Save-Fixture 'parity-alt-layout-tab-highlight.png'
+            $still = [SemanticOracle]::Cursor()
+            if ($still.X -ne $nonLatinStart.X -or $still.Y -ne $nonLatinStart.Y -or
+                $form.ClickCount -ne $nonLatinClickCount) {
+                throw 'Cyrillic Tab emitted output before Enter'
+            }
+            [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
+            Until 'separate Enter moves to the exact independently verified point' 2000 {
+                $moved = [SemanticOracle]::Cursor()
+                $moved.X -eq $expectedX -and $moved.Y -eq $expectedY -and
+                    -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+            }
+            if ($form.ClickCount -ne $nonLatinClickCount -or $button.MouseDownCount -ne $nonLatinDown -or
+                $button.MouseUpCount -ne $nonLatinUp) {
+                throw 'Alternate-layout move recorded unexpected button input'
+            }
+        } finally {
+            if ($form.KeyboardLayout -ne $originalLayout) {
+                Assert-Foreground
+                $form.SetFixtureLayout($originalLayout)
+            }
+        }
         $pageStartPoint = [SemanticOracle]::Cursor()
         $pageStartClicks = $form.ClickCount
         $form.ClientSize = New-Object Drawing.Size(620, 430)
@@ -1219,6 +1275,8 @@ label = "g"
             read_only_alias_preview_denied_unattested_process = $true
             french_direct_accent_after_rejected_dead_key = $true
             layout_change_before_selection_caused_zero_output = $true
+            no_latin_layout_letter_did_not_dispatch = $true
+            no_latin_layout_tab_and_separate_enter_moved_to_exact_point_without_click = $true
             ranked_search_pages_showed_disjoint_results = $true
             ranked_keyboard_edges_crossed_both_directions_without_output = $true
             page_change_cleared_previously_armed_click = $true
