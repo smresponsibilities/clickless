@@ -96,7 +96,22 @@ fn check_semantic_aliases(path: &std::path::Path) -> Result<(), String> {
         .read_to_end(&mut content)
         .map_err(|_| "Cannot read alias draft file")?;
     let text = std::str::from_utf8(&content).map_err(|_| "Alias draft is not UTF-8")?;
-    let book = AliasBook::parse(text).map_err(|error| format!("Invalid alias draft: {error:?}"))?;
+    let book = AliasBook::parse_with_location(text).map_err(|issue| {
+        use clickless_core::hints::alias_book::DraftLocation;
+        let error = issue.error;
+        match issue.location {
+            Some(DraftLocation::Line(line)) => {
+                format!("Invalid alias draft: {error:?} (line {line})")
+            }
+            Some(DraftLocation::Rule(rule)) => {
+                format!("Invalid alias draft: {error:?} (rule {rule})")
+            }
+            Some(DraftLocation::RulePair { first, second }) => {
+                format!("Invalid alias draft: {error:?} (rules {first} and {second})")
+            }
+            None => format!("Invalid alias draft: {error:?}"),
+        }
+    })?;
     let count = book.rule_count();
     let noun = if count == 1 { "rule" } else { "rules" };
     println!("Alias draft valid: {count} {noun}. No labels activated.");
@@ -137,11 +152,39 @@ fn alias_preview_message(
             "no complete verified provider-point discovery for this window"
         }
         AliasPreview::AmbiguousTarget => "multiple local rules resolve to the same live target",
+        AliasPreview::RulesChanged => "local alias file changed during the preview; check it again",
     };
     (
         format!("Saved label preview: {reason}. No labels activated."),
         false,
     )
+}
+
+#[cfg(any(all(windows, feature = "semantic-hints"), test))]
+fn alias_report_message(
+    report: &clickless_core::hints::alias_book::AliasPreviewReport,
+) -> (String, bool) {
+    use clickless_core::hints::alias_book::AliasRouteStatus;
+    use std::fmt::Write;
+    let (mut message, ready) = alias_preview_message(report.summary());
+    for row in report.rows() {
+        let reason = match row.status {
+            AliasRouteStatus::Ready => "eligible",
+            AliasRouteStatus::MissingRoute => "root or child route not found",
+            AliasRouteStatus::RepeatedSiblingId => "route uses an ID repeated among siblings",
+            AliasRouteStatus::IneligibleControl => "no eligible visible control with this role",
+            AliasRouteStatus::Incomplete => "could not verify; reopen the app view and check again",
+        };
+        let _ = write!(message, "\n  Rule {}: {reason}.", row.number);
+    }
+    if report
+        .rows()
+        .iter()
+        .any(|row| row.status == AliasRouteStatus::Incomplete)
+    {
+        message.push_str("\nSaved label mode stays off when the scan is incomplete.");
+    }
+    (message, ready)
 }
 
 #[cfg(all(windows, feature = "semantic-hints"))]
@@ -155,7 +198,7 @@ fn preview_semantic_aliases() -> Result<(), String> {
         clickless_platform::windows::hint_probe::transport::preview_foreground_saved_labels(
             &executable,
         )?;
-    let (message, passed) = alias_preview_message(preview);
+    let (message, passed) = alias_report_message(&preview);
     println!("{message}");
     if passed {
         Ok(())
@@ -168,6 +211,41 @@ fn preview_semantic_aliases() -> Result<(), String> {
 mod preview_tests {
     use super::alias_preview_message;
     use clickless_core::hints::alias_book::AliasPreview;
+
+    #[test]
+    fn detailed_preview_distinguishes_repairable_rows_and_refuses_incomplete_survey() {
+        use clickless_core::hints::alias_book::{
+            AliasPreviewReport, AliasRouteRow, AliasRouteStatus::*,
+        };
+        let row = |number, status| AliasRouteRow { number, status };
+        let report = AliasPreviewReport::from_rows(vec![
+            row(1, Ready),
+            row(3, MissingRoute),
+            row(4, RepeatedSiblingId),
+            row(6, IneligibleControl),
+            row(7, Incomplete),
+        ])
+        .unwrap();
+        let (message, pass) = super::alias_report_message(&report);
+        assert!(!pass);
+        for text in [
+            "1/5",
+            "Rule 1: eligible",
+            "Rule 3: root or child route not found",
+            "Rule 4: route uses an ID repeated among siblings",
+            "Rule 6: no eligible visible control",
+            "Rule 7: could not verify",
+            "Saved label mode stays off",
+            "No labels activated",
+        ] {
+            assert!(message.contains(text), "missing {text}");
+        }
+        let good = AliasPreviewReport::from_rows(vec![row(7, Ready)]).unwrap();
+        assert!(super::alias_report_message(&good).1);
+        let changed = AliasPreviewReport::summary_only(AliasPreview::RulesChanged);
+        let (message, pass) = super::alias_report_message(&changed);
+        assert!(!pass && message.contains("changed during the preview"));
+    }
 
     #[test]
     fn full_count_is_required_and_preview_text_never_prints_selector_data() {

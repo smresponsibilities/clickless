@@ -4,7 +4,9 @@ mod failure;
 mod job;
 mod pipe;
 
-use clickless_core::hints::alias_book::{AliasPreview, MAX_RULES, ResolvedLabels};
+use clickless_core::hints::alias_book::{
+    AliasPreview, AliasPreviewReport, MAX_RULES, ResolvedLabels,
+};
 use clickless_core::hints::scroll::ScrollReceipt;
 use clickless_core::hints::search::SearchAnswer;
 use clickless_core::hints::snapshot::{DiscoverySnapshot, SelectionToken};
@@ -171,8 +173,7 @@ pub fn worker_entry() -> Option<Result<(), String>> {
                     let session = provider.as_mut().ok_or("Provider unavailable")?;
                     Ok(session
                         .preview_saved_labels(request.epoch, generation)?
-                        .encode()
-                        .to_vec())
+                        .encode())
                 })(),
                 Kind::SavedLabels => (|| {
                     let generation = u64::from_le_bytes(
@@ -515,12 +516,15 @@ impl Worker {
         &mut self,
         generation: u64,
         until: Instant,
-    ) -> Result<AliasPreview, String> {
+    ) -> Result<AliasPreviewReport, String> {
         self.transact(
             Kind::PreviewSavedLabels,
             &generation.to_le_bytes(),
             until,
-            |bytes| AliasPreview::decode(bytes).ok_or_else(|| "Invalid saved label preview".into()),
+            |bytes| {
+                AliasPreviewReport::decode(bytes)
+                    .ok_or_else(|| "Invalid saved label preview".into())
+            },
         )
     }
 
@@ -611,7 +615,7 @@ fn empty_reply(bytes: &[u8]) -> Result<(), String> {
 /// Separate, read-only user command. Owns no hook, overlay or input adapter.
 pub fn preview_foreground_saved_labels(
     executable: &std::path::Path,
-) -> Result<AliasPreview, String> {
+) -> Result<AliasPreviewReport, String> {
     use clickless_core::hints::snapshot::{PointOrigin, SemanticRole};
 
     super::verify_startup_dpi()?;
@@ -631,7 +635,7 @@ pub fn preview_foreground_saved_labels(
             row.point_origin != PointOrigin::ProviderPoint || row.role == SemanticRole::Other
         }) {
         worker.cancel(Instant::now() + Duration::from_millis(500))?;
-        AliasPreview::IncompleteDiscovery
+        AliasPreviewReport::summary_only(AliasPreview::IncompleteDiscovery)
     } else {
         worker.preview_saved_labels(1, Instant::now() + Duration::from_millis(500))?
     };

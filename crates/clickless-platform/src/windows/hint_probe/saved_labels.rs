@@ -10,7 +10,8 @@ use ::windows::Win32::UI::Accessibility::{
     UIA_WindowControlTypeId,
 };
 use clickless_core::hints::alias_book::{
-    AliasBook, AliasPreview, AppScope, MAX_ALIAS_FILE_BYTES, ResolvedLabels,
+    AliasBook, AliasPreview, AliasRouteRow, AliasRouteStatus, AppScope, MAX_ALIAS_FILE_BYTES,
+    ResolvedLabels,
 };
 use std::fs::{self, OpenOptions};
 use std::io::Read;
@@ -182,6 +183,11 @@ fn read_rules(path: &Path) -> Option<Vec<u8>> {
     (content.len() <= MAX_ALIAS_FILE_BYTES).then_some(content)
 }
 
+enum RouteLookup {
+    Found(IUIAutomationElement),
+    Unresolved(AliasRouteStatus),
+}
+
 struct RouteWalker<'a> {
     automation: &'a IUIAutomation2,
     root: IUIAutomationElement,
@@ -242,36 +248,63 @@ impl<'a> RouteWalker<'a> {
         &mut self,
         route: &[String],
         guard: &impl Fn() -> Result<(), String>,
-    ) -> Option<IUIAutomationElement> {
-        let (root_id, children) = route.split_first()?;
-        guard().ok()?;
+    ) -> Result<RouteLookup, String> {
+        use AliasRouteStatus::{Incomplete, IneligibleControl, MissingRoute, RepeatedSiblingId};
+        use RouteLookup::{Found, Unresolved};
+        guard()?;
+        let Some((root_id, children)) = route.split_first() else {
+            return Ok(Unresolved(MissingRoute));
+        };
         if !self.root_id.iter().copied().eq(root_id.encode_utf16()) {
-            return None;
+            return Ok(Unresolved(MissingRoute));
         }
         let mut parent = self.root.clone();
         for id in children {
-            guard().ok()?;
-            let cached = unsafe { parent.BuildUpdatedCache(&self.cache) }.ok()?;
-            let children = unsafe { cached.GetCachedChildren() }.ok()?;
-            let count = usize::try_from(unsafe { children.Length() }.ok()?).ok()?;
+            guard()?;
+            let Ok(cached) = (unsafe { parent.BuildUpdatedCache(&self.cache) }) else {
+                return Ok(Unresolved(Incomplete));
+            };
+            let children = match unsafe { cached.GetCachedChildren() } {
+                Ok(children) => children,
+                // UIA documents an S_OK/null array when child caching was
+                // requested and there are no children.
+                Err(error) if error.code().0 == 0 => return Ok(Unresolved(MissingRoute)),
+                Err(_) => return Ok(Unresolved(Incomplete)),
+            };
+            let Some(count) = (unsafe { children.Length() })
+                .ok()
+                .and_then(|n| usize::try_from(n).ok())
+            else {
+                return Ok(Unresolved(Incomplete));
+            };
             if count > MAX_SIBLINGS || count > self.remaining {
-                return None;
+                return Ok(Unresolved(Incomplete));
             }
             self.remaining -= count;
             let mut matching = None;
             let expected: Vec<_> = id.encode_utf16().collect();
             for index in 0..count {
-                guard().ok()?;
-                let child = unsafe { children.GetElement(index as i32) }.ok()?;
-                let actual = unsafe { child.CachedAutomationId() }.ok()?;
+                guard()?;
+                let Ok(child) = (unsafe { children.GetElement(index as i32) }) else {
+                    return Ok(Unresolved(Incomplete));
+                };
+                let Ok(actual) = (unsafe { child.CachedAutomationId() }) else {
+                    return Ok(Unresolved(Incomplete));
+                };
                 if &*actual == expected.as_slice() && matching.replace(child).is_some() {
-                    return None;
+                    return Ok(Unresolved(RepeatedSiblingId));
                 }
             }
-            parent = matching?;
-            let role = unsafe { parent.CachedControlType() }.ok()?;
-            if unsafe { parent.CachedProcessId() }.ok()? != self.pid
-                || password_status(&parent) != Some(false)
+            let Some(matched) = matching else {
+                return Ok(Unresolved(MissingRoute));
+            };
+            let (Ok(role), Ok(pid)) = (unsafe { matched.CachedControlType() }, unsafe {
+                matched.CachedProcessId()
+            }) else {
+                return Ok(Unresolved(Incomplete));
+            };
+            if pid != self.pid
+                || password_status(&matched) != Some(false)
                 || [
                     UIA_DocumentControlTypeId,
                     UIA_EditControlTypeId,
@@ -279,24 +312,32 @@ impl<'a> RouteWalker<'a> {
                 ]
                 .contains(&role)
             {
-                return None;
+                return Ok(Unresolved(IneligibleControl));
             }
+            parent = matched;
         }
-        Some(parent)
+        Ok(Found(parent))
     }
 
     fn root_still_current(&self) -> bool {
         unsafe { self.root.CurrentAutomationId() }.is_ok_and(|id| &*id == self.root_id.as_slice())
     }
 
-    fn same_target(&self, resolved: &IUIAutomationElement, retained: &RetainedCandidate) -> bool {
-        unsafe { self.automation.CompareElements(&retained.element, resolved) }
-            .is_ok_and(|same| same.as_bool())
-            && live_runtime_id(resolved).as_ref() == Some(&retained.runtime_id)
-            && unsafe { resolved.CachedControlType() }
-                .ok()
-                .and_then(semantic_role)
-                == Some(retained.candidate.role)
+    fn same_target(
+        &self,
+        resolved: &IUIAutomationElement,
+        retained: &RetainedCandidate,
+    ) -> Option<bool> {
+        let native_same = unsafe { self.automation.CompareElements(&retained.element, resolved) }
+            .ok()?
+            .as_bool();
+        let runtime_id = live_runtime_id(resolved)?;
+        let role = unsafe { resolved.CachedControlType() }.ok()?;
+        Some(
+            native_same
+                && runtime_id == retained.runtime_id
+                && semantic_role(role) == Some(retained.candidate.role),
+        )
     }
 }
 
@@ -312,7 +353,7 @@ pub(super) enum Resolution {
     Resolved {
         board: ActiveLabels,
         labels: ResolvedLabels,
-        configured: u8,
+        rows: Vec<AliasRouteRow>,
     },
 }
 
@@ -344,37 +385,62 @@ impl ActiveLabels {
         let Some(mut walker) = RouteWalker::new(automation, generation) else {
             return Ok(Resolution::Rejected(AliasPreview::UnattestedRoot));
         };
+        use AliasRouteStatus::{Incomplete, IneligibleControl, Ready};
         let mut resolved = Vec::new();
         let mut routes = Vec::new();
+        let mut rows = Vec::with_capacity(usize::from(configured));
         let mut seen = std::collections::HashSet::with_capacity(usize::from(configured));
-        for rule in book.scoped_rules(&scope) {
-            if let Some(element) = walker.resolve(rule.route, guard) {
-                let Some(runtime_id) = live_runtime_id(&element) else {
-                    return Ok(Resolution::Rejected(AliasPreview::IncompleteDiscovery));
-                };
-                // This exact native candidate preexists in the snapshot.
-                // No geometry, consent, or authority comes from the file.
-                let mut matches = generation.candidates.values().filter(|row| {
-                    row.runtime_id == runtime_id && rule.matches_candidate(&row.candidate)
-                });
-                if let Some(retained) = matches.next()
-                    && matches.next().is_none()
-                    && walker.same_target(&element, retained)
-                {
-                    let id = retained.candidate.target.id;
-                    if !seen.insert(id) {
-                        // Match the transport's duplicate-target check early.
-                        return Ok(Resolution::Rejected(AliasPreview::AmbiguousTarget));
+        for (number, rule) in book.scoped_numbered_rules(&scope) {
+            let status = match walker.resolve(rule.route, guard)? {
+                RouteLookup::Unresolved(reason) => reason,
+                RouteLookup::Found(element) => {
+                    let Some(runtime_id) = live_runtime_id(&element) else {
+                        rows.push(AliasRouteRow {
+                            number,
+                            status: Incomplete,
+                        });
+                        guard()?;
+                        continue;
+                    };
+                    // Build no candidate from file data; only match an
+                    // existing, independently attested native snapshot row.
+                    let mut matches = generation
+                        .candidates
+                        .values()
+                        .filter(|row| row.runtime_id == runtime_id);
+                    match (matches.next(), matches.next()) {
+                        (_, Some(_)) => Incomplete,
+                        (Some(retained), None) if rule.matches_candidate(&retained.candidate) => {
+                            match walker.same_target(&element, retained) {
+                                Some(true) => {
+                                    let id = retained.candidate.target.id;
+                                    if !seen.insert(id) {
+                                        return Ok(Resolution::Rejected(
+                                            AliasPreview::AmbiguousTarget,
+                                        ));
+                                    }
+                                    resolved.push((id, rule.label.to_owned()));
+                                    routes.push((id, rule.route.to_vec()));
+                                    Ready
+                                }
+                                Some(false) => IneligibleControl,
+                                None => Incomplete,
+                            }
+                        }
+                        _ => IneligibleControl,
                     }
-                    resolved.push((id, rule.label.to_owned()));
-                    routes.push((id, rule.route.to_vec()));
                 }
-            }
+            };
+            rows.push(AliasRouteRow { number, status });
             guard()?;
         }
         if !walker.root_still_current() {
             return Err(CHANGED.into());
         }
+        if read_rules(&path).as_deref() != Some(rules.as_slice()) {
+            return Ok(Resolution::Rejected(AliasPreview::RulesChanged));
+        }
+        guard()?;
         Ok(Resolution::Resolved {
             board: Self {
                 path,
@@ -383,7 +449,7 @@ impl ActiveLabels {
                 routes,
             },
             labels: resolved,
-            configured,
+            rows,
         })
     }
 
@@ -406,8 +472,16 @@ impl ActiveLabels {
             return Err(CHANGED.into());
         }
         let mut walker = RouteWalker::new(automation, generation).ok_or(CHANGED)?;
-        let element = walker.resolve(route, guard).ok_or(CHANGED)?;
-        if !walker.same_target(&element, retained) || !walker.root_still_current() {
+        let RouteLookup::Found(element) = walker.resolve(route, guard)? else {
+            return Err(CHANGED.into());
+        };
+        if walker.same_target(&element, retained) != Some(true) || !walker.root_still_current() {
+            return Err(CHANGED.into());
+        }
+        guard()?;
+        // Reject edits observed during the live UIA walk as well as edits
+        // between opening the board and starting this selection.
+        if read_rules(&self.path).as_deref() != Some(self.rules.as_slice()) {
             return Err(CHANGED.into());
         }
         guard()

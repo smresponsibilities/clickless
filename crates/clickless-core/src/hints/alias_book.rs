@@ -22,6 +22,7 @@ pub enum AliasPreview {
     UnattestedRoot,
     IncompleteDiscovery,
     AmbiguousTarget,
+    RulesChanged,
     Routes { configured: u8, eligible: u8 },
 }
 
@@ -39,6 +40,7 @@ impl AliasPreview {
             Self::UnattestedRoot => [5, 0, 0],
             Self::IncompleteDiscovery => [6, 0, 0],
             Self::AmbiguousTarget => [7, 0, 0],
+            Self::RulesChanged => [9, 0, 0],
         }
     }
 
@@ -51,6 +53,7 @@ impl AliasPreview {
             [5, 0, 0] => Self::UnattestedRoot,
             [6, 0, 0] => Self::IncompleteDiscovery,
             [7, 0, 0] => Self::AmbiguousTarget,
+            [9, 0, 0] => Self::RulesChanged,
             [8, configured, eligible]
                 if (1..=MAX_RULES).contains(&usize::from(*configured))
                     && eligible <= configured =>
@@ -62,6 +65,116 @@ impl AliasPreview {
             }
             _ => return None,
         })
+    }
+}
+
+/// Rule ordinal and fixed status only: no AutomationId, label, app or path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AliasRouteStatus {
+    Ready = 1,
+    MissingRoute = 2,
+    RepeatedSiblingId = 3,
+    IneligibleControl = 4,
+    Incomplete = 5,
+}
+impl AliasRouteStatus {
+    fn decode(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::Ready),
+            2 => Some(Self::MissingRoute),
+            3 => Some(Self::RepeatedSiblingId),
+            4 => Some(Self::IneligibleControl),
+            5 => Some(Self::Incomplete),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AliasRouteRow {
+    /// One-based array entry in the whole file, not a scoped-list index.
+    pub number: u8,
+    pub status: AliasRouteStatus,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct AliasPreviewReport {
+    summary: AliasPreview,
+    rows: Vec<AliasRouteRow>,
+}
+
+impl AliasPreviewReport {
+    pub fn summary_only(summary: AliasPreview) -> Self {
+        Self {
+            summary,
+            rows: Vec::new(),
+        }
+    }
+
+    pub fn from_rows(rows: Vec<AliasRouteRow>) -> Option<Self> {
+        if rows.is_empty()
+            || rows.len() > MAX_RULES
+            || rows
+                .iter()
+                .any(|row| !(1..=MAX_RULES as u8).contains(&row.number))
+            || rows.windows(2).any(|pair| pair[0].number >= pair[1].number)
+        {
+            return None;
+        }
+        let eligible = rows
+            .iter()
+            .filter(|row| row.status == AliasRouteStatus::Ready)
+            .count();
+        Some(Self {
+            summary: AliasPreview::Routes {
+                configured: rows.len() as u8,
+                eligible: eligible as u8,
+            },
+            rows,
+        })
+    }
+
+    pub fn summary(&self) -> AliasPreview {
+        self.summary
+    }
+    pub fn rows(&self) -> &[AliasRouteRow] {
+        &self.rows
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut bytes = self.summary.encode().to_vec();
+        for row in &self.rows {
+            bytes.extend_from_slice(&[row.number, row.status as u8]);
+        }
+        bytes
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let (header, wire_rows) = bytes.split_at_checked(3)?;
+        let summary = AliasPreview::decode(header)?;
+        if wire_rows.is_empty() {
+            return Some(Self::summary_only(summary));
+        }
+        let AliasPreview::Routes { configured, .. } = summary else {
+            return None;
+        };
+        if wire_rows.len() != usize::from(configured) * 2 {
+            return None;
+        }
+        let (pairs, []) = wire_rows.as_chunks::<2>() else {
+            return None;
+        };
+        let rows: Vec<_> = pairs
+            .iter()
+            .map(|pair| {
+                Some(AliasRouteRow {
+                    number: pair[0],
+                    status: AliasRouteStatus::decode(pair[1])?,
+                })
+            })
+            .collect::<Option<_>>()?;
+        let report = Self::from_rows(rows)?;
+        (report.summary == summary).then_some(report)
     }
 }
 
@@ -144,6 +257,29 @@ pub enum DraftError {
     LabelConflict,
 }
 
+/// Safe repair coordinates, never TOML excerpts, keys, labels, or any native IDs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DraftLocation {
+    Line(usize),
+    Rule(usize),
+    RulePair { first: usize, second: usize },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DraftIssue {
+    pub error: DraftError,
+    pub location: Option<DraftLocation>,
+}
+
+impl From<DraftError> for DraftIssue {
+    fn from(error: DraftError) -> Self {
+        Self {
+            error,
+            location: None,
+        }
+    }
+}
+
 fn identifier(s: &str) -> bool {
     s.len() <= 96
         && s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
@@ -214,37 +350,68 @@ pub struct LabelSuggestions<'a> {
 
 impl AliasBook {
     pub fn parse(text: &str) -> Result<Self, DraftError> {
+        Self::parse_with_location(text).map_err(|issue| issue.error)
+    }
+
+    pub fn parse_with_location(text: &str) -> Result<Self, DraftIssue> {
         if text.len() > MAX_ALIAS_FILE_BYTES {
-            return Err(DraftError::TooLarge);
+            return Err(DraftError::TooLarge.into());
         }
-        // Never propagate source rows because selectors come from user input.
-        let book: Self = toml::from_str(text).map_err(|_| DraftError::BadFormat)?;
+        // Parser excerpts can contain arbitrary data; keep only a line number.
+        let book: Self = toml::from_str(text).map_err(|error: toml::de::Error| DraftIssue {
+            error: DraftError::BadFormat,
+            location: error.span().map(|span| {
+                let line = text
+                    .as_bytes()
+                    .iter()
+                    .take(span.start)
+                    .filter(|&&b| b == b'\n')
+                    .count()
+                    + 1;
+                DraftLocation::Line(line)
+            }),
+        })?;
         if book.version != 1 {
-            return Err(DraftError::UnsupportedVersion);
+            return Err(DraftError::UnsupportedVersion.into());
         }
         if book.labels.len() > MAX_RULES {
-            return Err(DraftError::TooManyRules);
+            return Err(DraftError::TooManyRules.into());
         }
         for (i, rule) in book.labels.iter().enumerate() {
+            let at = |error| DraftIssue {
+                error,
+                location: Some(DraftLocation::Rule(i + 1)),
+            };
             if AppScope::new(&rule.scope.app, &rule.scope.profile, &rule.scope.build).is_none()
                 || !(2..=MAX_SEGMENTS).contains(&rule.route.len())
                 || !rule.route.iter().all(|segment| identifier(segment))
             {
-                return Err(DraftError::InvalidSelector);
+                return Err(at(DraftError::InvalidSelector));
             }
             if !(1..=3).contains(&rule.label.len())
                 || !rule.label.bytes().all(|key| ALPHABET.contains(&key))
             {
-                return Err(DraftError::InvalidLabel);
+                return Err(at(DraftError::InvalidLabel));
             }
-            for previous in book.labels[..i].iter().filter(|p| p.scope == rule.scope) {
+            for (j, previous) in book.labels[..i]
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.scope == rule.scope)
+            {
+                let pair = |error| DraftIssue {
+                    error,
+                    location: Some(DraftLocation::RulePair {
+                        first: j + 1,
+                        second: i + 1,
+                    }),
+                };
                 if previous.route == rule.route {
-                    return Err(DraftError::DuplicateSelector);
+                    return Err(pair(DraftError::DuplicateSelector));
                 }
                 if previous.label.starts_with(&rule.label)
                     || rule.label.starts_with(&previous.label)
                 {
-                    return Err(DraftError::LabelConflict);
+                    return Err(pair(DraftError::LabelConflict));
                 }
             }
         }
@@ -256,13 +423,26 @@ impl AliasBook {
     }
 
     pub fn scoped_rules<'a>(&'a self, scope: &'a AppScope) -> impl Iterator<Item = ScopedRule<'a>> {
+        self.scoped_numbered_rules(scope).map(|(_, rule)| rule)
+    }
+
+    pub fn scoped_numbered_rules<'a>(
+        &'a self,
+        scope: &'a AppScope,
+    ) -> impl Iterator<Item = (u8, ScopedRule<'a>)> {
         self.labels
             .iter()
-            .filter(move |rule| &rule.scope == scope)
-            .map(|rule| ScopedRule {
-                route: &rule.route,
-                label: &rule.label,
-                role: rule.role,
+            .enumerate()
+            .filter(move |(_, rule)| &rule.scope == scope)
+            .map(|(i, rule)| {
+                (
+                    (i + 1) as u8,
+                    ScopedRule {
+                        route: &rule.route,
+                        label: &rule.label,
+                        role: rule.role,
+                    },
+                )
             })
     }
 
@@ -352,6 +532,72 @@ label = "asd"
 "#;
 
     #[test]
+    fn preview_report_keeps_file_ordinals_and_rejects_noncanonical_wire_rows() {
+        let row = |number, status| AliasRouteRow { number, status };
+        use AliasRouteStatus::*;
+        let expected = AliasPreviewReport::from_rows(vec![
+            row(2, Ready),
+            row(4, RepeatedSiblingId),
+            row(64, Incomplete),
+        ])
+        .unwrap();
+        let bytes = expected.encode();
+        assert_eq!(bytes, [8, 3, 1, 2, 1, 4, 3, 64, 5]);
+        assert_eq!(AliasPreviewReport::decode(&bytes), Some(expected));
+        assert!(AliasPreview::decode(&bytes).is_none()); // Older reader fails closed.
+        for mutated in [
+            vec![8, 3, 2, 2, 1, 4, 3, 64, 5], // false eligible count
+            vec![8, 3, 1, 2, 1, 2, 3, 64, 5], // repeated ordinal
+            vec![8, 3, 1, 2, 1, 1, 3, 64, 5], // reversed ordinal
+            vec![8, 3, 1, 0, 1, 4, 3, 64, 5], // zero ordinal
+            vec![8, 3, 1, 2, 1, 4, 3, 65, 5], // out of file envelope
+            vec![8, 3, 1, 2, 1, 4, 3, 64, 6], // invented code
+            vec![8, 3, 1, 2, 1, 4, 3, 64],    // truncated
+            vec![7, 0, 0, 2, 1],              // rejection cannot carry detail
+            vec![8, 2, 1, 2, 1, 4, 3, 64, 5], // excess rows
+        ] {
+            assert!(
+                AliasPreviewReport::decode(&mutated).is_none(),
+                "{mutated:?}"
+            );
+        }
+        let max = AliasPreviewReport::from_rows((1..=64).map(|n| row(n, Ready)).collect()).unwrap();
+        assert_eq!(max.encode().len(), 131);
+        let fixed = max.encode();
+        assert_eq!(AliasPreviewReport::decode(&fixed), Some(max));
+        let legacy = AliasPreviewReport::summary_only(AliasPreview::Routes {
+            configured: 3,
+            eligible: 1,
+        });
+        assert_eq!(AliasPreviewReport::decode(&[8, 3, 1]), Some(legacy));
+    }
+
+    #[test]
+    fn scoped_rules_keep_original_interleaved_draft_ordinals() {
+        let off_scope = r#"
+[[labels]]
+scope = { app = "org.example.other", profile = "lab", build = "v2.1" }
+route = ["ExampleRoot", "Control"]
+role = "button"
+label = "a"
+"#;
+        let same_scope = r#"
+[[labels]]
+scope = { app = "org.example.editor", profile = "lab", build = "v2.1" }
+route = ["ExampleRoot", "Different"]
+role = "button"
+label = "g"
+"#;
+        let book = AliasBook::parse(&format!("{RULE}{off_scope}{same_scope}")).unwrap();
+        assert_eq!(
+            book.scoped_numbered_rules(&scope("lab", "v2.1"))
+                .map(|(number, _)| number)
+                .collect::<Vec<_>>(),
+            vec![1, 3],
+        );
+    }
+
+    #[test]
     fn preview_wire_never_admits_extra_or_impossible_native_evidence() {
         for expected in [
             AliasPreview::FileUnavailable,
@@ -361,6 +607,7 @@ label = "asd"
             AliasPreview::UnattestedRoot,
             AliasPreview::IncompleteDiscovery,
             AliasPreview::AmbiguousTarget,
+            AliasPreview::RulesChanged,
             AliasPreview::Routes {
                 configured: 1,
                 eligible: 0,
@@ -378,7 +625,8 @@ label = "asd"
             [8, 0, 0],
             [8, 1, 2],
             [8, 65, 1],
-            [9, 0, 0],
+            [9, 1, 0], // RulesChanged cannot carry counts.
+            [10, 0, 0],
         ] {
             assert!(AliasPreview::decode(&malformed).is_none());
         }

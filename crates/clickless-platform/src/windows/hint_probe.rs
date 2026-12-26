@@ -29,7 +29,9 @@ use ::windows::Win32::UI::Accessibility::{
 };
 use ::windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use clickless_core::grid::Rect;
-use clickless_core::hints::alias_book::{AliasPreview, ResolvedLabels};
+use clickless_core::hints::alias_book::{
+    AliasPreview, AliasPreviewReport, AliasRouteStatus, ResolvedLabels,
+};
 use clickless_core::hints::geometry::{provisional_center, reported_point_bounds, visible_bounds};
 use clickless_core::hints::scroll::{ScrollDirection, ScrollReceipt};
 use clickless_core::hints::search::{MAX_NAME_BYTES, SearchAnswer};
@@ -1082,7 +1084,15 @@ impl ProbeSession {
     pub fn open_saved_labels(&mut self, epoch: u64, id: u64) -> Result<ResolvedLabels, String> {
         let mut generation = self.take_label_generation(epoch, id)?;
         match self.resolve_saved_labels(&generation)? {
-            saved_labels::Resolution::Resolved { board, labels, .. } if !labels.is_empty() => {
+            saved_labels::Resolution::Resolved {
+                board,
+                labels,
+                rows,
+            } if !labels.is_empty()
+                && !rows
+                    .iter()
+                    .any(|row| row.status == AliasRouteStatus::Incomplete) =>
+            {
                 generation.saved_labels = Some(board);
                 self.retained = Some(generation);
                 Ok(labels)
@@ -1093,17 +1103,19 @@ impl ProbeSession {
 
     /// The dedicated preview permanently consumes its native generation.
     /// A query reply never retains an action or the resolved control IDs.
-    pub fn preview_saved_labels(&mut self, epoch: u64, id: u64) -> Result<AliasPreview, String> {
+    pub fn preview_saved_labels(
+        &mut self,
+        epoch: u64,
+        id: u64,
+    ) -> Result<AliasPreviewReport, String> {
         let generation = self.take_label_generation(epoch, id)?;
-        Ok(match self.resolve_saved_labels(&generation)? {
-            saved_labels::Resolution::Rejected(reason) => reason,
-            saved_labels::Resolution::Resolved {
-                configured, labels, ..
-            } => AliasPreview::Routes {
-                configured,
-                eligible: labels.len() as u8,
-            },
-        })
+        match self.resolve_saved_labels(&generation)? {
+            saved_labels::Resolution::Rejected(reason) => {
+                Ok(AliasPreviewReport::summary_only(reason))
+            }
+            saved_labels::Resolution::Resolved { rows, .. } => AliasPreviewReport::from_rows(rows)
+                .ok_or_else(|| "Invalid saved label preview".into()),
+        }
     }
 
     /// Explicit query only: names stay inside the authenticated worker.
