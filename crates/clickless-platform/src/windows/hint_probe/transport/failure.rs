@@ -1,4 +1,8 @@
 //! Fixed allowlist of text-free provider failure codes. Never forward arbitrary errors.
+use super::super::focus_scope::{
+    AFTER_MISSING, AFTER_REVISION, AFTER_WINDOW, BEFORE_MISSING, BEFORE_REVISION, BEFORE_WINDOW,
+    TERMINAL_DELIVERED,
+};
 const REASONS: &[&str] = &[
     "AccessDenied",
     "Candidate evidence changed",
@@ -248,15 +252,64 @@ const REASONS: &[&str] = &[
     "Worker server identity mismatch",
     "Worker unavailable",
     "Wrong dense fixture window",
+    "Invalid focus request",
+    "Invalid focus token",
+    "Semantic focus deadline expired",
+    "Read-only fixture scope cannot focus",
+    "Native focus requires a provider point",
+    "Selected control is not keyboard focusable",
+    "Held button or modifier prevents semantic focus",
+    "Native focus delivery uncertain",
+    "Native focus readback unavailable",
+    "Native focus did not resolve to selected control",
 ];
 
-pub(super) fn encode(reason: &str) -> [u8; 1] {
+use clickless_core::hints::search_policy::{POLICY_UNAVAILABLE, SEARCH_BLOCKED};
+use clickless_core::hints::search_witness::NAME_CHANGED;
+const SEARCH_CHANGED: [u8; 2] = [255, 1];
+const SEARCH_EXCLUDED: [u8; 2] = [255, 2];
+const SEARCH_POLICY_UNAVAILABLE: [u8; 2] = [255, 3];
+// Keep established single-byte failure codes stable. Focus scope has
+// its own contiguous subtypes in the existing extended-code space.
+const FIRST_FOCUS_SUBTYPE: u8 = 5;
+const FOCUS_SCOPES: [&str; 7] = [
+    BEFORE_MISSING,
+    BEFORE_WINDOW,
+    BEFORE_REVISION,
+    AFTER_MISSING,
+    AFTER_WINDOW,
+    AFTER_REVISION,
+    TERMINAL_DELIVERED,
+];
+
+// Code zero is the unknown failure; 255 has no standalone meaning. Prevent wraparound
+// at compile time if another worker failure is added.
+const _: () = assert!(REASONS.len() < u8::MAX as usize);
+
+pub(super) fn encode(reason: &str) -> Vec<u8> {
+    match reason {
+        NAME_CHANGED => return SEARCH_CHANGED.to_vec(),
+        SEARCH_BLOCKED => return SEARCH_EXCLUDED.to_vec(),
+        POLICY_UNAVAILABLE => return SEARCH_POLICY_UNAVAILABLE.to_vec(),
+        _ => {}
+    }
+    if let Some(index) = FOCUS_SCOPES.iter().position(|value| *value == reason) {
+        return vec![255, FIRST_FOCUS_SUBTYPE + index as u8];
+    }
     let code = REASONS.iter().position(|value| *value == reason);
-    [code.map_or(0, |index| (index + 1) as u8)]
+    vec![code.map_or(0, |index| (index + 1) as u8)]
 }
 
 pub(super) fn decode(bytes: &[u8]) -> &'static str {
     match bytes {
+        [255, 1] => NAME_CHANGED,
+        [255, 2] => SEARCH_BLOCKED,
+        [255, 3] => POLICY_UNAVAILABLE,
+        [255, subtype] => subtype
+            .checked_sub(FIRST_FOCUS_SUBTYPE)
+            .and_then(|index| FOCUS_SCOPES.get(usize::from(index)))
+            .copied()
+            .unwrap_or("Invalid worker failure payload"),
         [0] => "Worker rejected request (unknown provider failure)",
         [code] => REASONS
             .get(usize::from(*code) - 1)
@@ -280,5 +333,25 @@ mod tests {
         assert_eq!(decode(&[255]), "Invalid worker failure code");
         assert_eq!(decode(&[]), "Invalid worker failure payload");
         assert_eq!(decode(&[1, 2]), "Invalid worker failure payload");
+        assert_eq!(encode(NAME_CHANGED), SEARCH_CHANGED);
+        assert_eq!(decode(&SEARCH_CHANGED), NAME_CHANGED);
+        assert_eq!(encode(SEARCH_BLOCKED), SEARCH_EXCLUDED);
+        assert_eq!(decode(&SEARCH_EXCLUDED), SEARCH_BLOCKED);
+        assert_eq!(encode(POLICY_UNAVAILABLE), SEARCH_POLICY_UNAVAILABLE);
+        assert_eq!(decode(&SEARCH_POLICY_UNAVAILABLE), POLICY_UNAVAILABLE);
+        assert_eq!(decode(&[255, 4]), "Invalid worker failure payload");
+        assert_eq!(decode(&[255, 1, 0]), "Invalid worker failure payload");
+    }
+
+    #[test]
+    fn focus_scope_phases_roundtrip_without_logging_handles_or_numbers() {
+        for (i, reason) in FOCUS_SCOPES.into_iter().enumerate() {
+            let wire = [255, FIRST_FOCUS_SUBTYPE + i as u8];
+            assert_eq!(encode(reason), wire);
+            assert_eq!(decode(&wire), reason);
+        }
+        assert_eq!(decode(&[255, 12]), "Invalid worker failure payload");
+        assert_eq!(encode(TERMINAL_DELIVERED), [255, 11]);
+        assert_eq!(encode("Native focus before dispatch: HWND 4711"), [0]);
     }
 }

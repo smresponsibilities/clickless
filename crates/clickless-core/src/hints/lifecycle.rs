@@ -161,6 +161,43 @@ impl Controller {
         Ok(())
     }
 
+    /// Replace a live presentation, not its scope or action evidence.
+    /// Unknown IDs, partial scans and stale replies cannot create a new board.
+    pub fn open_saved_labels(
+        &mut self,
+        scope: Scope,
+        now_ms: u64,
+        labels: &[(u64, &str)],
+    ) -> Result<(), Failure> {
+        self.invalidate_if_changed(scope, now_ms);
+        let active = self.active.as_mut().ok_or(Failure::Stale)?;
+        if active.snapshot.truncated() || labels.len() > active.snapshot.candidates().len() {
+            self.cancel();
+            return Err(Failure::InvalidSnapshot(BuildError::InvalidAlias));
+        }
+        let targets = labels
+            .iter()
+            .filter_map(|(id, _)| {
+                active
+                    .snapshot
+                    .candidates()
+                    .iter()
+                    .find(|c| c.target.id == *id && super::alias_book::can_label(c))
+                    .map(|c| c.target)
+            })
+            .collect();
+        match HintSession::saved_labels(active.snapshot.generation(), targets, labels) {
+            Ok(session) => {
+                active.session = session;
+                Ok(())
+            }
+            Err(error) => {
+                self.cancel();
+                Err(Failure::InvalidSnapshot(error))
+            }
+        }
+    }
+
     pub fn invalidate_if_changed(&mut self, scope: Scope, now_ms: u64) {
         if self.observe_clock(now_ms).is_err() {
             return;
@@ -228,6 +265,34 @@ impl Controller {
         };
         let generation = active.snapshot.generation();
         let outcome = active.session.press(key, generation);
+        self.record_outcome(outcome, scope, now_ms)
+    }
+
+    /// Select the explicitly focused result without replaying label keystrokes.
+    /// The caller must first confirm this ID is visibly focused in the acknowledged
+    /// frame. This independently enforces generation, filter, and prefix scope.
+    pub fn select_focused(&mut self, id: u64, scope: Scope, now_ms: u64) -> Outcome {
+        self.invalidate_if_changed(scope, now_ms);
+        let Some(active) = &self.active else {
+            return Outcome::Closed;
+        };
+        let Some(hint) = active.session.visible().find(|hint| hint.target.id == id) else {
+            return Outcome::NoMatch;
+        };
+        self.record_outcome(
+            Outcome::Selected {
+                target: hint.target,
+                generation: active.snapshot.generation(),
+            },
+            scope,
+            now_ms,
+        )
+    }
+
+    fn record_outcome(&mut self, outcome: Outcome, scope: Scope, now_ms: u64) -> Outcome {
+        let Some(active) = &mut self.active else {
+            return Outcome::Closed;
+        };
         if matches!(outcome, Outcome::Pending | Outcome::Selected { .. }) {
             let Some(expiry) = now_ms.checked_add(active.idle_ms) else {
                 self.cancel();
@@ -235,7 +300,7 @@ impl Controller {
             };
             active.expires_ms = expiry;
         }
-        if let Outcome::Selected { target, .. } = outcome {
+        if let Outcome::Selected { target, generation } = outcome {
             let candidate = active
                 .snapshot
                 .candidates()
@@ -341,6 +406,204 @@ mod tests {
         .unwrap()
     }
 
+    fn saved_board_snapshot(
+        request: Request,
+        scope: Scope,
+        id: u64,
+        partial: bool,
+    ) -> DiscoverySnapshot {
+        let reference = snapshot(request, scope);
+        let candidate = Candidate {
+            target: Target {
+                id,
+                ..CANDIDATE.target
+            },
+            is_password: false,
+            role: SemanticRole::Button,
+            point_origin: PointOrigin::ProviderPoint,
+            ..CANDIDATE
+        };
+        DiscoverySnapshot::new(
+            scope.worker_epoch,
+            request.generation(),
+            scope.window,
+            reference.coordinate_space(),
+            reference.monitors().to_vec(),
+            vec![candidate],
+        )
+        .unwrap()
+        .with_truncated(partial)
+    }
+
+    #[test]
+    fn spatial_keyboard_tour_still_needs_a_separate_current_selection() {
+        use super::super::presentation::semantic_frame;
+        let mut controller = Controller::default();
+        let request = controller.begin(SCOPE, 0, 500, 10_000).unwrap();
+        let first_snapshot = snapshot(request, SCOPE);
+        controller
+            .accept(request, SCOPE, 1, first_snapshot)
+            .unwrap();
+        let mut frame =
+            semantic_frame(controller.visible(), &[Rect::new(-200, 0, 600, 400)], false).unwrap();
+
+        let id = frame.step_spatial(false).unwrap();
+        assert!(frame.focus(id));
+        assert_eq!(frame.focused_target(), Some(CANDIDATE.target.id));
+        assert!(controller.selection().is_none()); // Highlight is not an action.
+        assert!(!frame.focus(999)); // An unpainted ID never replaces visible focus.
+        assert_eq!(controller.select_focused(999, SCOPE, 2), Outcome::NoMatch);
+        assert!(controller.selection().is_none());
+
+        let mut changed = SCOPE;
+        changed.window.revision += 1;
+        assert_eq!(controller.select_focused(id, changed, 3), Outcome::Closed);
+        assert!(controller.selection().is_none());
+
+        let request = controller.begin(SCOPE, 4, 500, 10_000).unwrap();
+        let new_snapshot = snapshot(request, SCOPE);
+        controller.accept(request, SCOPE, 5, new_snapshot).unwrap();
+        assert!(matches!(controller.select_focused(id, SCOPE, 6),
+            Outcome::Selected { generation, target } if generation == request.generation() && target.id == id));
+        assert_eq!(
+            controller.selection().unwrap().generation,
+            request.generation()
+        );
+    }
+
+    #[test]
+    fn persisted_label_e2e_uses_only_current_id_after_relaunch_and_edit() {
+        use crate::hints::alias_book::{
+            AliasBook, AppScope, FreshGeneration, Observation, ObservedSelector, Survey,
+        };
+
+        let profile = tempfile::tempdir().unwrap();
+        let path = profile.path().join("semantic-aliases.toml");
+        let scope = AppScope::new(
+            "Example.Editor_publisher!App",
+            "windows-user",
+            "Example.Editor_2.1.0.0_x64__publisher",
+        )
+        .unwrap();
+        let document = |label: &str| {
+            format!(
+                r#"version = 1
+[[labels]]
+scope = {{ app = "Example.Editor_publisher!App", profile = "windows-user", build = "Example.Editor_2.1.0.0_x64__publisher" }}
+route = ["MainPanel", "SaveButton"]
+role = "button"
+label = "{label}"
+"#
+            )
+        };
+        for (session_id, target, expected) in [(1, 7, "sd"), (2, 89, "sd"), (3, 211, "gl")] {
+            if session_id != 2 {
+                std::fs::write(&path, document(expected)).unwrap();
+            }
+            let saved = AliasBook::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            let window = Scope {
+                worker_epoch: session_id,
+                window: WindowIdentity {
+                    token: 500 + session_id,
+                    process_creation: 12 + session_id,
+                    ..SCOPE.window
+                },
+            };
+            let mut controller = Controller::default();
+            let request = controller.begin(window, 0, 10, 100).unwrap();
+            let snapshot = saved_board_snapshot(request, window, target, false);
+            let suggestions = saved
+                .suggest(
+                    FreshGeneration {
+                        worker_epoch: window.worker_epoch,
+                        generation: request.generation(),
+                        window: window.window,
+                    },
+                    &Survey {
+                        scope: &scope,
+                        snapshot: &snapshot,
+                        complete: true,
+                        observations: &[Observation {
+                            target_id: target,
+                            selector: ObservedSelector::AppOwnedRoute(&["MainPanel", "SaveButton"]),
+                            explicitly_unprotected: true,
+                        }],
+                    },
+                )
+                .unwrap();
+            assert_eq!(suggestions.labels, [(target, expected)]);
+            controller.accept(request, window, 1, snapshot).unwrap();
+            assert_ne!(controller.visible().next().unwrap().label, expected);
+            controller
+                .open_saved_labels(window, 2, &suggestions.labels)
+                .unwrap();
+            assert!(controller.selection().is_none());
+            assert_eq!(controller.visible().next().unwrap().label, expected);
+            let mut keys = expected.chars();
+            assert_eq!(
+                controller.press(keys.next().unwrap(), window, 3),
+                Outcome::Pending
+            );
+            assert!(matches!(controller.press(keys.next().unwrap(), window, 4),
+                Outcome::Selected { target: selected, .. } if selected.id == target));
+            let request_token = controller.selection().unwrap();
+            assert_eq!(request_token.window, window.window);
+            // Same saved label in a changed foreground never authorizes input.
+            let foreign = Scope {
+                window: WindowIdentity {
+                    revision: window.window.revision + 1,
+                    ..window.window
+                },
+                ..window
+            };
+            assert!(
+                controller
+                    .take_verified(request_token, foreign, 5, Some(request_token))
+                    .is_none()
+            );
+            assert!(
+                controller
+                    .take_verified(request_token, window, 6, Some(request_token))
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn stale_incomplete_protected_and_extra_saved_labels_destroy_the_pending_board() {
+        for scenario in 0..5 {
+            let mut c = Controller::default();
+            let request = c.begin(SCOPE, 0, 10, 100).unwrap();
+            let snapshot = if scenario == 0 {
+                snapshot(request, SCOPE) // protected/inferred point
+            } else {
+                saved_board_snapshot(request, SCOPE, 1, scenario == 1)
+            };
+            c.accept(request, SCOPE, 1, snapshot).unwrap();
+            let scope = if scenario == 2 {
+                Scope {
+                    worker_epoch: SCOPE.worker_epoch + 1,
+                    ..SCOPE
+                }
+            } else {
+                SCOPE
+            };
+            let rule = if scenario == 3 {
+                (42, "sd")
+            } else if scenario == 4 {
+                (1, "not-a-label")
+            } else {
+                (1, "sd")
+            };
+            assert!(
+                c.open_saved_labels(scope, 2, &[rule]).is_err(),
+                "{scenario}"
+            );
+            assert!(c.snapshot().is_none());
+            assert!(c.selection().is_none());
+        }
+    }
+
     fn select(c: &mut Controller, time: u64) -> SelectionToken {
         let r = c.begin(SCOPE, time, 10, 100).unwrap();
         c.accept(r, SCOPE, time + 1, snapshot(r, SCOPE)).unwrap();
@@ -377,6 +640,76 @@ mod tests {
         ));
         assert!(controller.snapshot().is_none());
         assert!(controller.selection().is_none());
+    }
+
+    #[test]
+    fn focused_selection_requires_filter_scope_and_matching_one_shot_native_reply() {
+        let mut c = Controller::default();
+        let request = c.begin(SCOPE, 0, 10, 100).unwrap();
+        c.accept(request, SCOPE, 1, snapshot(request, SCOPE))
+            .unwrap();
+        assert!(c.filter(&[], SCOPE, 2));
+        assert_eq!(
+            c.select_focused(CANDIDATE.target.id, SCOPE, 3),
+            Outcome::NoMatch
+        );
+        assert!(c.selection().is_none());
+        assert!(c.filter(&[CANDIDATE.target.id], SCOPE, 4));
+        assert_eq!(c.select_focused(901, SCOPE, 5), Outcome::NoMatch);
+        assert!(matches!(
+            c.select_focused(CANDIDATE.target.id, SCOPE, 6),
+            Outcome::Selected { .. }
+        ));
+        let token = c.selection().unwrap();
+        assert_eq!(token.candidate, CANDIDATE);
+        assert_eq!(c.take_verified(token, SCOPE, 7, Some(token)), Some(token));
+        assert_eq!(c.take_verified(token, SCOPE, 8, Some(token)), None);
+
+        for (changed, began_at, choose_at) in [
+            (
+                Scope {
+                    worker_epoch: SCOPE.worker_epoch + 1,
+                    ..SCOPE
+                },
+                10,
+                12,
+            ),
+            (SCOPE, 20, 200),
+        ] {
+            let request = c.begin(SCOPE, began_at, 10, 100).unwrap();
+            c.accept(request, SCOPE, began_at + 1, snapshot(request, SCOPE))
+                .unwrap();
+            assert_eq!(
+                c.select_focused(CANDIDATE.target.id, changed, choose_at),
+                Outcome::Closed
+            );
+            assert!(c.selection().is_none());
+        }
+    }
+
+    #[test]
+    fn continuing_a_session_never_recovers_or_replays_a_consumed_label() {
+        let mut control = Controller::default();
+        let first = select(&mut control, 0);
+        assert_eq!(
+            control.take_verified(first, SCOPE, 3, Some(first)),
+            Some(first)
+        );
+        let fresh = control.begin(SCOPE, 4, 10, 100).unwrap();
+        assert_eq!(control.press('a', SCOPE, 5), Outcome::Closed);
+        assert!(control.selection().is_none());
+        control
+            .accept(fresh, SCOPE, 6, snapshot(fresh, SCOPE))
+            .unwrap();
+        assert!(matches!(
+            control.press('a', SCOPE, 7),
+            Outcome::Selected { .. }
+        ));
+        let current = control.selection().unwrap();
+        assert_ne!(current.generation, first.generation);
+        assert_eq!(current.candidate, first.candidate);
+        assert_eq!(control.take_verified(current, SCOPE, 8, Some(first)), None);
+        assert!(control.selection().is_none());
     }
 
     #[test]

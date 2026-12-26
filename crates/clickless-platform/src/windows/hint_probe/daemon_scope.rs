@@ -1,6 +1,9 @@
 //! Daemon-owned foreground evidence. Worker and daemon revisions are
 //! process-local counters, never interchangeable.
-use super::{DpiContext, WindowIdentity, foreground, integrity, occlusion, window_bounds};
+use super::{
+    DpiContext, WindowIdentity, foreground, foreground_journal::Owner, integrity,
+    keyboard_layout::HintKeyboardLayout, occlusion, window_bounds,
+};
 use crate::display::{Display, displays};
 use ::windows::Win32::Foundation::HWND;
 use ::windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
@@ -14,7 +17,6 @@ use windows_sys::Win32::System::StationsAndDesktops::{
     GetThreadDesktop, GetUserObjectInformationW, UOI_IO,
 };
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GetAncestor, IsIconic, IsWindowVisible, WindowFromPoint,
 };
@@ -29,7 +31,7 @@ pub struct DaemonScope {
     hwnd: usize,
     identity: WindowIdentity,
     local_revision: u64,
-    keyboard_layout: usize,
+    keyboard_layout: HintKeyboardLayout,
     bounds: Rect,
     displays: Vec<Display>,
 }
@@ -87,10 +89,8 @@ impl DaemonWatch {
             return Err("Foreground window unavailable".into());
         }
         let identity = WindowIdentity::capture(window)?;
-        let keyboard_layout = unsafe { GetKeyboardLayout(identity.thread) } as usize;
-        if keyboard_layout == 0 || keyboard_layout & 0x3ff != 9 {
-            return Err("Semantic hints currently require an English keyboard layout".into());
-        }
+        let keyboard_layout = HintKeyboardLayout::capture(identity.thread)
+            .ok_or("Semantic hints require a stable native keyboard layout")?;
         if !input_desktop(unsafe { GetCurrentThreadId() }) || !input_desktop(identity.thread) {
             return Err("Input desktop changed or unavailable".into());
         }
@@ -103,6 +103,7 @@ impl DaemonWatch {
             || self.watch.revision()? != local_revision
             || unsafe { GetForegroundWindow() } != window
             || WindowIdentity::capture(window)? != identity
+            || !keyboard_layout.matches_thread(identity.thread)
         {
             return Err("Foreground scope changed".into());
         }
@@ -119,6 +120,66 @@ impl DaemonWatch {
     pub fn still_current(&self, expected: &DaemonScope) -> Result<(), String> {
         if &self.capture()? != expected {
             return Err("Daemon scope changed".into());
+        }
+        Ok(())
+    }
+
+    /// Just a terminal Focus receipt. Discovery, pre-dispatch, and all
+    /// mouse/scroll actions still require exact raw revision equality.
+    pub fn still_current_after_focus(&self, expected: &DaemonScope) -> Result<(), String> {
+        let mut current = self.capture()?;
+        let latest = current.local_revision;
+        current.local_revision = expected.local_revision;
+        if &current != expected
+            || !self
+                .watch
+                .focus_event_history(
+                    expected.hwnd,
+                    Owner {
+                        thread: expected.identity.thread,
+                        pid: expected.identity.pid,
+                    },
+                    expected.local_revision,
+                    latest,
+                    None,
+                )?
+                .preserved()
+            || unsafe { GetForegroundWindow() }.0 as usize != expected.hwnd
+            || self.watch.revision()? != latest
+        {
+            return Err("Daemon scope changed after native focus".into());
+        }
+        Ok(())
+    }
+
+    /// Independent check for closure of a one-use Focus transaction.
+    /// This cannot be used to check a point or resume a session.
+    pub fn still_current_after_terminal_focus(
+        &self,
+        expected: &DaemonScope,
+        hit: usize,
+    ) -> Result<(), String> {
+        let mut current = self.capture()?;
+        let latest = current.local_revision;
+        current.local_revision = expected.local_revision;
+        let owner = Owner {
+            thread: expected.identity.thread,
+            pid: expected.identity.pid,
+        };
+        if &current != expected
+            || !foreground::owned_focus_hit(expected.hwnd as _, hit as _, owner)
+            || !self.watch.terminal_focus_history(
+                expected.hwnd,
+                hit,
+                owner,
+                expected.local_revision,
+                latest,
+                false,
+            )?
+            || unsafe { GetForegroundWindow() }.0 as usize != expected.hwnd
+            || self.watch.revision()? != latest
+        {
+            return Err("Daemon could not independently close delivered focus".into());
         }
         Ok(())
     }
@@ -163,6 +224,24 @@ impl DaemonWatch {
         expected: &DaemonScope,
         token: SelectionToken,
     ) -> Result<(i32, i32), String> {
+        let (x, y, _) = self.checked_native_point(expected, token)?;
+        Ok((x, y))
+    }
+
+    pub fn checked_focus_hit(
+        &self,
+        expected: &DaemonScope,
+        token: SelectionToken,
+    ) -> Result<usize, String> {
+        let (_, _, hwnd) = self.checked_native_point(expected, token)?;
+        Ok(hwnd)
+    }
+
+    fn checked_native_point(
+        &self,
+        expected: &DaemonScope,
+        token: SelectionToken,
+    ) -> Result<(i32, i32, usize), String> {
         let _dpi = DpiContext::enter()?;
         self.still_current(expected)?;
         let (x, y) = token.candidate.point;
@@ -188,7 +267,7 @@ impl DaemonWatch {
             return Err("Semantic point belongs to another window".into());
         }
         self.still_current(expected)?;
-        Ok((point.x, point.y))
+        Ok((point.x, point.y, hit as usize))
     }
 }
 
@@ -207,6 +286,27 @@ impl DaemonScope {
                 revision: self.local_revision,
             },
         }
+    }
+
+    /// Check only the already witnessed thread's layout on key down. No
+    /// translation, provider queries or input queue attachment in the hook.
+    pub fn input_layout_current(&self) -> bool {
+        self.keyboard_layout.matches_thread(self.identity.thread)
+    }
+
+    pub fn has_label_keys(&self) -> bool {
+        self.keyboard_layout.label_keys()
+    }
+
+    pub fn search_character(&self, vk: u8) -> Result<Option<char>, String> {
+        if !self.input_layout_current() {
+            return Err("Semantic input layout changed".into());
+        }
+        let translated = self.keyboard_layout.query_character(vk);
+        if !self.input_layout_current() {
+            return Err("Semantic input layout changed".into());
+        }
+        Ok(translated)
     }
 
     pub fn monitor_rects(&self) -> Vec<Rect> {
@@ -236,7 +336,7 @@ mod tests {
                 root: 100,
             },
             local_revision: 99,
-            keyboard_layout: 0x409,
+            keyboard_layout: HintKeyboardLayout::synthetic(0x409),
             bounds: Rect::new(0, 0, 100, 100),
             displays: vec![],
         };

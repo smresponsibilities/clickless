@@ -137,6 +137,8 @@ jobs:
         run: |
           cargo test -p clickless --no-default-features --features semantic-hints,test-fixture-target --locked --test semantic_worker native_nested_scroll_changes_only_selected_region -- --exact --ignored --show-output
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          powershell.exe -NoProfile -STA -File "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-scroll-chain.ps1" -Executable "$env:GITHUB_WORKSPACE\target\debug\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Edge semantic hook interaction oracle
         if: ${{ !cancelled() && steps.semantic_fixture_build.outcome == 'success' }}
@@ -159,6 +161,35 @@ jobs:
           cargo build -p clickless --no-default-features --features semantic-hints --bins --locked
           if ($LASTEXITCODE -ne 0) { throw 'Production semantic build failed' }
           & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-production-launch.ps1" -BinaryDirectory "$env:GITHUB_WORKSPACE\target\debug" -Evidence "$env:RUNNER_TEMP\semantic-evidence"
+
+      - name: Packaged Windows saved-label relaunch and edit
+        if: >-
+          ${{ !cancelled() && steps.semantic_fixture_build.outcome == 'success' &&
+              github.event_name == 'pull_request' &&
+              github.repository == 'smresponsibilities/clickless' &&
+              github.event.pull_request.number == 43 && github.event.pull_request.draft == true &&
+              github.event.pull_request.head.repo.full_name == github.repository &&
+              github.event.pull_request.head.ref == 'feat/semantic-word-navigation' }}
+        shell: powershell
+        run: |
+          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-alias-interaction.ps1" -Executable "$env:GITHUB_WORKSPACE\target\debug\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence" -ExpectedSha "$env:GITHUB_SHA"
+
+      - name: Observe genuine Windows mixed-DPI topology
+        if: >-
+          ${{ !cancelled() && steps.semantic_fixture_build.outcome == 'success' &&
+              github.event_name == 'pull_request' &&
+              github.repository == 'smresponsibilities/clickless' &&
+              github.event.pull_request.number == 43 && github.event.pull_request.draft == true &&
+              github.event.pull_request.head.repo.full_name == github.repository &&
+              github.event.pull_request.head.ref == 'feat/semantic-word-navigation' }}
+        shell: powershell
+        run: |
+          $binary = "$env:GITHUB_WORKSPACE\target\debug\clickless.exe"
+          $sha256 = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
+          $path = "$env:RUNNER_TEMP\semantic-evidence"
+          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-interaction.ps1" -Executable $binary -Evidence $path -MixedDpiOnly -ExpectedSha "$env:GITHUB_SHA"
+          python scripts/check_semantic_mixed_dpi.py "$path\mixed-dpi-result.json" --expected-sha "$env:GITHUB_SHA" --expected-binary $sha256 --allow-observed-prerequisite-absence
+          if ($LASTEXITCODE -ne 0) { throw 'Invalid native mixed-DPI receipt' }
 
       - name: Retain Windows semantic interaction evidence
         if: always()

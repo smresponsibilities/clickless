@@ -1,23 +1,33 @@
 //! Opt-in semantic runtime (move-only by default). The hook records bounded key intent;
 //! worker IPC and layered-window presentation happen outside the callback.
+#[cfg(feature = "test-fixture-target")]
+use super::discover_evidence::{
+    Counts as DiscoverCounts, Phase as DiscoverPhase, Trace as DiscoverTrace,
+};
 use super::hint_probe::daemon_scope::{DaemonScope, DaemonWatch};
 use super::hint_probe::transport::Worker;
 use super::overlay::WindowsOverlay;
-use clickless_core::backend::OutputBackend;
+use clickless_core::backend::{Button, OutputBackend};
 use clickless_core::config::SemanticHotkey;
 use clickless_core::hints::Outcome;
+use clickless_core::hints::alias_book::ResolvedLabels;
 use clickless_core::hints::key_ownership::{KeyOwnership, Owner, PhysicalKeyId};
 use clickless_core::hints::lifecycle::{Controller, Request, Scope};
 use clickless_core::hints::presentation::{
-    SearchPanel, SemanticFrame, SemanticStatus, search_frame, semantic_frame_with_status,
-    status_frame, unicode_entry_frame,
+    SearchPanel, SemanticFrame, SemanticStatus, search_edit_frame, search_frame,
+    semantic_frame_with_status, status_frame, unicode_entry_frame,
 };
-use clickless_core::hints::scroll::ScrollDirection;
-use clickless_core::hints::search::{MAX_TYPED_QUERY, UnicodeEntry};
+use clickless_core::hints::scroll::{
+    ScrollBlock, ScrollDirection, ScrollDiscovery, ScrollReceipt, ScrollResumeAnchor,
+};
+use clickless_core::hints::search::{
+    PageTurn, QueryDraft, QueryEdit, SearchAnswer, SearchPage, SearchStep, UnicodeEntry,
+    attest_swap,
+};
 use clickless_core::hints::snapshot::{
     DiscoverySnapshot, PointOrigin, SelectionToken, SemanticRole,
 };
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -33,28 +43,99 @@ fn activation_vk(hotkey: SemanticHotkey) -> u32 {
         SemanticHotkey::F9 => 0x78,
     }
 }
+use clickless_core::hints::search_policy::{POLICY_UNAVAILABLE, SEARCH_BLOCKED};
+use clickless_core::hints::search_witness::NAME_CHANGED;
+use clickless_core::hints::wire::payload::SelectionSource;
+
 const ESC: u32 = 0x1b;
 const BACKSPACE: u32 = 0x08;
 const ENTER: u32 = 0x0d;
+const TAB: u32 = 0x09;
+const FOCUS: u32 = 0x79; // F10, visible hints only.
+const SAVED: u32 = 0x7a; // F11, explicitly open Windows saved labels.
+const UP: u32 = 0x26;
+const DOWN: u32 = 0x28;
+const LEFT: u32 = 0x25;
+const RIGHT: u32 = 0x27;
+const HOME: u32 = 0x24;
+const END: u32 = 0x23;
+const DELETE: u32 = 0x2e;
+const ERASE_WORD: u32 = 0x71; // F2, scoped to the active search editor.
 const UNICODE: u32 = 0x72; // F3, only inside the search editor.
-const HALF_UP: u32 = 0x73; // F4, only in scroll mode.
-const HALF_DOWN: u32 = 0x74; // F5, only in scroll mode.
+const F4: u32 = 0x73; // Right click in hints; half page up in Scroll.
+const F5: u32 = 0x74; // Middle click in hints; half page down in Scroll.
 const SCROLL: u32 = 0x75; // F6, only while semantic labels are active.
 const SEARCH: u32 = 0x76; // F7, only while semantic labels are active.
 const QUEUE_CAP: usize = 16;
 const IPC_BUDGET: Duration = Duration::from_millis(500);
 const SESSION_BUDGET: Duration = Duration::from_secs(20);
+const MAX_SCROLL_STEPS: u8 = 12;
+
+fn scroll_followup_deadline(now: Instant, session_end: Instant, attempted: u8) -> Option<Instant> {
+    // Do not create a sub-budget shorter than one normal discovery or
+    // extend the original session. At the cap, close without a queued repeat.
+    (attempted < MAX_SCROLL_STEPS)
+        .then(|| now.checked_add(IPC_BUDGET))
+        .flatten()
+        .filter(|&until| until <= session_end)
+}
+
+#[derive(Default)]
+struct ScrollChain {
+    direction: Option<ScrollDirection>,
+    blocked: Option<ScrollBlock>,
+    resume_anchor: Option<ScrollResumeAnchor>,
+    attempts: u8,
+    #[cfg(feature = "test-fixture-target")]
+    applied: u8,
+}
+
+impl ScrollChain {
+    fn choose(&mut self, direction: ScrollDirection) {
+        self.direction = Some(direction);
+        self.blocked = None;
+    }
+
+    fn clear_choice(&mut self) {
+        self.direction = None;
+        self.blocked = None;
+        self.resume_anchor = None;
+    }
+
+    // Only after the matching one-shot token has been consumed, never on a
+    // transport or provider error. A proved no-op still costs one attempt.
+    fn record(&mut self, blocked: Option<ScrollBlock>) {
+        self.attempts = self.attempts.saturating_add(1);
+        self.blocked = blocked;
+        self.resume_anchor = None;
+        if blocked.is_some() {
+            self.direction = None;
+        }
+        #[cfg(feature = "test-fixture-target")]
+        if blocked.is_none() {
+            self.applied = self.applied.saturating_add(1);
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Intent {
     Activate,
     Letter(char),
     Backspace,
-    ToggleClick,
+    ToggleClick(Button),
+    ToggleFocus,
     StartSearch,
-    QueryChar(char),
+    OpenSavedLabels,
+    QueryKey(u8),
+    EditQuery(QueryEdit),
     UnicodeEntry,
+    EraseWord,
     SubmitSearch,
+    ApplySwapOffer,
+    NavigateResults { backward: bool },
+    ChangeSearchPage(PageTurn),
+    ActivateResult,
     StartScroll,
     ScrollDirection(ScrollDirection),
 }
@@ -65,6 +146,40 @@ fn label(vk: u32) -> Option<char> {
     }
     let key = char::from_u32(vk)?.to_ascii_lowercase();
     "asdfghjkl".contains(key).then_some(key)
+}
+
+fn query_virtual_key(vk: u32) -> Option<u8> {
+    match vk {
+        0x20 | 0x30..=0x39 | 0x41..=0x5a | 0x60..=0x69 | 0xba..=0xc0 | 0xdb..=0xdf | 0xe2 => {
+            Some(vk as u8)
+        }
+        _ => None,
+    }
+}
+
+fn hex_virtual_key(vk: u8) -> char {
+    match vk {
+        b'0'..=b'9' => char::from(vk),
+        0x60..=0x69 => char::from(vk - 0x60 + b'0'),
+        b'A'..=b'F' => char::from(vk.to_ascii_lowercase()),
+        _ => '!', // Invalid in UnicodeEntry; cannot submit an action.
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Modifiers {
+    shift: bool,
+    other: bool,
+}
+
+impl Modifiers {
+    fn any(self) -> bool {
+        self.shift || self.other
+    }
+}
+
+fn is_shift(vk: u32) -> bool {
+    matches!(vk, 0x10 | 0xa0 | 0xa1)
 }
 
 struct HookKey {
@@ -82,7 +197,17 @@ struct Capture {
     ready: bool,
     cancelled: bool,
     query_mode: bool,
+    query_swap_shown: bool,
+    search_results: bool,
+    search_paged: bool,
+    scroll_targets: bool,
+    spatial_targets: bool,
+    layout_fallback: bool,
+    result_focused: bool,
     scroll_mode: bool,
+    // A suppressed physical Shift may not be visible to GetAsyncKeyState.
+    // Keep its ownership through cancel until the matching real release.
+    result_shifts: [Option<PhysicalKeyId>; 2],
 }
 
 impl Capture {
@@ -95,7 +220,15 @@ impl Capture {
             ready: false,
             cancelled: false,
             query_mode: false,
+            query_swap_shown: false,
+            search_results: false,
+            search_paged: false,
+            scroll_targets: false,
+            spatial_targets: false,
+            layout_fallback: false,
+            result_focused: false,
             scroll_mode: false,
+            result_shifts: [None; 2],
         }
     }
 
@@ -106,8 +239,19 @@ impl Capture {
         self.active = false;
         self.ready = false;
         self.query_mode = false;
+        self.clear_results();
+        self.layout_fallback = false;
         self.scroll_mode = false;
         self.queue.clear();
+    }
+
+    fn clear_results(&mut self) {
+        self.query_swap_shown = false;
+        self.search_results = false;
+        self.search_paged = false;
+        self.scroll_targets = false;
+        self.spatial_targets = false;
+        self.result_focused = false;
     }
 
     fn pending_matches_presentation(&self, search_editor_open: bool) -> bool {
@@ -118,10 +262,15 @@ impl Capture {
                 && !self.cancelled
                 && self.query_mode
                 && !self.scroll_mode
-                && self
-                    .queue
-                    .iter()
-                    .all(|intent| matches!(intent, Intent::QueryChar(_) | Intent::Backspace)))
+                && self.queue.iter().all(|intent| {
+                    matches!(
+                        intent,
+                        Intent::QueryKey(_)
+                            | Intent::EditQuery(_)
+                            | Intent::Backspace
+                            | Intent::EraseWord
+                    )
+                }))
     }
 
     // An empty/unavailable result is informational, not an input mode.
@@ -131,20 +280,39 @@ impl Capture {
         &mut self,
         key: HookKey,
         allowed: bool,
-        modifiers_held: bool,
+        modifiers: Modifiers,
     ) -> Option<bool> {
         if key.down && !key.injected {
             self.cancelled = true;
         }
-        self.key(key, allowed, false, modifiers_held)
+        self.key_with_modifiers(key, allowed, false, modifiers)
     }
 
+    #[cfg(test)]
     fn key(
         &mut self,
         key: HookKey,
         allowed: bool,
         can_start: bool,
         modifiers_held: bool,
+    ) -> Option<bool> {
+        self.key_with_modifiers(
+            key,
+            allowed,
+            can_start,
+            Modifiers {
+                shift: false,
+                other: modifiers_held,
+            },
+        )
+    }
+
+    fn key_with_modifiers(
+        &mut self,
+        key: HookKey,
+        allowed: bool,
+        can_start: bool,
+        modifiers: Modifiers,
     ) -> Option<bool> {
         if key.injected {
             if self.active {
@@ -153,14 +321,60 @@ impl Capture {
             }
             return None;
         }
-        // A modifier chord must not resolve a label, including when the
-        // modifier was held before the hook observed its down event.
-        // Cancelling does not discard ownership of previously held keys.
-        if !allowed || (key.down && modifiers_held) {
+        if !allowed {
             self.cancel();
         }
         if !key.down {
+            for slot in &mut self.result_shifts {
+                if *slot == Some(key.id) {
+                    *slot = None;
+                }
+            }
             return (self.owners.up(key.id) == Owner::Captured).then_some(true);
+        }
+        let owned_shift = self.result_shifts.iter().any(Option::is_some);
+        let ready_results = allowed
+            && self.active
+            && self.ready
+            && !self.cancelled
+            && !self.query_mode
+            && ((self.search_results || self.spatial_targets) && !self.scroll_mode
+                || self.scroll_targets && self.scroll_mode)
+            && self.queue.is_empty();
+        let repeat_shift = self.result_shifts.contains(&Some(key.id));
+        if is_shift(key.vk) && repeat_shift {
+            return Some(true);
+        }
+        if is_shift(key.vk)
+            && ready_results
+            && !modifiers.other
+            && ((self.owners.is_empty() && !modifiers.shift) || owned_shift)
+            && let Some(slot) = self.result_shifts.iter_mut().find(|slot| slot.is_none())
+            && self.owners.down(key.id, Owner::Captured).owner == Owner::Captured
+        {
+            *slot = Some(key.id);
+            return Some(true);
+        }
+        if owned_shift {
+            let decision = self.owners.down(key.id, Owner::Captured);
+            let ours = decision.owner == Owner::Captured;
+            if key.vk == TAB && ours && !decision.fresh {
+                return Some(true); // Held-Tab repeats cannot step twice or cancel the paint.
+            }
+            if key.vk == TAB && ours && ready_results && !modifiers.other {
+                self.queue
+                    .push_back(Intent::NavigateResults { backward: true });
+                return Some(true);
+            }
+            // Never forward a transformed chord to the foreground app while
+            // our suppressed Shift is held. Cancel and drain both releases.
+            self.cancel();
+            return Some(ours);
+        }
+        // A modifier chord never resolves a label or invokes a result.
+        // Only our witnessed Shift+Tab above may navigate an acknowledged frame.
+        if modifiers.any() {
+            self.cancel();
         }
         let activation = allowed
             && can_start
@@ -168,14 +382,11 @@ impl Capture {
             && !self.cancelled
             && key.vk == self.activation
             && self.owners.is_empty()
-            && !modifiers_held;
-        let query_char = if self.query_mode {
-            match key.vk {
-                0x41..=0x5a | 0x30..=0x39 | 0x20 => {
-                    char::from_u32(key.vk).map(|c| c.to_ascii_lowercase())
-                }
-                _ => None,
-            }
+            && !modifiers.any();
+        // Only collect an owned virtual key. Text translation runs off
+        // the hook, under the same visible draft and foreground scope.
+        let query_key = if self.query_mode {
+            query_virtual_key(key.vk)
         } else {
             None
         };
@@ -189,22 +400,80 @@ impl Capture {
                 0x22 => Some(ScrollDirection::PageDown),
                 0x24 => Some(ScrollDirection::Top),
                 0x23 => Some(ScrollDirection::Bottom),
-                HALF_UP => Some(ScrollDirection::HalfPageUp),
-                HALF_DOWN => Some(ScrollDirection::HalfPageDown),
+                F4 => Some(ScrollDirection::HalfPageUp),
+                F5 => Some(ScrollDirection::HalfPageDown),
                 _ => None,
             }
         } else {
             None
         };
+        let edit_query = if self.query_mode && !self.scroll_mode {
+            match key.vk {
+                LEFT => Some(QueryEdit::Left),
+                RIGHT => Some(QueryEdit::Right),
+                HOME => Some(QueryEdit::Start),
+                END => Some(QueryEdit::End),
+                DELETE => Some(QueryEdit::Delete),
+                F4 => Some(QueryEdit::Undo),
+                F5 => Some(QueryEdit::Redo),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let alternate_button = if !self.query_mode && !self.scroll_mode {
+            match key.vk {
+                F4 => Some(Button::Right),
+                F5 => Some(Button::Middle),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let turn_page = if self.search_paged && !self.query_mode && !self.scroll_mode {
+            match key.vk {
+                0x21 => Some(PageTurn::Previous),
+                0x22 => Some(PageTurn::Next),
+                HOME => Some(PageTurn::First),
+                END => Some(PageTurn::Last),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let result_navigation = !self.query_mode
+            && if self.scroll_mode {
+                self.scroll_targets && key.vk == TAB
+            } else {
+                (self.search_results || self.spatial_targets) && matches!(key.vk, TAB | UP | DOWN)
+            };
+        // A layout without the exact unmodified keys may still browse
+        // badges. Its ordinary letter events must never resolve a badge.
+        let label_key = if self.query_mode || self.layout_fallback {
+            None
+        } else {
+            label(key.vk)
+        };
+        let apply_swap = self.query_mode
+            && self.query_swap_shown
+            && !self.scroll_mode
+            && self.queue.is_empty()
+            && key.vk == TAB;
         let semantic_key = self.active
             && (key.vk == self.activation
                 || matches!(key.vk, ESC | BACKSPACE | ENTER | SEARCH | SCROLL)
                 || direction.is_some()
-                || (self.query_mode && key.vk == UNICODE)
+                || alternate_button.is_some()
+                || (!self.query_mode && !self.scroll_mode && matches!(key.vk, FOCUS | SAVED))
+                || result_navigation
+                || apply_swap
+                || turn_page.is_some()
+                || edit_query.is_some()
+                || (self.query_mode && matches!(key.vk, UNICODE | ERASE_WORD))
                 || if self.query_mode {
-                    query_char.is_some()
+                    query_key.is_some()
                 } else {
-                    label(key.vk).is_some()
+                    label_key.is_some()
                 });
         let owner = if activation || semantic_key {
             Owner::Captured
@@ -233,6 +502,8 @@ impl Capture {
         } else {
             let intent = if key.vk == BACKSPACE {
                 Intent::Backspace
+            } else if key.vk == ERASE_WORD && self.query_mode {
+                Intent::EraseWord
             } else if key.vk == UNICODE && self.query_mode {
                 Intent::UnicodeEntry
             } else if key.vk == SCROLL {
@@ -241,15 +512,39 @@ impl Capture {
                 Intent::ScrollDirection(direction)
             } else if key.vk == SEARCH {
                 Intent::StartSearch
+            } else if !self.query_mode && !self.scroll_mode && key.vk == SAVED {
+                Intent::OpenSavedLabels
+            } else if !self.query_mode && !self.scroll_mode && key.vk == FOCUS {
+                Intent::ToggleFocus
+            } else if let Some(button) = alternate_button {
+                Intent::ToggleClick(button)
+            } else if let Some(direction) = turn_page {
+                Intent::ChangeSearchPage(direction)
+            } else if result_navigation {
+                Intent::NavigateResults {
+                    backward: key.vk == UP,
+                }
+            } else if apply_swap {
+                Intent::ApplySwapOffer
             } else if key.vk == ENTER {
                 if self.query_mode {
                     Intent::SubmitSearch
+                } else if self.result_focused
+                    && (self.search_results || self.scroll_targets || self.spatial_targets)
+                {
+                    Intent::ActivateResult
+                } else if self.scroll_mode {
+                    // No currently painted, directed selection. Do not pass
+                    // Enter to the app or accidentally arm a click.
+                    return Some(true);
                 } else {
-                    Intent::ToggleClick
+                    Intent::ToggleClick(Button::Left)
                 }
-            } else if let Some(ch) = query_char {
-                Intent::QueryChar(ch)
-            } else if let Some(letter) = label(key.vk) {
+            } else if let Some(edit) = edit_query {
+                Intent::EditQuery(edit)
+            } else if let Some(vk) = query_key {
+                Intent::QueryKey(vk)
+            } else if let Some(letter) = label_key {
                 Intent::Letter(letter)
             } else {
                 self.cancel();
@@ -275,19 +570,26 @@ struct WarmWorker {
 
 struct Verify {
     token: SelectionToken,
+    source: SelectionSource,
     until: Instant,
 }
 
 enum Command {
     Verify(Verify),
     PrepareClick(Verify),
+    Focus(Verify),
     DiscoverScroll {
         generation: u64,
+        previous: Option<u64>,
         until: Instant,
     },
     Scroll {
         token: SelectionToken,
         direction: ScrollDirection,
+        until: Instant,
+    },
+    SavedLabels {
+        generation: u64,
         until: Instant,
     },
     Search {
@@ -298,11 +600,13 @@ enum Command {
 }
 
 enum Reply {
-    Discovered(Result<DiscoverySnapshot, String>),
+    Discovered(Result<ScrollDiscovery, String>),
     Verified(Result<SelectionToken, String>),
     ClickPrepared(Result<SelectionToken, String>),
-    Searched(Result<Vec<u64>, String>),
-    Scrolled(Result<SelectionToken, String>),
+    Searched(Result<SearchAnswer, String>),
+    SavedLabels(Result<ResolvedLabels, String>),
+    Scrolled(Result<ScrollReceipt, String>),
+    Focused(Result<SelectionToken, String>),
 }
 
 // Check the exact boundary between UI presentation and worker replies.
@@ -378,6 +682,76 @@ fn take_fixture_fault() -> Result<Option<FixtureFault>, String> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    Move,
+    Click(Button),
+    Focus,
+}
+
+impl Action {
+    fn toggle(self, button: Button) -> Self {
+        let requested = Self::Click(button);
+        if self == requested {
+            Self::Move
+        } else {
+            requested
+        }
+    }
+
+    fn toggle_focus(self) -> Self {
+        if self == Self::Focus {
+            Self::Move
+        } else {
+            Self::Focus
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Focus => "focus",
+            Self::Move => "move",
+            Self::Click(Button::Left) => "left click",
+            Self::Click(Button::Right) => "right click",
+            Self::Click(Button::Middle) => "middle click",
+        }
+    }
+
+    fn banner(self, filtered: bool, focused: bool, partial: bool) -> String {
+        let qualifier = if partial { " / partial" } else { "" };
+        let help = match (self, filtered, focused) {
+            (_, true, true) => " / enter acts / shift-tab / f7",
+            (Self::Move, true, false) => " / tab / enter left / f10 focus",
+            (Self::Move, false, _) if partial => " / enter / f4 f5 / f10 focus",
+            (Self::Move, false, _) => " / enter left / f4 f5 / f10 focus / f7",
+            (Self::Focus, true, false) => " / tab or label / f10 move",
+            (Self::Focus, false, _) => " / label / f10 move / f7",
+            (Self::Click(Button::Left), true, false) => " / tab or label / enter move",
+            (Self::Click(Button::Right), true, false) => " / tab or label / f4 move",
+            (Self::Click(Button::Middle), true, false) => " / tab or label / f5 move",
+            (Self::Click(Button::Left), false, _) => " / label / enter move / f7",
+            (Self::Click(Button::Right), false, _) => " / label / f4 move / f7",
+            (Self::Click(Button::Middle), false, _) => " / label / f5 move / f7",
+        };
+        format!("{}{qualifier}{help}", self.label())
+    }
+
+    fn verified(self, selected: Option<Self>, post_hover: bool) -> Result<Self, &'static str> {
+        if self != Self::Focus
+            && selected == Some(self)
+            && post_hover == matches!(self, Self::Click(_))
+        {
+            Ok(self)
+        } else {
+            Err("Semantic action did not match its verified phase")
+        }
+    }
+
+    fn accepts_focus_receipt(self, selected: Option<Self>, post_hover: bool) -> bool {
+        self == Self::Focus && selected == Some(Self::Focus) && !post_hover
+    }
+}
+
 struct Session {
     #[cfg(feature = "test-fixture-target")]
     fixture_fault: Option<FixtureFault>,
@@ -392,14 +766,48 @@ struct Session {
     discovery_until: Instant,
     last_check: Instant,
     verify_until: Option<Instant>,
-    click_armed: bool,
+    action: Action,
+    // Frozen at selection, never inferred from a late worker reply.
+    selected_action: Option<Action>,
+    // Daemon's independently verified native hit; terminal Focus only.
+    focus_native_hit: Option<usize>,
     click_positioned: bool,
-    query: Option<String>,
+    query: Option<QueryDraft>,
     unicode_entry: Option<UnicodeEntry>,
-    submitted_query: Option<String>,
+    submitted_query: Option<QueryDraft>,
+    offered_swap: Option<u8>,
+    ranked_matches: Vec<u64>,
+    search_page: SearchPage,
+    focused_match: Option<u64>,
     search_until: Option<Instant>,
+    saved_until: Option<Instant>,
+    saved_board: bool,
     scroll_mode: bool,
-    scroll_direction: Option<ScrollDirection>,
+    scroll: ScrollChain,
+}
+
+impl Session {
+    fn selection_source(&self) -> SelectionSource {
+        if self.submitted_query.is_some() {
+            SelectionSource::Search
+        } else {
+            SelectionSource::Labels
+        }
+    }
+}
+
+// Passive notices are scoped to the foreground generation that produced
+// them. They never retain the session or authorize input.
+#[derive(Clone, Copy)]
+struct StatusLease {
+    origin: (usize, u64),
+    until: Instant,
+}
+
+impl StatusLease {
+    fn permits(self, current: Option<(usize, u64)>, now: Instant) -> bool {
+        now < self.until && current == Some(self.origin)
+    }
 }
 
 pub(super) struct Runtime {
@@ -412,7 +820,7 @@ pub(super) struct Runtime {
     warm: Option<WarmWorker>,
     warm_retry_at: Instant,
     epoch: u64,
-    status_until: Option<Instant>,
+    status_lease: Option<StatusLease>,
     activation_stamp: Option<(usize, u64)>,
     #[cfg(feature = "test-fixture-target")]
     fixture_input: Option<(usize, usize)>,
@@ -455,7 +863,7 @@ impl Runtime {
             warm: None,
             warm_retry_at: Instant::now(),
             epoch: 0,
-            status_until: None,
+            status_lease: None,
             activation_stamp: None,
             #[cfg(feature = "test-fixture-target")]
             fixture_input,
@@ -473,11 +881,16 @@ impl Runtime {
             self.capture.cancel();
             return Some(false);
         };
-        let modifiers = down
-            && (self.capture.active || key.vkCode == self.capture.activation)
-            && [0x10, 0x11, 0x12, 0x5b, 0x5c]
-                .iter()
-                .any(|vk| unsafe { GetAsyncKeyState(*vk) } < 0);
+        let modifiers = if down && (self.capture.active || key.vkCode == self.capture.activation) {
+            Modifiers {
+                shift: unsafe { GetAsyncKeyState(0x10) } < 0,
+                other: [0x11, 0x12, 0x5b, 0x5c]
+                    .iter()
+                    .any(|vk| unsafe { GetAsyncKeyState(*vk) } < 0),
+            }
+        } else {
+            Modifiers::default()
+        };
         let injected = key.flags & 0x10 != 0;
         // The separately compiled fixture binary can receive marked OS
         // synthetic key events ONLY while the exact fixture HWND is foreground.
@@ -491,6 +904,13 @@ impl Runtime {
                         as usize
                         == hwnd
             });
+        let allowed = allowed
+            && !(down
+                && self.capture.active
+                && self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| !session.local.input_layout_current()));
         let was_active = self.capture.active;
         let hook_key = HookKey {
             id: PhysicalKeyId::from_windows(scan, key.flags & 1 != 0, key.vkCode),
@@ -498,10 +918,10 @@ impl Runtime {
             down,
             injected,
         };
-        let outcome = if self.status_until.is_some() {
+        let outcome = if self.status_lease.is_some() {
             self.capture.key_during_status(hook_key, allowed, modifiers)
         } else {
-            self.capture.key(
+            self.capture.key_with_modifiers(
                 hook_key,
                 allowed,
                 self.session.is_none() && self.retired.is_none(),
@@ -625,7 +1045,7 @@ impl Runtime {
         self.capture.cancelled = false;
         self.controller.cancel();
         self.activation_stamp = None;
-        self.status_until = None;
+        self.status_lease = None;
         self.retire();
         if let Some(warm) = self.warm.take() {
             self.retired = Some(warm.thread);
@@ -633,12 +1053,24 @@ impl Runtime {
         let _ = self.hide();
     }
 
-    fn status(&mut self, status: SemanticStatus) -> Result<(), String> {
+    fn status(&mut self, status: SemanticStatus, origin: (usize, u64)) -> Result<(), String> {
+        let lease = StatusLease {
+            origin,
+            until: Instant::now() + Duration::from_secs(2),
+        };
         let frame = status_frame(&crate::display::monitor_rects(), status)?;
+        if !lease.permits(self.watch.activation_stamp().ok(), Instant::now()) {
+            return Ok(());
+        }
         self.show(&frame)?;
+        // If rendering raced a foreground change, remove the notice
+        // immediately; never roll the lease forward to the new window.
+        if !lease.permits(self.watch.activation_stamp().ok(), Instant::now()) {
+            return self.hide();
+        }
         self.capture.cancel();
         self.capture.cancelled = false;
-        self.status_until = Some(Instant::now() + Duration::from_secs(2));
+        self.status_lease = Some(lease);
         Ok(())
     }
 
@@ -698,13 +1130,23 @@ impl Runtime {
                         return;
                     }
                 };
-                if reply_tx.send(Reply::Discovered(Ok(snapshot))).is_err() {
+                if reply_tx
+                    .send(Reply::Discovered(Ok(ScrollDiscovery {
+                        snapshot,
+                        resume: None,
+                    })))
+                    .is_err()
+                {
                     return;
                 }
                 while let Ok(command) = command_rx.recv_timeout(SESSION_BUDGET) {
                     match command {
-                        Command::DiscoverScroll { generation, until } => {
-                            let result = worker.discover_scroll(generation, until);
+                        Command::DiscoverScroll {
+                            generation,
+                            previous,
+                            until,
+                        } => {
+                            let result = worker.discover_scroll_board(generation, previous, until);
                             let failed = result.is_err();
                             if reply_tx.send(Reply::Discovered(result)).is_err() || failed {
                                 break;
@@ -716,8 +1158,20 @@ impl Runtime {
                             until,
                         } => {
                             let result = worker.scroll(token, direction, until);
-                            let _ = reply_tx.send(Reply::Scrolled(result));
-                            break;
+                            let failed = result.is_err();
+                            if reply_tx.send(Reply::Scrolled(result)).is_err() || failed {
+                                break;
+                            }
+                            // The authenticated channel is still scoped.
+                            // An applied action may leave a read-only focus
+                            // witness, never a reusable native selection.
+                        }
+                        Command::SavedLabels { generation, until } => {
+                            let result = worker.saved_labels(generation, until);
+                            let failed = result.is_err();
+                            if reply_tx.send(Reply::SavedLabels(result)).is_err() || failed {
+                                break;
+                            }
                         }
                         Command::Search {
                             generation,
@@ -731,14 +1185,20 @@ impl Runtime {
                             }
                         }
                         Command::PrepareClick(verify) => {
-                            let result = worker.prepare_click(verify.token, verify.until);
+                            let result =
+                                worker.prepare_click(verify.token, verify.source, verify.until);
                             let failed = result.is_err();
                             if reply_tx.send(Reply::ClickPrepared(result)).is_err() || failed {
                                 break;
                             }
                         }
+                        Command::Focus(verify) => {
+                            let result = worker.focus(verify.token, verify.source, verify.until);
+                            let _ = reply_tx.send(Reply::Focused(result));
+                            break;
+                        }
                         Command::Verify(verify) => {
-                            let result = worker.verify(verify.token, verify.until);
+                            let result = worker.verify(verify.token, verify.source, verify.until);
                             let _ = reply_tx.send(Reply::Verified(result));
                             break;
                         }
@@ -791,6 +1251,7 @@ impl Runtime {
         if self.fixture_input.is_some() {
             crate::gui_error::log_event("semantic fixture: activation accepted");
         }
+        self.capture.layout_fallback = !local.has_label_keys();
         let pending = status_frame(&local.monitor_rects(), SemanticStatus::Scanning)?;
         self.show(&pending)?;
         let until = started + IPC_BUDGET;
@@ -800,6 +1261,12 @@ impl Runtime {
             replies,
             thread,
         } = self.warm.take().ok_or("Semantic worker unavailable")?;
+        #[cfg(feature = "test-fixture-target")]
+        if self.fixture_input.is_some()
+            && let Some(trace) = DiscoverTrace::open(false, request.generation(), started)
+        {
+            trace.mark(DiscoverPhase::Dispatch, &DiscoverCounts::default());
+        }
         let sent = discover.try_send(Discover {
             generation: request.generation(),
             until,
@@ -818,14 +1285,22 @@ impl Runtime {
             discovery_until: until,
             last_check: started,
             verify_until: None,
-            click_armed: false,
+            action: Action::Move,
+            selected_action: None,
+            focus_native_hit: None,
             click_positioned: false,
             query: None,
             unicode_entry: None,
             submitted_query: None,
+            offered_swap: None,
+            ranked_matches: Vec::new(),
+            search_page: SearchPage::default(),
+            focused_match: None,
             search_until: None,
+            saved_until: None,
+            saved_board: false,
             scroll_mode: false,
-            scroll_direction: None,
+            scroll: ScrollChain::default(),
         });
         sent.map_err(|_| "Semantic discovery unavailable".to_string())?;
         #[cfg(feature = "test-fixture-target")]
@@ -836,44 +1311,183 @@ impl Runtime {
     }
 
     fn redraw(&mut self) -> Result<(), String> {
+        self.redraw_with_focus(None, None)
+    }
+
+    fn redraw_with_focus(
+        &mut self,
+        backward_edge: Option<bool>,
+        scroll_offer: Option<u64>,
+    ) -> Result<(), String> {
+        #[cfg(feature = "test-fixture-target")]
+        let layout_started = Instant::now();
         let snapshot = self
             .controller
             .snapshot()
             .ok_or("No active semantic snapshot")?;
         let monitors: Vec<_> = snapshot.monitors().iter().map(|m| m.bounds).collect();
         let session = self.session.as_ref().ok_or("No semantic session")?;
-        let frame = if session.scroll_mode {
+        let page_position =
+            (!session.saved_board && !session.scroll_mode && session.submitted_query.is_some())
+                .then(|| session.search_page.position(session.ranked_matches.len()))
+                .flatten()
+                .filter(|&(_, pages)| pages > 1);
+        // Requesting the edge is not selecting a target: the renderer
+        // establishes visibility for this new page before focus is chosen.
+        let show_focus_action = session.focused_match.is_some() || backward_edge.is_some();
+        let layout_fallback = !session.local.has_label_keys();
+        let spatial_board =
+            layout_fallback && !session.scroll_mode && session.submitted_query.is_none();
+        let spatial_help = if show_focus_action {
+            "tab / enter"
+        } else {
+            "tab to highlight"
+        };
+        let paged_status = |(page, total), focused| {
+            format!(
+                "{} / {page} of {total} / pgup pgdn{}{}",
+                session.action.label(),
+                if focused { " / enter" } else { " / tab" },
+                if snapshot.truncated() {
+                    " / partial"
+                } else {
+                    ""
+                }
+            )
+        };
+        let scroll_banner = |focused| {
+            let direction = session.scroll.direction.map(ScrollDirection::name);
+            let help = match (direction, focused) {
+                (Some(_), true) => "enter scrolls / tab",
+                (Some(_), false) if layout_fallback => "tab to highlight",
+                (Some(_), false) => "tab or label",
+                (None, true) => "choose direction / tab",
+                (None, false) => "tab / arrows pgup pgdn / f4 f5",
+            };
+            let suffix = if snapshot.truncated() {
+                " / partial"
+            } else {
+                ""
+            };
+            if let Some(blocked) = session.scroll.blocked {
+                format!("{} / choose direction{suffix}", blocked.caption())
+            } else {
+                direction.map_or_else(
+                    || format!("{help}{suffix}"),
+                    |direction| format!("{direction} / {help}{suffix}"),
+                )
+            }
+        };
+        let mut frame = if session.saved_board {
+            let status = if spatial_board {
+                format!("saved / move only / {spatial_help}")
+            } else {
+                "saved labels / move only / esc".into()
+            };
+            semantic_frame_with_status(self.controller.visible(), &monitors, false, Some(&status))?
+        } else if session.scroll_mode {
+            let status = scroll_banner(session.focused_match.is_some() || scroll_offer.is_some());
             semantic_frame_with_status(
                 self.controller.visible(),
                 &monitors,
                 snapshot.truncated(),
-                Some(session.scroll_direction.map_or(
-                    "scroll arrows pgup pgdn home end / f4 f5 half",
-                    ScrollDirection::status,
-                )),
+                Some(&status),
             )?
         } else {
-            let filtered = session.submitted_query.is_some();
-            let text = match (session.click_armed, filtered, snapshot.truncated()) {
-                (true, _, true) => "click / partial / enter move / esc",
-                (true, _, false) => "click / enter move / f7 search / esc",
-                (false, true, true) => "matches / partial / f7 edit / enter click / esc",
-                (false, true, false) => "matches / f7 edit / enter click / esc",
-                (false, false, true) => "move / partial / f7 search / f6 scroll / esc",
-                (false, false, false) => "move / enter click / f7 search / f6 scroll / esc",
+            let text = if let Some(position) = page_position {
+                paged_status(position, show_focus_action)
+            } else if spatial_board {
+                let partial = if snapshot.truncated() {
+                    " / partial"
+                } else {
+                    ""
+                };
+                format!("{} / {spatial_help}{partial}", session.action.label())
+            } else {
+                session.action.banner(
+                    session.submitted_query.is_some(),
+                    show_focus_action,
+                    snapshot.truncated(),
+                )
             };
             semantic_frame_with_status(
                 self.controller.visible(),
                 &monitors,
                 snapshot.truncated(),
-                Some(text),
+                Some(&text),
             )?
         };
+        let wanted_focus = match backward_edge {
+            Some(backward) => frame.step_ranked(&session.ranked_matches, backward),
+            None => session
+                .focused_match
+                .or_else(|| scroll_offer.filter(|&id| frame.directly_visible(id))),
+        };
+        if scroll_offer.is_some() && wanted_focus.is_none() {
+            // An overflowed region cannot inherit focus. Paint the same
+            // new snapshot unarmed, with no Enter hint.
+            let status = scroll_banner(false);
+            frame = semantic_frame_with_status(
+                self.controller.visible(),
+                &monitors,
+                snapshot.truncated(),
+                Some(&status),
+            )?;
+        }
+        if backward_edge.is_some() && wanted_focus.is_none() {
+            // No focus means the crowd cannot advertise Enter. Its existing
+            // paging/navigation keys still let the user reach another page.
+            let position = page_position.ok_or("Search edge requested outside ranked pages")?;
+            frame = semantic_frame_with_status(
+                self.controller.visible(),
+                &monitors,
+                snapshot.truncated(),
+                Some(&paged_status(position, false)),
+            )?;
+        }
+        if let Some(focused) = wanted_focus
+            && ((!session.scroll_mode
+                && !spatial_board
+                && !session.ranked_matches.contains(&focused))
+                || !frame.focus(focused))
+        {
+            return Err("Focused semantic result is no longer directly visible".into());
+        }
+        let search_results = !session.scroll_mode
+            && session.submitted_query.is_some()
+            && (page_position.is_some()
+                || frame.step_ranked(&session.ranked_matches, false).is_some());
+        let scroll_targets = session.scroll_mode && frame.step_spatial(false).is_some();
+        let spatial_targets = spatial_board && frame.step_spatial(false).is_some();
+        let result_focused = frame.focused_target().is_some()
+            && (!session.scroll_mode || session.scroll.direction.is_some());
+        #[cfg(feature = "test-fixture-target")]
+        if self.fixture_input.is_some() {
+            crate::gui_error::log_event(&format!(
+                "semantic presentation stage: badge_layout_us={} frame_cells={} overflow={}",
+                layout_started.elapsed().as_micros(),
+                frame.frame().cells.len(),
+                frame.overflow().len(),
+            ));
+        }
+        // Until the new focus has actually painted, an action belongs to no
+        // current results frame. Keep the hook's one-event boundary intact.
+        self.capture.ready = false;
         self.show(&frame)?;
-        self.session
-            .as_mut()
-            .ok_or("No semantic session")?
-            .presentation = Some(frame);
+        if !self.capture.active || self.capture.cancelled {
+            return Err("Semantic presentation interrupted".into());
+        }
+        let session = self.session.as_mut().ok_or("No semantic session")?;
+        if backward_edge.is_some() || wanted_focus.is_some() {
+            self.watch.still_current(&session.local)?;
+        }
+        session.focused_match = wanted_focus;
+        session.presentation = Some(frame);
+        self.capture.search_results = search_results;
+        self.capture.search_paged = page_position.is_some();
+        self.capture.scroll_targets = scroll_targets;
+        self.capture.spatial_targets = spatial_targets;
+        self.capture.result_focused = result_focused;
         self.capture.ready = true;
         #[cfg(feature = "test-fixture-target")]
         if self.fixture_input.is_some() {
@@ -887,6 +1501,43 @@ impl Runtime {
         let scope = session.scope.ok_or("Semantic labels are not ready")?;
         self.watch.still_current(&session.local)?;
         let now = millis(clock);
+        if session.saved_board
+            && !(matches!(intent, Intent::Letter(_) | Intent::Backspace)
+                || self.capture.spatial_targets
+                    && matches!(
+                        intent,
+                        Intent::NavigateResults { .. } | Intent::ActivateResult
+                    ))
+        {
+            return Err("Saved labels move only; reopen standard hints for actions".into());
+        }
+        if intent == Intent::OpenSavedLabels {
+            if session.query.is_some() || session.scroll_mode || !self.controller.touch(scope, now)
+            {
+                return Err("Saved labels unavailable for this window".into());
+            }
+            let until = Instant::now() + IPC_BUDGET;
+            session.saved_until = Some(until);
+            session.presentation = None;
+            session.action = Action::Move;
+            session.selected_action = None;
+            session.submitted_query = None;
+            session.ranked_matches.clear();
+            session.search_page = SearchPage::default();
+            session.focused_match = None;
+            self.capture.clear_results();
+            self.capture.ready = false;
+            session
+                .commands
+                .try_send(Command::SavedLabels {
+                    generation: session.request.generation(),
+                    until,
+                })
+                .map_err(|_| "Saved labels unavailable for this window")?;
+            let frame = status_frame(&session.local.monitor_rects(), SemanticStatus::Scanning)?;
+            self.show(&frame)?;
+            return Ok(());
+        }
         if intent == Intent::StartScroll {
             if session.query.is_some() {
                 return Err("Finish search before scrolling".into());
@@ -898,10 +1549,15 @@ impl Runtime {
             session.request = request;
             session.scope = None;
             session.presentation = None;
-            session.click_armed = false;
+            session.action = Action::Move;
+            session.selected_action = None;
             session.scroll_mode = true;
             session.submitted_query = None;
-            session.scroll_direction = None;
+            session.ranked_matches.clear();
+            session.search_page = SearchPage::default();
+            session.focused_match = None;
+            self.capture.clear_results();
+            session.scroll.clear_choice();
             self.capture.scroll_mode = true;
             self.capture.ready = false;
             let until = Instant::now() + IPC_BUDGET;
@@ -910,6 +1566,7 @@ impl Runtime {
                 .commands
                 .try_send(Command::DiscoverScroll {
                     generation: request.generation(),
+                    previous: None,
                     until,
                 })
                 .map_err(|_| "Semantic scroll discovery unavailable".to_string())?;
@@ -924,14 +1581,39 @@ impl Runtime {
             if !self.controller.touch(scope, now) {
                 return Err("Scroll generation expired".into());
             }
-            session.scroll_direction = Some(direction);
+            session.scroll.choose(direction);
             return self.redraw();
         }
-        if session.scroll_mode && matches!(intent, Intent::StartSearch | Intent::ToggleClick) {
-            return Err("Scroll mode cannot search or click".into());
+        if (session.scroll_mode || self.capture.spatial_targets)
+            && let Intent::NavigateResults { backward } = intent
+        {
+            let frame = session
+                .presentation
+                .as_ref()
+                .ok_or("Spatial badges not presented")?;
+            if !(self.capture.scroll_targets || self.capture.spatial_targets)
+                || !self.controller.touch(scope, now)
+                || frame.focused_target() != session.focused_match
+            {
+                return Err("Spatial badges unavailable".into());
+            }
+            session.focused_match = Some(
+                frame
+                    .step_spatial(backward)
+                    .ok_or("No directly visible spatial badge")?,
+            );
+            return self.redraw();
         }
         if session.scroll_mode
-            && session.scroll_direction.is_none()
+            && matches!(
+                intent,
+                Intent::StartSearch | Intent::ToggleClick(_) | Intent::ToggleFocus
+            )
+        {
+            return Err("Scroll mode cannot search, focus or click".into());
+        }
+        if session.scroll_mode
+            && session.scroll.direction.is_none()
             && matches!(intent, Intent::Letter(_))
         {
             return Err("Choose scroll direction before selecting a region".into());
@@ -940,17 +1622,24 @@ impl Runtime {
             if !self.controller.touch(scope, now) {
                 return Err("Search generation expired".into());
             }
-            session.click_armed = false;
+            session.action = Action::Move;
+            session.selected_action = None;
+            session.ranked_matches.clear();
+            session.search_page = SearchPage::default();
+            session.focused_match = None;
+            self.capture.clear_results();
             session.presentation = None;
             // F7 opens the most recent query from results. In the editor,
             // F7 clears it without requiring repeated backspace presses.
             let query = if session.query.is_some() {
-                String::new()
+                QueryDraft::default()
             } else {
                 session.submitted_query.take().unwrap_or_default()
             };
-            let frame = search_frame(&session.local.monitor_rects(), &query, SearchPanel::Edit)?;
+            let frame =
+                search_edit_frame(&session.local.monitor_rects(), &query, SearchPanel::Edit)?;
             session.query = Some(query);
+            session.offered_swap = None;
             session.unicode_entry = None;
             self.capture.query_mode = true;
             self.show(&frame)?;
@@ -960,6 +1649,10 @@ impl Runtime {
             if !self.controller.touch(scope, now) {
                 return Err("Search generation expired".into());
             }
+            // Any deliberate key consumes the offer. A queued edit or a
+            // different editor cannot reuse an already-painted suggestion.
+            let offer = session.offered_swap.take();
+            self.capture.query_swap_shown = false;
             if intent == Intent::UnicodeEntry || session.unicode_entry.is_some() {
                 match intent {
                     Intent::UnicodeEntry => {
@@ -969,11 +1662,14 @@ impl Runtime {
                             session.unicode_entry = Some(UnicodeEntry::default());
                         }
                     }
-                    Intent::QueryChar(ch) => session
+                    // The hex editor is not the name editor: F2 clears
+                    // only hex input and can never change the query or submit.
+                    Intent::EraseWord => session.unicode_entry = Some(UnicodeEntry::default()),
+                    Intent::QueryKey(vk) => session
                         .unicode_entry
                         .as_mut()
                         .ok_or("Unicode editor unavailable")?
-                        .push(ch),
+                        .push(hex_virtual_key(vk)),
                     Intent::Backspace => session
                         .unicode_entry
                         .as_mut()
@@ -984,29 +1680,44 @@ impl Runtime {
                             .unicode_entry
                             .as_mut()
                             .ok_or("Unicode editor unavailable")?
-                            .insert_once(query)
+                            .insert_at_caret(query)
                         {
                             session.unicode_entry = None;
                         }
                     }
+                    Intent::EditQuery(_) => {} // The hex composer edits digits at its end only.
                     _ => return Err("Unexpected Unicode editor intent".into()),
                 }
                 let frame = if let Some(entry) = session.unicode_entry.as_ref() {
                     unicode_entry_frame(&session.local.monitor_rects(), entry)?
                 } else {
-                    search_frame(&session.local.monitor_rects(), query, SearchPanel::Edit)?
+                    search_edit_frame(&session.local.monitor_rects(), query, SearchPanel::Edit)?
                 };
                 self.show(&frame)?;
                 return Ok(());
             }
+            let mut panel = SearchPanel::Edit;
             match intent {
-                Intent::QueryChar(ch) if query.chars().count() < MAX_TYPED_QUERY => query.push(ch),
-                Intent::Backspace => {
-                    query.pop();
+                Intent::QueryKey(vk) => {
+                    if let Some(ch) = session.local.search_character(vk)? {
+                        query.insert(ch);
+                    } else {
+                        panel = SearchPanel::UnsupportedKey;
+                    }
                 }
-                Intent::SubmitSearch if !query.trim().is_empty() => {
-                    let query = session.query.take().ok_or("Search unavailable")?;
-                    session.submitted_query = Some(query.clone());
+                Intent::EditQuery(edit) => query.edit(edit),
+                Intent::ApplySwapOffer => {
+                    let at = offer.ok_or("No currently visible swap to apply")?;
+                    if !query.apply_swap(at) {
+                        return Err("Semantic swap offer no longer matches the draft".into());
+                    }
+                }
+                Intent::EraseWord => query.erase_word(),
+                Intent::Backspace => query.backspace(),
+                Intent::SubmitSearch if !query.as_str().trim().is_empty() => {
+                    let draft = session.query.take().ok_or("Search unavailable")?;
+                    let query = draft.as_str().to_owned();
+                    session.submitted_query = Some(draft);
                     self.capture.query_mode = false;
                     self.capture.ready = false;
                     session.presentation = None;
@@ -1044,25 +1755,126 @@ impl Runtime {
                     self.capture.query_mode = false;
                     return self.redraw();
                 }
-                Intent::QueryChar(_) => return Ok(()),
                 _ => return Err("Unexpected semantic search intent".into()),
             }
-            let frame = search_frame(&session.local.monitor_rects(), query, SearchPanel::Edit)?;
+            let frame = search_edit_frame(&session.local.monitor_rects(), query, panel)?;
             self.show(&frame)?;
             return Ok(());
         }
         let outcome = match intent {
-            Intent::Letter(key) => self.controller.press(key, scope, now),
-            Intent::Backspace => self.controller.backspace(scope, now),
+            Intent::ChangeSearchPage(_) | Intent::NavigateResults { .. } => {
+                let frame = session
+                    .presentation
+                    .as_ref()
+                    .ok_or("Results not presented")?;
+                let (next, edge_focus) = match intent {
+                    Intent::ChangeSearchPage(turn) => {
+                        if !self.capture.search_paged {
+                            return Err("Search pages unavailable".into());
+                        }
+                        let next = session
+                            .search_page
+                            .turn(session.ranked_matches.len(), turn)
+                            .ok_or("Search page missing")?;
+                        (next, None)
+                    }
+                    Intent::NavigateResults { backward } => {
+                        if !self.capture.search_results
+                            || !self.controller.touch(scope, now)
+                            || frame.focused_target() != session.focused_match
+                        {
+                            return Err("Search results unavailable".into());
+                        }
+                        let step = session
+                            .search_page
+                            .navigate(
+                                &session.ranked_matches,
+                                frame.focused_target(),
+                                backward,
+                                |id| frame.directly_visible(id),
+                            )
+                            .ok_or("No directly visible search results")?;
+                        match step {
+                            SearchStep::Focus(id) => {
+                                session.focused_match = Some(id);
+                                return self.redraw();
+                            }
+                            SearchStep::Page(next) => (next, Some(backward)),
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                if next == session.search_page {
+                    return Ok(());
+                }
+                let ids = next
+                    .visible(&session.ranked_matches)
+                    .ok_or("Invalid search page")?;
+                if !self.controller.filter(ids, scope, now) {
+                    return Err("Semantic search scope changed".into());
+                }
+                session.search_page = next;
+                // A different page starts move-only with no previous prefix,
+                // focus or action authority, whether reached by edge or jump.
+                session.action = Action::Move;
+                session.selected_action = None;
+                session.focused_match = None;
+                self.capture.clear_results();
+                return self.redraw_with_focus(edge_focus, None);
+            }
+            Intent::ActivateResult => {
+                let focused = session
+                    .presentation
+                    .as_ref()
+                    .and_then(SemanticFrame::focused_target)
+                    .filter(|id| {
+                        session.focused_match == Some(*id)
+                            && if session.scroll_mode {
+                                self.capture.scroll_targets
+                                    && self.capture.result_focused
+                                    && session.scroll.direction.is_some()
+                            } else if self.capture.spatial_targets {
+                                self.capture.layout_fallback
+                                    && !session.local.has_label_keys()
+                                    && session.submitted_query.is_none()
+                                    && self.capture.result_focused
+                            } else {
+                                self.capture.search_results
+                                    && self.capture.result_focused
+                                    && session.ranked_matches.contains(id)
+                            }
+                    })
+                    .ok_or("Semantic result not visibly focused")?;
+                self.controller.select_focused(focused, scope, now)
+            }
+            Intent::Letter(key) => {
+                if !session.local.has_label_keys() {
+                    return Err("Native letter-to-label mapping unavailable".into());
+                }
+                session.focused_match = None;
+                self.controller.press(key, scope, now)
+            }
+            Intent::Backspace => {
+                session.focused_match = None;
+                self.controller.backspace(scope, now)
+            }
             Intent::Activate => return Err("Unexpected semantic activation".into()),
-            Intent::ToggleClick => {
-                session.click_armed = !session.click_armed;
+            Intent::ToggleFocus => {
+                session.action = session.action.toggle_focus();
+                return self.redraw();
+            }
+            Intent::ToggleClick(button) => {
+                session.action = session.action.toggle(button);
                 return self.redraw();
             }
             Intent::StartSearch
-            | Intent::QueryChar(_)
+            | Intent::OpenSavedLabels
+            | Intent::QueryKey(_)
+            | Intent::EditQuery(_)
+            | Intent::ApplySwapOffer
             | Intent::UnicodeEntry
             | Intent::SubmitSearch
+            | Intent::EraseWord
             | Intent::StartScroll
             | Intent::ScrollDirection(_) => {
                 return Err("Unexpected semantic query intent".into());
@@ -1100,13 +1912,35 @@ impl Runtime {
                 let command = if session.scroll_mode {
                     Command::Scroll {
                         token,
-                        direction: session.scroll_direction.ok_or("Scroll direction missing")?,
+                        direction: session.scroll.direction.ok_or("Scroll direction missing")?,
                         until,
                     }
-                } else if session.click_armed {
-                    Command::PrepareClick(Verify { token, until })
                 } else {
-                    Command::Verify(Verify { token, until })
+                    session.selected_action = Some(session.action);
+                    let verify = Verify {
+                        token,
+                        until,
+                        source: session.selection_source(),
+                    };
+                    match session.action {
+                        Action::Click(_) => Command::PrepareClick(verify),
+                        Action::Move => Command::Verify(verify),
+                        Action::Focus => {
+                            // An action runs in a worker only after the
+                            // independent daemon-side hit check, with the
+                            // overlay hidden and this exact label frozen.
+                            let hit = self.watch.checked_focus_hit(&session.local, token)?;
+                            if Instant::now() >= until
+                                || !self.capture.active
+                                || self.capture.cancelled
+                                || !self.capture.queue.is_empty()
+                            {
+                                return Err("Semantic focus interrupted before dispatch".into());
+                            }
+                            session.focus_native_hit = Some(hit);
+                            Command::Focus(verify)
+                        }
+                    }
                 };
                 session
                     .commands
@@ -1131,6 +1965,38 @@ impl Runtime {
         out: &mut impl OutputBackend,
     ) -> Result<(), String> {
         let session = self.session.as_mut().ok_or("No semantic session")?;
+        if let Reply::SavedLabels(result) = reply {
+            let until = session
+                .saved_until
+                .take()
+                .ok_or("Unexpected saved label reply")?;
+            if !self.capture.active
+                || self.capture.cancelled
+                || self.capture.ready
+                || !self.capture.queue.is_empty()
+                || session.presentation.is_some()
+                || session.query.is_some()
+                || session.verify_until.is_some()
+                || session.scroll_mode
+                || session.saved_board
+                || Instant::now() >= until
+                || Instant::now() >= session.expires
+            {
+                return Err("Expired saved label reply".into());
+            }
+            self.watch.still_current(&session.local)?;
+            let scope = session.scope.ok_or("Semantic scope missing")?;
+            let labels = result?;
+            let labels: Vec<_> = labels
+                .iter()
+                .map(|(id, label)| (*id, label.as_str()))
+                .collect();
+            self.controller
+                .open_saved_labels(scope, millis(clock), &labels)
+                .map_err(|_| "Saved label reply does not match the live window")?;
+            session.saved_board = true;
+            return self.redraw();
+        }
         if let Reply::Searched(result) = reply {
             let until = session
                 .search_until
@@ -1151,40 +2017,74 @@ impl Runtime {
             }
             self.watch.still_current(&session.local)?;
             let scope = session.scope.ok_or("Semantic scope missing")?;
-            let ids = result?;
-            // The provider may retain candidates omitted from the daemon's
-            // filtered snapshot. Never add an unknown result to this session.
+            let answer = result?;
+            // No reply can introduce a target outside the correlated
+            // snapshot. A swap witness may only suggest editing the query.
             let snapshot = self
                 .controller
                 .snapshot()
                 .ok_or("Semantic snapshot missing")?;
-            let ids: Vec<_> = ids
-                .into_iter()
-                .filter(|id| snapshot.candidates().iter().any(|c| c.target.id == *id))
-                .collect();
-            if !self.controller.filter(&ids, scope, millis(clock)) {
+            let present: HashSet<_> = snapshot.candidates().iter().map(|c| c.target.id).collect();
+            let (ids, offered): (Vec<u64>, Option<u8>) = match answer {
+                SearchAnswer::Matches(ids) => (
+                    ids.into_iter()
+                        .filter(|id| present.contains(id))
+                        .collect::<Vec<_>>(),
+                    None,
+                ),
+                SearchAnswer::Swap { at, witness } => {
+                    let query = session
+                        .submitted_query
+                        .as_ref()
+                        .ok_or("Semantic query missing")?;
+                    (
+                        Vec::new(),
+                        attest_swap(snapshot, query.as_str(), at, witness),
+                    )
+                }
+            };
+            session.search_page = SearchPage::default();
+            let first = session
+                .search_page
+                .visible(&ids)
+                .ok_or("Invalid first search page")?;
+            if !self.controller.filter(first, scope, millis(clock)) {
                 return Err("Semantic search scope changed".into());
             }
             if session.submitted_query.is_none() {
                 return Err("Unexpected semantic search result".into());
             }
-            if ids.is_empty() {
+            session.ranked_matches = ids;
+            session.focused_match = None;
+            if session.ranked_matches.is_empty() {
                 let query = session
                     .submitted_query
                     .take()
                     .ok_or("Semantic query missing")?;
-                let frame = search_frame(
+                let frame = search_edit_frame(
                     &session.local.monitor_rects(),
                     &query,
-                    SearchPanel::NoMatches,
+                    offered.map_or(SearchPanel::NoMatches, SearchPanel::OfferSwap),
                 )?;
                 session.query = Some(query);
+                session.offered_swap = offered;
                 self.show(&frame)?;
+                if offered.is_some() {
+                    let session = self.session.as_ref().ok_or("No semantic session")?;
+                    self.watch.still_current(&session.local)?;
+                    if !self.capture.active || self.capture.cancelled || Instant::now() >= until {
+                        return Err("Semantic swap offer expired while painting the editor".into());
+                    }
+                }
                 self.capture.query_mode = true;
+                self.capture.query_swap_shown = offered.is_some();
                 self.capture.ready = true;
                 #[cfg(feature = "test-fixture-target")]
                 if self.fixture_input.is_some() {
                     crate::gui_error::log_event("semantic fixture: search retry presented");
+                    if offered.is_some() {
+                        crate::gui_error::log_event("semantic fixture: query swap offer presented");
+                    }
                 }
                 return Ok(());
             }
@@ -1192,10 +2092,11 @@ impl Runtime {
         }
         let phase = match &reply {
             Reply::Discovered(_) => ReplyPhase::Discovery,
-            Reply::Verified(_) | Reply::Scrolled(_) | Reply::ClickPrepared(_) => {
-                ReplyPhase::Verification
-            }
-            Reply::Searched(_) => unreachable!(),
+            Reply::Verified(_)
+            | Reply::Scrolled(_)
+            | Reply::ClickPrepared(_)
+            | Reply::Focused(_) => ReplyPhase::Verification,
+            Reply::Searched(_) | Reply::SavedLabels(_) => unreachable!(),
         };
         let boundary = ReplyBoundary {
             active: self.capture.active,
@@ -1213,7 +2114,28 @@ impl Runtime {
         }
         match reply {
             Reply::Discovered(result) => {
-                let snapshot = result?;
+                #[cfg(feature = "test-fixture-target")]
+                let trace = (self.fixture_input.is_some() && !session.scroll_mode)
+                    .then(|| {
+                        DiscoverTrace::open(
+                            false,
+                            session.request.generation(),
+                            session.discovery_until.checked_sub(IPC_BUDGET)?,
+                        )
+                    })
+                    .flatten();
+                #[cfg(feature = "test-fixture-target")]
+                if let Some(trace) = &trace {
+                    trace.mark(
+                        if result.is_ok() {
+                            DiscoverPhase::Reply
+                        } else {
+                            DiscoverPhase::Rejected
+                        },
+                        &DiscoverCounts::default(),
+                    );
+                }
+                let ScrollDiscovery { snapshot, resume } = result?;
                 let scope = self.watch.correlate(
                     &session.local,
                     &snapshot,
@@ -1246,11 +2168,26 @@ impl Runtime {
                     return Err("Semantic discovery expired before presentation".into());
                 }
                 if candidates.is_empty() {
+                    let origin = session.local.activation_stamp();
                     self.stop();
-                    return self.status(SemanticStatus::Empty);
+                    return self.status(SemanticStatus::Empty, origin);
                 }
                 let partial =
                     snapshot.truncated() || candidates.len() != snapshot.candidates().len();
+                let anchor = session.scroll.resume_anchor.take();
+                let offer = if let Some(resume) = resume {
+                    if !session.scroll_mode
+                        || partial
+                        || session.scroll.direction.is_none()
+                        || session.scroll.blocked.is_some()
+                        || !anchor.is_some_and(|anchor| anchor.accepts(&snapshot, resume))
+                    {
+                        return Err("Unexpected native scroll continuity".into());
+                    }
+                    Some(resume.target_id)
+                } else {
+                    None
+                };
                 let snapshot = DiscoverySnapshot::new(
                     snapshot.worker_epoch(),
                     snapshot.generation(),
@@ -1271,9 +2208,35 @@ impl Runtime {
                     )
                     .map_err(|_| "Semantic discovery expired or stale")?;
                 session.scope = Some(scope);
-                self.redraw()
+                #[cfg(feature = "test-fixture-target")]
+                let scroll_step = session.scroll_mode.then_some(session.scroll.applied);
+                #[cfg(feature = "test-fixture-target")]
+                let scroll_block = session
+                    .scroll_mode
+                    .then_some(session.scroll.blocked)
+                    .flatten();
+                self.redraw_with_focus(None, offer)?;
+                #[cfg(feature = "test-fixture-target")]
+                if let Some(trace) = &trace {
+                    trace.mark(DiscoverPhase::Painted, &DiscoverCounts::default());
+                }
+                #[cfg(feature = "test-fixture-target")]
+                if self.fixture_input.is_some()
+                    && let Some(step) = scroll_step
+                {
+                    if let Some(blocked) = scroll_block {
+                        crate::gui_error::log_event(&format!(
+                            "semantic fixture: scroll blocked before dispatch: {}",
+                            blocked.caption(),
+                        ));
+                    }
+                    crate::gui_error::log_event(&format!(
+                        "semantic fixture: new scroll labels presented step={step}"
+                    ));
+                }
+                Ok(())
             }
-            Reply::Searched(_) => unreachable!(),
+            Reply::Searched(_) | Reply::SavedLabels(_) => unreachable!(),
             Reply::Scrolled(result) => {
                 if !session.scroll_mode {
                     return Err("Unexpected native scroll receipt".into());
@@ -1285,16 +2248,111 @@ impl Runtime {
                     .selection()
                     .ok_or("Selection token missing")?;
                 self.controller
-                    .take_verified(requested, scope, millis(clock), Some(observed))
+                    .take_verified(requested, scope, millis(clock), Some(observed.token))
                     .ok_or("Native scroll receipt did not match")?;
-                // The provider has already accepted the one explicit scroll.
-                // Do not move/click, retry, or infer that late cancellation
-                // can undo a remote action.
+                // Whether it scrolled or proved no action was possible,
+                // never reuse the selected token or its painted focus.
+                session.focused_match = None;
+                self.capture.clear_results();
+                session.scroll.record(observed.blocked);
+                if observed.blocked.is_none() {
+                    session.scroll.resume_anchor = Some(ScrollResumeAnchor::from_token(requested));
+                }
+                let now = Instant::now();
+                let Some(until) =
+                    scroll_followup_deadline(now, session.expires, session.scroll.attempts)
+                else {
+                    self.stop();
+                    return Ok(());
+                };
+                self.watch.still_current(&session.local)?;
+                let request = self
+                    .controller
+                    .begin(
+                        session.local.controller_scope(self.epoch),
+                        millis(clock),
+                        500,
+                        10_000,
+                    )
+                    .map_err(|_| "Cannot begin scroll generation")?;
+                session.request = request;
+                session.scope = None;
+                session.verify_until = None;
+                session.discovery_until = until;
+                let frame = status_frame(&session.local.monitor_rects(), SemanticStatus::Scanning)?;
+                self.show(&frame)?;
+                let session = self.session.as_ref().ok_or("No semantic session")?;
+                if !self.capture.active
+                    || self.capture.cancelled
+                    || !self.capture.queue.is_empty()
+                    || Instant::now() >= until
+                {
+                    return Err("Scroll continuation interrupted".into());
+                }
+                session
+                    .commands
+                    .try_send(Command::DiscoverScroll {
+                        generation: request.generation(),
+                        previous: session.scroll.resume_anchor.map(|anchor| anchor.generation),
+                        until,
+                    })
+                    .map_err(|_| "Semantic scroll discovery unavailable".to_string())?;
+                Ok(())
+            }
+            Reply::Focused(result) => {
+                if session.scroll_mode
+                    || !session.action.accepts_focus_receipt(
+                        session.selected_action.take(),
+                        session.click_positioned,
+                    )
+                {
+                    return Err("Unexpected native focus receipt".into());
+                }
+                let scope = session.scope.ok_or("Semantic scope missing")?;
+                let requested = self
+                    .controller
+                    .selection()
+                    .ok_or("Selection token missing")?;
+                let native_hit = session
+                    .focus_native_hit
+                    .take()
+                    .ok_or("Focus hit witness missing")?;
+                let observed = match result {
+                    Err(reason) if reason == super::hint_probe::FOCUS_TERMINAL_DELIVERED => {
+                        self.watch
+                            .still_current_after_terminal_focus(&session.local, native_hit)?;
+                        // A separate terminal outcome, not take_verified:
+                        // old scope remains invalid and can grant no output.
+                        self.stop();
+                        #[cfg(feature = "test-fixture-target")]
+                        if self.fixture_input.is_some() {
+                            crate::gui_error::log_event(
+                                "semantic fixture: terminal native-child focus delivery observed",
+                            );
+                        }
+                        return Ok(());
+                    }
+                    other => other?,
+                };
+                self.watch.still_current_after_focus(&session.local)?;
+                self.controller
+                    .take_verified(requested, scope, millis(clock), Some(observed))
+                    .ok_or("Native focus receipt did not match")?;
+                // No adapter output: UIA performed only the exact focus
+                // above. Closing the modal owns no subsequent text.
                 self.stop();
+                #[cfg(feature = "test-fixture-target")]
+                if self.fixture_input.is_some() {
+                    crate::gui_error::log_event("semantic fixture: exact focus receipt accepted");
+                }
                 Ok(())
             }
             Reply::ClickPrepared(result) => {
-                if session.scroll_mode || !session.click_armed || session.click_positioned {
+                if session.scroll_mode
+                    || !matches!(session.selected_action, Some(Action::Click(_)))
+                    || session.selected_action != Some(session.action)
+                    || session.click_positioned
+                {
                     return Err("Unexpected click preparation".into());
                 }
                 let observed = result?;
@@ -1320,7 +2378,11 @@ impl Runtime {
                 // Same original deadline; a second UIA check after hover.
                 session
                     .commands
-                    .try_send(Command::Verify(Verify { token, until }))
+                    .try_send(Command::Verify(Verify {
+                        token,
+                        until,
+                        source: session.selection_source(),
+                    }))
                     .map_err(|_| "Post-move click verification unavailable".to_string())?;
                 Ok(())
             }
@@ -1352,13 +2414,17 @@ impl Runtime {
                 {
                     return Err("Semantic point expired or interrupted before output".into());
                 }
-                if session.click_armed {
-                    if !session.click_positioned {
-                        return Err("Click lacks post-move verification".into());
+                // Only the button armed in the acknowledged frame can
+                // dispatch, and only after the same post-hover verify.
+                match session
+                    .action
+                    .verified(session.selected_action.take(), session.click_positioned)?
+                {
+                    Action::Click(button) => {
+                        out.click_verified_physical_button(point.0, point.1, button)?
                     }
-                    out.click_verified_physical(point.0, point.1)?;
-                } else {
-                    out.move_abs_physical(point.0, point.1)?;
+                    Action::Move => out.move_abs_physical(point.0, point.1)?,
+                    Action::Focus => return Err("Native focus needs an independent receipt".into()),
                 }
                 self.stop();
                 Ok(())
@@ -1375,7 +2441,7 @@ impl Runtime {
         self.reap();
         if !allowed {
             self.capture.cancel();
-            if self.warm.is_some() || self.capture.cancelled {
+            if self.warm.is_some() || self.capture.cancelled || self.status_lease.is_some() {
                 self.stop();
             }
             return Ok(());
@@ -1406,11 +2472,11 @@ impl Runtime {
             self.stop();
             return Ok(());
         }
-        if self.session.is_none() && self.status_until.is_none() && !self.capture.active {
+        if self.session.is_none() && self.status_lease.is_none() && !self.capture.active {
             self.warm_worker()?;
         }
-        if let Some(until) = self.status_until {
-            if Instant::now() >= until {
+        if let Some(lease) = self.status_lease {
+            if !lease.permits(self.watch.activation_stamp().ok(), Instant::now()) {
                 self.stop();
             }
             return Ok(());
@@ -1429,11 +2495,30 @@ impl Runtime {
             if session.verify_until.is_some_and(|until| now >= until) {
                 return Err("Semantic verification deadline expired".into());
             }
+            if session.saved_until.is_some_and(|until| now >= until) {
+                return Err("Saved label deadline expired".into());
+            }
             if session.search_until.is_some_and(|until| now >= until) {
                 return Err("Semantic search deadline expired".into());
             }
             if session.last_check.elapsed() >= Duration::from_millis(100) {
-                self.watch.still_current(&session.local)?;
+                if session.verify_until.is_some() && session.selected_action == Some(Action::Focus)
+                {
+                    // No subsequent action can use the session while the
+                    // already-enqueued strict worker operation is pending.
+                    // Readback still independently validates this interval.
+                    if let Err(error) = self.watch.still_current_after_focus(&session.local) {
+                        let Some(native_hit) = session.focus_native_hit else {
+                            return Err(error);
+                        };
+                        // Keep only a closing transaction pending here.
+                        // This cannot reopen input or rebase the selection.
+                        self.watch
+                            .still_current_after_terminal_focus(&session.local, native_hit)?;
+                    }
+                } else {
+                    self.watch.still_current(&session.local)?;
+                }
                 session.last_check = Instant::now();
             }
             if let Some(scope) = session.scope {
@@ -1491,11 +2576,22 @@ impl Runtime {
     pub(super) fn pump(&mut self, clock: Instant, allowed: bool, out: &mut impl OutputBackend) {
         #[cfg(feature = "test-fixture-target")]
         self.report_hook_samples();
+        let notice_origin = self
+            .session
+            .as_ref()
+            .map(|session| session.local.activation_stamp())
+            .or(self.activation_stamp);
         if let Err(error) = self.pump_inner(clock, allowed, out) {
             self.stop();
             crate::gui_error::log_event(&format!("semantic session cancelled: {error}"));
-            if allowed {
-                let _ = self.status(SemanticStatus::Unavailable);
+            if allowed && let Some(origin) = notice_origin {
+                let status = match error.as_str() {
+                    NAME_CHANGED => SemanticStatus::SearchChanged,
+                    SEARCH_BLOCKED => SemanticStatus::SearchExcluded,
+                    POLICY_UNAVAILABLE => SemanticStatus::SearchPolicyUnavailable,
+                    _ => SemanticStatus::Unavailable,
+                };
+                let _ = self.status(status, origin);
             }
         }
     }
@@ -1557,6 +2653,86 @@ mod tests {
     }
 
     #[test]
+    fn passive_status_requires_the_original_foreground_generation() {
+        let now = Instant::now();
+        let until = now + Duration::from_secs(2);
+        let lease = StatusLease {
+            origin: (42, 17),
+            until,
+        };
+        assert!(lease.permits(Some((42, 17)), now));
+        assert!(!lease.permits(Some((57, 17)), now)); // Different HWND, even before its event.
+        assert!(!lease.permits(Some((42, 19)), now)); // Away and back to the same HWND.
+        assert!(!lease.permits(None, now)); // Foreground or event stream unavailable.
+        assert!(!lease.permits(Some((42, 17)), until));
+    }
+
+    #[test]
+    fn native_oem_query_keys_are_owned_only_by_a_live_editor() {
+        const OEM: u32 = 0xba;
+        for (inside, ready) in [(false, true), (true, false), (true, true)] {
+            let mut capture = Capture::new(ACTIVATION);
+            capture.active = true;
+            capture.query_mode = inside;
+            capture.ready = ready;
+            let expected = inside.then_some(true);
+            assert_eq!(
+                capture.key(key(OEM, true, false), true, false, false),
+                expected
+            );
+            let intent = (inside && ready).then_some(Intent::QueryKey(OEM as u8));
+            assert_eq!(capture.queue.pop_front(), intent);
+            assert_eq!(
+                capture.key(key(OEM, false, false), true, false, false),
+                expected
+            );
+        }
+        assert_eq!(hex_virtual_key(0x62), '2');
+        assert_eq!(hex_virtual_key(b'F'), 'f');
+        assert!(!hex_virtual_key(OEM as u8).is_ascii_hexdigit());
+        assert_eq!(query_virtual_key(ENTER), None);
+        assert_eq!(query_virtual_key(0xe7), None); // VK_PACKET
+        assert_eq!(query_virtual_key(0xe5), None); // VK_PROCESSKEY
+    }
+
+    #[test]
+    fn saved_board_key_needs_an_acknowledged_normal_hint_frame() {
+        let key = HookKey {
+            id: PhysicalKeyId::from_windows(0x57, false, SAVED),
+            vk: SAVED,
+            down: true,
+            injected: false,
+        };
+        let mut outside = Capture::new(ACTIVATION);
+        assert_eq!(outside.key(key, true, true, false), None);
+        assert!(outside.queue.is_empty());
+
+        let mut pending = Capture::new(ACTIVATION);
+        pending.active = true;
+        let key = HookKey {
+            id: PhysicalKeyId::from_windows(0x57, false, SAVED),
+            vk: SAVED,
+            down: true,
+            injected: false,
+        };
+        assert_eq!(pending.key(key, true, true, false), Some(true));
+        assert!(pending.cancelled && pending.queue.is_empty());
+
+        let mut visible = Capture::new(ACTIVATION);
+        visible.active = true;
+        visible.ready = true;
+        let key = HookKey {
+            id: PhysicalKeyId::from_windows(0x57, false, SAVED),
+            vk: SAVED,
+            down: true,
+            injected: false,
+        };
+        assert_eq!(visible.key(key, true, true, false), Some(true));
+        assert_eq!(visible.queue.pop_front(), Some(Intent::OpenSavedLabels));
+        assert!(visible.queue.is_empty());
+    }
+
+    #[test]
     fn discovery_reply_requires_current_pending_phase() {
         let now = Instant::now();
         let pending = boundary(now);
@@ -1591,6 +2767,55 @@ mod tests {
         ] {
             assert!(!changed.permits(ReplyPhase::Discovery, now));
         }
+    }
+
+    #[test]
+    fn blocked_attempts_clear_the_direction_and_never_reset_the_cap() {
+        let mut chain = ScrollChain::default();
+        chain.choose(ScrollDirection::Down);
+        chain.record(None);
+        assert_eq!(chain.direction, Some(ScrollDirection::Down));
+        assert_eq!(chain.attempts, 1);
+
+        for i in 2..=MAX_SCROLL_STEPS {
+            chain.record(Some(ScrollBlock::ReachedEdge));
+            assert_eq!(chain.direction, None);
+            assert_eq!(chain.blocked, Some(ScrollBlock::ReachedEdge));
+            assert_eq!(chain.attempts, i);
+            chain.clear_choice(); // Reopening F6 may clear feedback, never its cap.
+            assert_eq!(chain.attempts, i);
+            chain.choose(ScrollDirection::Up);
+            assert_eq!(chain.blocked, None);
+        }
+        let now = Instant::now();
+        assert_eq!(
+            scroll_followup_deadline(now, now + SESSION_BUDGET, chain.attempts),
+            None
+        );
+    }
+
+    #[test]
+    fn scroll_followup_never_extends_the_session_or_exceeds_its_action_cap() {
+        let now = Instant::now();
+        let end = now + SESSION_BUDGET;
+        assert_eq!(
+            scroll_followup_deadline(now, end, 1),
+            Some(now + IPC_BUDGET)
+        );
+        assert_eq!(
+            scroll_followup_deadline(now, end, MAX_SCROLL_STEPS - 1),
+            Some(now + IPC_BUDGET)
+        );
+        assert_eq!(scroll_followup_deadline(now, end, MAX_SCROLL_STEPS), None);
+        assert_eq!(
+            scroll_followup_deadline(end - IPC_BUDGET, end, 1),
+            Some(end)
+        );
+        assert_eq!(
+            scroll_followup_deadline(end - Duration::from_millis(499), end, 1),
+            None
+        );
+        assert_eq!(scroll_followup_deadline(end, end, 1), None);
     }
 
     #[test]
@@ -1682,19 +2907,19 @@ mod tests {
         capture.cancelled = false;
         assert!(!capture.active);
         assert_eq!(
-            capture.key_during_status(key(ACTIVATION, false, false), true, false),
+            capture.key_during_status(key(ACTIVATION, false, false), true, Modifiers::default()),
             Some(true)
         );
         assert!(!capture.cancelled);
         // A home-row letter must reach the foreground on its first press.
         assert_eq!(
-            capture.key_during_status(key(0x41, true, false), true, false),
+            capture.key_during_status(key(0x41, true, false), true, Modifiers::default()),
             None
         );
         assert!(capture.cancelled);
         assert!(capture.queue.is_empty());
         assert_eq!(
-            capture.key_during_status(key(0x41, false, false), true, false),
+            capture.key_during_status(key(0x41, false, false), true, Modifiers::default()),
             None
         );
         assert!(capture.owners.is_empty());
@@ -1726,7 +2951,10 @@ mod tests {
             capture.key(key(ENTER, true, false), true, false, false),
             Some(true)
         );
-        assert_eq!(capture.queue.pop_front(), Some(Intent::ToggleClick));
+        assert_eq!(
+            capture.queue.pop_front(),
+            Some(Intent::ToggleClick(Button::Left))
+        );
         assert!(capture.queue.is_empty());
         assert_eq!(
             capture.key(key(ENTER, false, false), true, false, false),
@@ -1736,12 +2964,507 @@ mod tests {
     }
 
     #[test]
+    fn result_navigation_consumes_only_ready_search_keys_and_requires_a_visible_focus() {
+        for (result_focused, vk, expected) in [
+            (false, TAB, Intent::NavigateResults { backward: false }),
+            (false, DOWN, Intent::NavigateResults { backward: false }),
+            (false, UP, Intent::NavigateResults { backward: true }),
+            (false, ENTER, Intent::ToggleClick(Button::Left)),
+            (true, ENTER, Intent::ActivateResult),
+        ] {
+            let mut capture = Capture::new(ACTIVATION);
+            capture.active = true;
+            capture.ready = true;
+            capture.search_results = true;
+            capture.result_focused = result_focused;
+            for down in [true, true, false] {
+                assert_eq!(
+                    capture.key(key(vk, down, false), true, false, false),
+                    Some(true)
+                );
+            }
+            assert_eq!(capture.queue.pop_front(), Some(expected));
+            assert!(capture.queue.is_empty());
+            assert!(capture.owners.is_empty());
+        }
+
+        for (active, query_mode) in [(false, false), (true, false), (true, true)] {
+            let mut capture = Capture::new(ACTIVATION);
+            capture.active = active;
+            capture.ready = true;
+            capture.query_mode = query_mode;
+            assert_eq!(capture.key(key(TAB, true, false), true, false, false), None);
+            assert_eq!(
+                capture.key(key(TAB, false, false), true, false, false),
+                None
+            );
+            assert!(capture.queue.is_empty());
+        }
+        // Do not act on a key queued ahead of the frame it depends on.
+        let mut capture = Capture::new(ACTIVATION);
+        capture.active = true;
+        capture.ready = true;
+        capture.search_results = true;
+        capture.result_focused = true;
+        capture
+            .queue
+            .push_back(Intent::NavigateResults { backward: false });
+        capture.queue.push_back(Intent::ActivateResult);
+        assert!(!capture.pending_matches_presentation(false));
+        // A Shift pressed while a different action is queued cannot
+        // borrow the next frame or make a pending selection actionable.
+        assert_eq!(
+            capture.key(key(0xa0, true, false), true, false, false),
+            None
+        );
+        assert_eq!(capture.key(key(TAB, true, false), true, false, true), None);
+        assert!(capture.queue.is_empty());
+        assert!(capture.cancelled);
+        assert!(!capture.result_focused);
+    }
+
+    #[test]
+    fn alternate_layout_browses_only_painted_spatial_stops_and_never_uses_letters_as_labels() {
+        let setup = || {
+            let mut capture = Capture::new(ACTIVATION);
+            capture.active = true;
+            capture.ready = true;
+            capture.layout_fallback = true;
+            capture.spatial_targets = true;
+            capture
+        };
+
+        for letter in b"ASDFGHJKL" {
+            let mut capture = setup();
+            capture.result_focused = true;
+            assert_eq!(
+                capture.key(key(u32::from(*letter), true, false), true, false, false),
+                None
+            );
+            assert_eq!(
+                capture.key(key(u32::from(*letter), false, false), true, false, false),
+                None
+            );
+            assert!(capture.cancelled);
+            assert!(capture.queue.is_empty());
+        }
+
+        for (vk, expected) in [
+            (TAB, Intent::NavigateResults { backward: false }),
+            (DOWN, Intent::NavigateResults { backward: false }),
+            (UP, Intent::NavigateResults { backward: true }),
+        ] {
+            let mut capture = setup();
+            for down in [true, true, false] {
+                assert_eq!(
+                    capture.key(key(vk, down, false), true, false, false),
+                    Some(true)
+                );
+            }
+            assert_eq!(capture.queue.pop_front(), Some(expected));
+            assert!(capture.queue.is_empty());
+            assert!(capture.owners.is_empty());
+
+            assert_eq!(
+                capture.key(key(ENTER, true, false), true, false, false),
+                Some(true)
+            );
+            assert_eq!(
+                capture.queue.pop_front(),
+                Some(Intent::ToggleClick(Button::Left))
+            );
+            capture.key(key(ENTER, false, false), true, false, false);
+
+            capture.result_focused = true;
+            for down in [true, true, false] {
+                assert_eq!(
+                    capture.key(key(ENTER, down, false), true, false, false),
+                    Some(true)
+                );
+            }
+            assert_eq!(capture.queue.pop_front(), Some(Intent::ActivateResult));
+            assert!(capture.queue.is_empty());
+            assert!(capture.owners.is_empty());
+        }
+
+        let mut capture = setup();
+        capture.spatial_targets = false;
+        capture.result_focused = true; // A stale focus bool cannot authorize Enter.
+        capture.key(key(ENTER, true, false), true, false, false);
+        assert_ne!(capture.queue.pop_front(), Some(Intent::ActivateResult));
+
+        let mut capture = setup();
+        capture.key(key(TAB, true, false), true, false, false);
+        capture.key(key(ENTER, true, false), true, false, false);
+        assert!(!capture.pending_matches_presentation(false));
+    }
+
+    #[test]
+    fn page_navigation_owns_one_ready_result_key_only_and_cannot_queue_a_selection() {
+        for (vk, direction) in [
+            (0x21, PageTurn::Previous),
+            (0x22, PageTurn::Next),
+            (HOME, PageTurn::First),
+            (END, PageTurn::Last),
+        ] {
+            let mut c = Capture::new(ACTIVATION);
+            c.active = true;
+            c.ready = true;
+            c.search_paged = true;
+            for down in [true, true, false] {
+                assert_eq!(c.key(key(vk, down, false), true, false, false), Some(true));
+            }
+            assert_eq!(
+                c.queue.pop_front(),
+                Some(Intent::ChangeSearchPage(direction))
+            );
+            assert!(c.queue.is_empty() && c.owners.is_empty());
+
+            c.search_paged = false;
+            assert_eq!(c.key(key(vk, true, false), true, false, false), None);
+            assert!(c.queue.is_empty());
+        }
+        let mut c = Capture::new(ACTIVATION);
+        c.active = true;
+        c.ready = true;
+        c.search_paged = true;
+        c.search_results = true;
+        c.result_focused = true;
+        c.key(key(0x22, true, false), true, false, false);
+        c.key(key(ENTER, true, false), true, false, false);
+        assert!(!c.pending_matches_presentation(false));
+    }
+
+    #[test]
+    fn tab_only_accepts_an_acknowledged_current_query_offer_without_submitting() {
+        for (active, ready, shown, queued) in [
+            (true, true, true, false),
+            (true, false, true, false),
+            (true, true, false, false),
+            (true, true, true, true),
+            (false, true, true, false),
+        ] {
+            let mut capture = Capture::new(ACTIVATION);
+            capture.active = active;
+            capture.ready = ready;
+            capture.query_mode = true;
+            capture.query_swap_shown = shown;
+            if queued {
+                capture.queue.push_back(Intent::QueryKey(b'X'));
+            }
+            let offered = active && ready && shown && !queued;
+            let result = capture.key(key(TAB, true, false), true, false, false);
+            if offered {
+                assert_eq!(result, Some(true));
+                assert_eq!(capture.queue.pop_front(), Some(Intent::ApplySwapOffer));
+            }
+            assert!(capture.queue.is_empty());
+            assert_eq!(
+                capture.key(key(TAB, false, false), true, false, false),
+                result
+            );
+        }
+        let mut capture = Capture::new(ACTIVATION);
+        capture.active = true;
+        capture.ready = true;
+        capture.query_mode = true;
+        capture.query_swap_shown = true;
+        assert_eq!(
+            capture.key(key(TAB, true, false), true, false, false),
+            Some(true)
+        );
+        assert_eq!(
+            capture.key(key(ENTER, true, false), true, false, false),
+            Some(true)
+        );
+        assert_eq!(capture.queue[0], Intent::ApplySwapOffer);
+        assert_eq!(capture.queue[1], Intent::SubmitSearch);
+        assert!(!capture.pending_matches_presentation(true));
+    }
+
+    #[test]
+    fn enter_queued_with_navigation_cannot_confirm_unacknowledged_focus() {
+        let mut capture = Capture::new(ACTIVATION);
+        capture.active = true;
+        capture.ready = true;
+        capture.search_results = true;
+        capture.search_paged = true;
+        capture.result_focused = true;
+        assert_eq!(
+            capture.key(key(DOWN, true, false), true, false, false),
+            Some(true)
+        );
+        assert_eq!(
+            capture.key(key(ENTER, true, false), true, false, false),
+            Some(true)
+        );
+        assert!(matches!(
+            capture.queue[0],
+            Intent::NavigateResults { backward: false }
+        ));
+        assert_eq!(capture.queue[1], Intent::ActivateResult);
+        assert!(!capture.pending_matches_presentation(false));
+    }
+
+    #[test]
+    fn owned_shift_tab_navigates_once_and_never_queues_an_activation() {
+        let mut capture = Capture::new(ACTIVATION);
+        capture.active = true;
+        capture.ready = true;
+        capture.search_results = true;
+        let mods = Modifiers::default();
+        assert_eq!(
+            capture.key_with_modifiers(key(0xa0, true, false), true, false, mods),
+            Some(true)
+        );
+        // An earlier hook may suppress Shift before it reaches async key
+        // state. The real owned press is sufficient, but only for Tab.
+        for down in [true, true, false] {
+            assert_eq!(
+                capture.key_with_modifiers(key(TAB, down, false), true, false, mods),
+                Some(true)
+            );
+        }
+        assert_eq!(
+            capture.queue.pop_front(),
+            Some(Intent::NavigateResults { backward: true })
+        );
+        assert_eq!(
+            capture.key_with_modifiers(key(0xa0, false, false), true, false, mods),
+            Some(true)
+        );
+        assert!(capture.owners.is_empty());
+        assert!(capture.queue.is_empty());
+    }
+
+    #[test]
+    fn no_shift_chord_can_approve_a_result_or_leak_an_unshifted_key() {
+        for (trigger, other, allowed) in
+            [(ENTER, false, true), (TAB, true, true), (TAB, false, false)]
+        {
+            let mut capture = Capture::new(ACTIVATION);
+            capture.active = true;
+            capture.ready = true;
+            capture.search_results = true;
+            capture.result_focused = true;
+            let mods = Modifiers::default();
+            assert_eq!(
+                capture.key_with_modifiers(key(0xa1, true, false), true, false, mods),
+                Some(true)
+            );
+            let chord = Modifiers {
+                shift: false,
+                other,
+            };
+            assert_eq!(
+                capture.key_with_modifiers(key(trigger, true, false), allowed, false, chord),
+                Some(true)
+            );
+            assert!(capture.cancelled && capture.queue.is_empty());
+            assert_eq!(
+                capture.key_with_modifiers(key(trigger, false, false), allowed, false, mods),
+                Some(true)
+            );
+            assert_eq!(
+                capture.key_with_modifiers(key(0xa1, false, false), allowed, false, mods),
+                Some(true)
+            );
+            assert!(capture.owners.is_empty());
+        }
+        // Preheld/external Shift has no ownership witness and cannot turn
+        // Tab into a Clickless command.
+        let mut capture = Capture::new(ACTIVATION);
+        capture.active = true;
+        capture.ready = true;
+        capture.search_results = true;
+        let external = Modifiers {
+            shift: true,
+            other: false,
+        };
+        assert_eq!(
+            capture.key_with_modifiers(key(TAB, true, false), true, false, external),
+            None
+        );
+        assert!(capture.cancelled && capture.queue.is_empty());
+    }
+
+    #[test]
+    fn alternate_keys_arm_only_hints_and_keep_half_page_in_scroll() {
+        for (vk, button, direction, edit) in [
+            (
+                F4,
+                Button::Right,
+                ScrollDirection::HalfPageUp,
+                QueryEdit::Undo,
+            ),
+            (
+                F5,
+                Button::Middle,
+                ScrollDirection::HalfPageDown,
+                QueryEdit::Redo,
+            ),
+        ] {
+            for (active, query, scroll, expected) in [
+                (false, false, false, None),
+                (true, true, false, Some(Intent::EditQuery(edit))),
+                (true, false, true, Some(Intent::ScrollDirection(direction))),
+                (true, false, false, Some(Intent::ToggleClick(button))),
+            ] {
+                let mut capture = Capture::new(ACTIVATION);
+                capture.active = active;
+                capture.ready = true;
+                capture.query_mode = query;
+                capture.scroll_mode = scroll;
+                for down in [true, true, false] {
+                    assert_eq!(
+                        capture.key(key(vk, down, false), true, false, false),
+                        expected.map(|_| true)
+                    );
+                }
+                assert_eq!(capture.queue.pop_front(), expected);
+                assert!(capture.queue.is_empty());
+                assert!(capture.owners.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn focus_arm_is_visible_hint_only_and_does_not_create_selection() {
+        for (active, query, scroll, expected) in [
+            (false, false, false, None),
+            (true, true, false, None),
+            (true, false, true, None),
+            (true, false, false, Some(Intent::ToggleFocus)),
+        ] {
+            let mut capture = Capture::new(ACTIVATION);
+            capture.active = active;
+            capture.ready = true;
+            capture.query_mode = query;
+            capture.scroll_mode = scroll;
+            for down in [true, true, false] {
+                assert_eq!(
+                    capture.key(key(FOCUS, down, false), true, false, false),
+                    expected.map(|_| true)
+                );
+            }
+            assert_eq!(capture.queue.pop_front(), expected);
+            assert!(capture.queue.is_empty());
+            assert!(capture.owners.is_empty());
+        }
+        assert_eq!(Action::Move.toggle_focus(), Action::Focus);
+        assert_eq!(Action::Focus.toggle_focus(), Action::Move);
+        assert_eq!(Action::Click(Button::Left).toggle_focus(), Action::Focus);
+    }
+
+    #[test]
+    fn only_the_armed_post_hover_button_may_dispatch_and_each_badge_banner_fits() {
+        let actions = [
+            Action::Move,
+            Action::Focus,
+            Action::Click(Button::Left),
+            Action::Click(Button::Right),
+            Action::Click(Button::Middle),
+        ];
+        for action in actions {
+            for choice in [Button::Left, Button::Right, Button::Middle] {
+                let requested = Action::Click(choice);
+                assert_eq!(
+                    action.toggle(choice),
+                    if action == requested {
+                        Action::Move
+                    } else {
+                        requested
+                    }
+                );
+            }
+            for selected in [None].into_iter().chain(actions.into_iter().map(Some)) {
+                for hovered in [false, true] {
+                    let correct = action != Action::Focus
+                        && selected == Some(action)
+                        && hovered == matches!(action, Action::Click(_));
+                    assert_eq!(
+                        action.accepts_focus_receipt(selected, hovered),
+                        action == Action::Focus && selected == Some(Action::Focus) && !hovered
+                    );
+                    assert_eq!(
+                        action.verified(selected, hovered).ok(),
+                        correct.then_some(action)
+                    );
+                }
+            }
+            for (filtered, focused) in [(false, false), (true, false), (true, true)] {
+                for partial in [false, true] {
+                    let banner = action.banner(filtered, focused, partial);
+                    assert!(banner.starts_with(action.label()));
+                    assert!(banner.len() * 6 + 4 <= 320, "{banner}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn caret_keys_are_balanced_only_in_search_and_never_submit() {
+        let mut editor = Capture::new(ACTIVATION);
+        editor.active = true;
+        editor.ready = true;
+        editor.query_mode = true;
+        for (vk, expected) in [
+            (LEFT, QueryEdit::Left),
+            (RIGHT, QueryEdit::Right),
+            (HOME, QueryEdit::Start),
+            (END, QueryEdit::End),
+            (DELETE, QueryEdit::Delete),
+            (F4, QueryEdit::Undo),
+            (F5, QueryEdit::Redo),
+        ] {
+            for down in [true, true, false] {
+                assert_eq!(
+                    editor.key(key(vk, down, false), true, false, false),
+                    Some(true)
+                );
+            }
+            assert_eq!(editor.queue.back(), Some(&Intent::EditQuery(expected)));
+        }
+        assert_eq!(editor.queue.len(), 7);
+        assert!(editor.owners.is_empty());
+        assert!(editor.pending_matches_presentation(true));
+        editor.queue.push_back(Intent::SubmitSearch);
+        assert!(!editor.pending_matches_presentation(true));
+
+        // In Scroll mode Home/End and horizontal arrows keep their old
+        // meanings. Delete cannot become a search operation there.
+        for (vk, direction) in [
+            (HOME, ScrollDirection::Top),
+            (END, ScrollDirection::Bottom),
+            (LEFT, ScrollDirection::Left),
+            (RIGHT, ScrollDirection::Right),
+            (F4, ScrollDirection::HalfPageUp),
+            (F5, ScrollDirection::HalfPageDown),
+        ] {
+            let mut scroll = Capture::new(ACTIVATION);
+            scroll.active = true;
+            scroll.ready = true;
+            scroll.scroll_mode = true;
+            scroll.key(key(vk, true, false), true, false, false);
+            assert_eq!(
+                scroll.queue.pop_front(),
+                Some(Intent::ScrollDirection(direction))
+            );
+        }
+        for vk in [DELETE, F4, F5] {
+            let mut passive = Capture::new(ACTIVATION);
+            assert_eq!(passive.key(key(vk, true, false), true, true, false), None);
+            assert!(passive.queue.is_empty());
+        }
+    }
+
+    #[test]
     fn visible_search_accepts_edit_bursts_and_escape_discards_them() {
         let mut capture = Capture::new(ACTIVATION);
         capture.active = true;
         capture.ready = true;
         capture.query_mode = true;
-        for vk in [0x53, BACKSPACE, 0x54] {
+        for vk in [0x53, BACKSPACE, ERASE_WORD, 0x54] {
             assert_eq!(
                 capture.key(key(vk, true, false), true, false, false),
                 Some(true)
@@ -1756,9 +3479,10 @@ mod tests {
         assert_eq!(
             capture.queue.iter().copied().collect::<Vec<_>>(),
             [
-                Intent::QueryChar('s'),
+                Intent::QueryKey(b'S'),
                 Intent::Backspace,
-                Intent::QueryChar('t')
+                Intent::EraseWord,
+                Intent::QueryKey(b'T')
             ]
         );
 
@@ -1777,14 +3501,34 @@ mod tests {
     }
 
     #[test]
+    fn f2_is_not_taken_from_an_application_or_scroll_mode() {
+        for (active, scroll_mode) in [(false, false), (true, false), (true, true)] {
+            let mut capture = Capture::new(ACTIVATION);
+            capture.active = active;
+            capture.ready = true;
+            capture.scroll_mode = scroll_mode;
+            assert_eq!(
+                capture.key(key(ERASE_WORD, true, false), true, false, false),
+                None
+            );
+            assert_eq!(
+                capture.key(key(ERASE_WORD, false, false), true, false, false),
+                None
+            );
+            assert!(capture.queue.is_empty());
+            assert!(capture.owners.is_empty());
+        }
+    }
+
+    #[test]
     fn action_or_mode_change_still_requires_a_separate_presentation() {
         let mut capture = Capture::new(ACTIVATION);
         capture.active = true;
         capture.ready = true;
         capture.query_mode = true;
-        capture.queue.push_back(Intent::QueryChar('t'));
+        capture.queue.push_back(Intent::QueryKey(b'T'));
         for intent in [
-            Intent::ToggleClick,
+            Intent::ToggleClick(Button::Left),
             Intent::StartSearch,
             Intent::UnicodeEntry,
             Intent::SubmitSearch,
@@ -1842,9 +3586,102 @@ mod tests {
     }
 
     #[test]
+    fn scroll_tab_and_enter_are_separate_owned_actions() {
+        let mut capture = Capture::new(ACTIVATION);
+        capture.active = true;
+        capture.ready = true;
+        capture.scroll_mode = true;
+        capture.scroll_targets = true;
+        for vk in [ENTER, TAB, ENTER] {
+            for down in [true, true, false] {
+                assert_eq!(
+                    capture.key(key(vk, down, false), true, false, false),
+                    Some(true)
+                );
+            }
+        }
+        // No Enter in either the unselected or the not-yet-painted frame.
+        assert_eq!(
+            capture.queue.pop_front(),
+            Some(Intent::NavigateResults { backward: false })
+        );
+        assert!(capture.queue.is_empty());
+        assert!(capture.owners.is_empty());
+
+        capture.result_focused = true; // current frame and direction both acknowledged
+        for down in [true, true, false] {
+            assert_eq!(
+                capture.key(key(ENTER, down, false), true, false, false),
+                Some(true)
+            );
+        }
+        assert_eq!(capture.queue.pop_front(), Some(Intent::ActivateResult));
+        assert!(capture.queue.is_empty());
+        assert!(capture.owners.is_empty());
+
+        // Rediscovery/partial clears the Enter authority before other
+        // input can be accepted in a new generation.
+        capture.clear_results();
+        capture.key(key(ENTER, true, false), true, false, false);
+        capture.key(key(ENTER, false, false), true, false, false);
+        assert!(capture.queue.is_empty());
+    }
+
+    #[test]
+    fn scroll_shift_tab_only_navigates_and_does_not_forward_or_invoke() {
+        let mut capture = Capture::new(ACTIVATION);
+        capture.active = true;
+        capture.ready = true;
+        capture.scroll_mode = true;
+        capture.scroll_targets = true;
+        capture.result_focused = true;
+        let shift = 0xa0;
+        let unmodified = Modifiers {
+            shift: false,
+            other: false,
+        };
+        let shift_held = Modifiers {
+            shift: true,
+            other: false,
+        };
+        assert_eq!(
+            capture.key_with_modifiers(key(shift, true, false), true, false, unmodified),
+            Some(true)
+        );
+        assert_eq!(
+            capture.key_with_modifiers(key(TAB, true, false), true, false, shift_held),
+            Some(true)
+        );
+        assert_eq!(
+            capture.key_with_modifiers(key(TAB, false, false), true, false, shift_held),
+            Some(true)
+        );
+        assert_eq!(
+            capture.queue.pop_front(),
+            Some(Intent::NavigateResults { backward: true })
+        );
+        // A present held, owned Shift cannot be desugared to plain Enter.
+        assert_eq!(
+            capture.key_with_modifiers(key(ENTER, true, false), true, false, shift_held),
+            Some(true)
+        );
+        assert!(!capture.active);
+        assert!(capture.queue.is_empty());
+        assert_eq!(
+            capture.key_with_modifiers(key(ENTER, false, false), true, false, shift_held),
+            Some(true)
+        );
+        assert_eq!(
+            capture.key_with_modifiers(key(shift, false, false), true, false, unmodified),
+            Some(true)
+        );
+        assert!(capture.owners.is_empty());
+    }
+
+    #[test]
     fn search_and_scroll_keys_are_modal_and_balanced() {
         let mut capture = Capture::new(ACTIVATION);
-        for vk in [SEARCH, SCROLL, 0x28, HALF_UP, HALF_DOWN] {
+        for vk in [SEARCH, SCROLL, 0x28, F4, F5] {
             assert_eq!(capture.key(key(vk, true, false), true, true, false), None);
             assert_eq!(capture.key(key(vk, false, false), true, true, false), None);
         }
@@ -1864,7 +3701,7 @@ mod tests {
             Some(true)
         );
         capture.key(key(0x5a, false, false), true, false, false);
-        assert_eq!(capture.queue.pop_front(), Some(Intent::QueryChar('z')));
+        assert_eq!(capture.queue.pop_front(), Some(Intent::QueryKey(b'Z')));
         capture.query_mode = false;
         capture.scroll_mode = true;
         assert_eq!(
@@ -1877,8 +3714,8 @@ mod tests {
             Some(Intent::ScrollDirection(ScrollDirection::Down))
         );
         for (vk, dir) in [
-            (HALF_UP, ScrollDirection::HalfPageUp),
-            (HALF_DOWN, ScrollDirection::HalfPageDown),
+            (F4, ScrollDirection::HalfPageUp),
+            (F5, ScrollDirection::HalfPageDown),
         ] {
             assert_eq!(
                 capture.key(key(vk, true, false), true, false, false),

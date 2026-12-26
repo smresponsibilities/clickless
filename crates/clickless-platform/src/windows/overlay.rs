@@ -1,11 +1,11 @@
 //! Grid overlay for Windows: a transparent, click-through, topmost layered window.
 //!
 //! Pixel content comes from `clickless_core::backend::overlay::render_frame`, so the
-//! drawing itself is covered by tests that run everywhere. This file only owns the
-//! window, the DIB surface and the blit.
+//! drawing itself is covered by tests that run everywhere. Windows owns the
+//! window, the DIB and blit and may substitute glyphs in a text-only F7 draft row.
 
 use clickless_core::backend::OverlayBackend;
-use clickless_core::backend::overlay::{OverlayTheme, render_frame_with_theme};
+use clickless_core::backend::overlay::{OverlayTheme, RenderTarget, render_frame_with_theme};
 use clickless_core::grid::OverlayFrame;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
@@ -168,10 +168,22 @@ impl WindowsOverlay {
             panel_alpha: 255,
             ..OverlayTheme::default()
         };
-        let previous = std::mem::replace(&mut self.theme, theme);
-        let result = self.render(frame.frame());
-        self.theme = previous;
-        result?;
+        let Some(mut target) = render_frame_with_theme(frame.frame(), &theme) else {
+            return Err("Semantic frame could not be drawn".into());
+        };
+        let localized = frame
+            .native_query()
+            .and_then(|preview| {
+                super::overlay_query::coverage(preview)
+                    .map(|mask| preview.apply_grayscale_mask(&mut target, &mask))
+            })
+            .unwrap_or(false);
+        self.present(&target)?;
+        #[cfg(feature = "test-fixture-target")]
+        if localized && std::env::var_os("CLICKLESS_SEMANTIC_TEST_INPUT").is_some() {
+            super::gui_error::log_event("semantic fixture: localized draft painted");
+        }
+        let _ = localized;
         if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(self.hwnd) } == 0 {
             return Err("Semantic overlay did not become visible".into());
         }
@@ -240,6 +252,10 @@ impl WindowsOverlay {
         let Some(target) = render_frame_with_theme(frame, &self.theme) else {
             return self.hide();
         };
+        self.present(&target)
+    }
+
+    fn present(&mut self, target: &RenderTarget) -> Result<(), String> {
         let width = target.width as i32;
         let height = target.height as i32;
 

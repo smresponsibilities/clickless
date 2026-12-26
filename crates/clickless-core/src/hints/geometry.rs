@@ -41,6 +41,22 @@ pub fn visible_bounds(
         .find(|rect| rect.contains(point.0, point.1))
 }
 
+/// Bound a provider-reported point to the actual visible monitor segment.
+/// The input bounds are the original control rectangle, not a provisional
+/// center's segment. This does not replace a native hit test or live receipt.
+pub fn reported_point_bounds(
+    control: Rect,
+    window: Rect,
+    monitors: &[Rect],
+    occluders: &[Rect],
+    point: (i64, i64),
+) -> Option<Rect> {
+    if occluders.iter().any(|rect| rect.contains(point.0, point.1)) {
+        return None;
+    }
+    visible_bounds(control, window, monitors, point)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlacementStatus {
     Clear,
@@ -95,6 +111,21 @@ pub fn place_badge(
     size: (i64, i64),
     occupied: &[Rect],
 ) -> Option<Rect> {
+    place_badge_with(target, monitor, size, |badge| {
+        occupied
+            .iter()
+            .any(|other| intersection(badge, *other).is_some())
+    })
+}
+
+// Keep the same candidate order and exact geometry when an index is used
+// to narrow the rectangles that could overlap.
+pub(super) fn place_badge_with(
+    target: Rect,
+    monitor: Rect,
+    size: (i64, i64),
+    mut collides: impl FnMut(Rect) -> bool,
+) -> Option<Rect> {
     let clipped = intersection(target, monitor)?;
     let (right, bottom) = edges(clipped)?;
     let (mr, mb) = edges(monitor)?;
@@ -118,10 +149,7 @@ pub fn place_badge(
     ];
     for (x, y) in anchors {
         let badge = Rect::new(x.clamp(monitor.x, max_x), y.clamp(monitor.y, max_y), w, h);
-        if occupied
-            .iter()
-            .all(|other| intersection(badge, *other).is_none())
-        {
+        if !collides(badge) {
             return Some(badge);
         }
     }
@@ -158,6 +186,34 @@ pub fn layout_hints<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_point_uses_its_own_physical_segment_not_the_inferred_centers_monitor() {
+        // Offsets model a split desktop with a monitor gap and negative
+        // origin. No logical-DPI scaling or coordinate conversion occurs.
+        let monitors = [Rect::new(-200, 0, 112, 100), Rect::new(0, 0, 100, 100)];
+        let raw = Rect::new(-96, 0, 176, 50);
+        let window = Rect::new(-94, 0, 170, 70);
+        let provisional = provisional_center(raw, window, &monitors).unwrap();
+        assert!(provisional.0 >= 0);
+        let old_clip = visible_bounds(raw, window, &monitors, provisional).unwrap();
+        let provider = (-92, 5);
+        assert!(!old_clip.contains(provider.0, provider.1));
+        assert_eq!(
+            reported_point_bounds(raw, window, &monitors, &[], provider),
+            Some(Rect::new(-94, 0, 6, 50))
+        );
+        for invalid in [(-95, 5), (-60, 5), (-92, 51), (77, 5)] {
+            assert_eq!(
+                reported_point_bounds(raw, window, &monitors, &[], invalid),
+                None
+            );
+        }
+        assert_eq!(
+            reported_point_bounds(raw, window, &monitors, &[Rect::new(-93, 0, 4, 7)], provider),
+            None
+        );
+    }
 
     #[test]
     fn negative_origin_and_clipping_preserve_only_verified_point() {

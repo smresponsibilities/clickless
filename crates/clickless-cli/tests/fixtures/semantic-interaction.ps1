@@ -1,13 +1,27 @@
 param(
     [Parameter(Mandatory=$true)][string]$Executable,
     [Parameter(Mandatory=$true)][string]$Evidence,
-    [switch]$ParityOnly
+    [switch]$ParityOnly,
+    [switch]$MixedDpiOnly,
+    [string]$ExpectedSha
 )
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true') { throw 'Interaction fixture requires an isolated GitHub Actions desktop' }
+if ($ParityOnly -and $MixedDpiOnly) { throw 'Choose one isolated interaction lane' }
+if ($MixedDpiOnly) {
+    if ($ExpectedSha -cnotmatch '^[a-f0-9]{40}$') { throw 'Mixed-DPI test requires the exact checkout SHA' }
+    $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..\..\..')).Path
+    $actualSha = git -C $repo rev-parse HEAD
+    if ($LASTEXITCODE -ne 0 -or $actualSha -cne $ExpectedSha) { throw 'Mixed-DPI checkout does not match expected SHA' }
+    $dirty = git -C $repo status --porcelain=v1 --untracked-files=no
+    if ($LASTEXITCODE -ne 0 -or $dirty) { throw 'Mixed-DPI fixture requires an unchanged tracked checkout' }
+}
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 . (Join-Path $PSScriptRoot 'semantic-oracle-win32.ps1')
 . (Join-Path $PSScriptRoot 'semantic-fixture-host.ps1')
+. (Join-Path $PSScriptRoot 'semantic-discover-evidence.ps1')
+. (Join-Path $PSScriptRoot 'semantic-dpi-evidence.ps1')
+. (Join-Path $PSScriptRoot 'semantic-window-evidence.ps1')
 $oldDpi = [SemanticOracle]::SetThreadDpiAwarenessContext([IntPtr](-4))
 if ($oldDpi -eq [IntPtr]::Zero) { throw 'Cannot establish physical-pixel fixture DPI' }
 New-Item -ItemType Directory -Path $Evidence -Force | Out-Null
@@ -33,6 +47,7 @@ New-Item -ItemType Directory -Path $isolatedLocal -Force | Out-Null
 $script:overlayObserved = $false
 $script:labelPolls = 0
 $script:resourceStressActive = $false
+$script:nativeFocus = $null
 $labelTitle = 'Clickless semantic overlay'
 function Pump([int]$milliseconds) {
     # Only the auxiliary focus-loss window lives on this thread.
@@ -54,6 +69,50 @@ function Until([string]$description, [int]$milliseconds, [scriptblock]$predicate
         if ($daemon -and $daemon.HasExited) { throw "Daemon exited while waiting for $description" }
     } while ($watch.ElapsedMilliseconds -lt $milliseconds)
     throw "Timed out: $description"
+}
+function Invoke-WithForeignForeground([scriptblock]$observe) {
+    Assert-Foreground
+    $interrupt = New-Object Windows.Forms.Form
+    $interrupt.Text = 'Synthetic foreground interruption'
+    $interrupt.ShowInTaskbar = $false
+    try {
+        $interrupt.Show()
+        $interrupt.Activate()
+        [void][SemanticOracle]::SetForegroundWindow($interrupt.Handle)
+        Until 'independently observed different foreground HWND' 1500 {
+            [SemanticOracle]::GetForegroundWindow() -eq $interrupt.Handle
+        }
+        & $observe $interrupt.Handle
+    } finally { $interrupt.Close(); $interrupt.Dispose() }
+    $form.Activate()
+    [void][SemanticOracle]::SetForegroundWindow($form.Handle)
+    Until 'known fixture foreground returned' 1500 { [SemanticOracle]::GetForegroundWindow() -eq $form.Handle }
+}
+function Foreground-CancellationCount {
+    @(Select-String -LiteralPath $readyLog -Pattern '^semantic session cancelled: (Foreground scope changed|Foreground window unavailable|Daemon scope changed)$').Count
+}
+function Focus-DeliveryCount {
+    @(Select-String -LiteralPath $readyLog -Pattern '^semantic fixture: (exact focus receipt accepted|terminal native-child focus delivery observed)$').Count
+}
+function Save-NativeFocusEvidence {
+    if (-not $script:nativeFocus) { return }
+    $script:nativeFocus.os_focus_at_receipt = [SemanticOracle]::FixtureKeyboardFocus($form.Handle, $field.Handle, [uint32]$PID)
+    $script:nativeFocus.field_got_focus_delta = $field.GotFocusCount - $script:nativeFocus.field_got_focus_before
+    $script:nativeFocus.field_mouse_down = $field.MouseDownCount
+    if (Test-Path -LiteralPath $readyLog) {
+        $pattern = '^worker request rejected: Native focus (before dispatch|after readback): (no foreground window|foreground window changed|foreground revision changed)$'
+        $failure = Select-String -LiteralPath $readyLog -Pattern $pattern | Select-Object -Last 1
+        if ($failure) {
+            $script:nativeFocus.worker_focus_phase = $failure.Matches[0].Groups[1].Value
+            $script:nativeFocus.worker_focus_reason = $failure.Matches[0].Groups[2].Value
+        }
+        $completion = Select-String -LiteralPath $readyLog -Pattern '^semantic focus completion: (unchanged|exact-window|exact-window-other-generator|invalid-interval|missing-entry|window-unavailable|different-window|different-window-native-hit|different-window-same-thread|different-window-same-process|different-window-foreign-process|invalid-window-event|owner-unavailable|owner-changed)$' | Select-Object -Last 1
+        if ($completion) { $script:nativeFocus.worker_focus_notification = $completion.Matches[0].Groups[1].Value }
+        $script:nativeFocus.worker_receipt_accepted = [bool](Select-String -LiteralPath $readyLog -SimpleMatch 'semantic fixture: exact focus receipt accepted' -Quiet)
+        $script:nativeFocus.terminal_delivery_observed = [bool](Select-String -LiteralPath $readyLog -SimpleMatch 'semantic fixture: terminal native-child focus delivery observed' -Quiet)
+        $script:nativeFocus.deliveries = Focus-DeliveryCount
+    }
+    $script:nativeFocus | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'native-focus-result.json')
 }
 function Assert-Foreground {
     if ([SemanticOracle]::GetForegroundWindow() -ne $form.Handle) {
@@ -125,6 +184,42 @@ function Test-BadgePanel($bitmap, $control) {
             [Math]::Abs([int]$pixel.G - 28) -le 3 -and
             [Math]::Abs([int]$pixel.B - 38) -le 3)
 }
+function Test-FocusedBadge($bitmap, $control) {
+    # The opaque 4 px amber focus border is painted only around a real badge.
+    $pixel = $bitmap.GetPixel($control.Left + 2, $control.Top + 2)
+    return ([Math]::Abs([int]$pixel.R - 255) -le 3 -and
+            [Math]::Abs([int]$pixel.G - 196) -le 3 -and
+            [Math]::Abs([int]$pixel.B - 64) -le 3)
+}
+function Get-FocusedButton {
+    $image = Capture-Fixture
+    try {
+        $targetFocused = Test-FocusedBadge $image $button
+        $otherFocused = Test-FocusedBadge $image $other
+        if ($targetFocused -and $otherFocused) { throw 'Search rendered two simultaneous focus borders' }
+        if ($targetFocused) { return 'target' }
+        if ($otherFocused) { return 'other' }
+        return 'neither'
+    } finally { $image.Dispose() }
+}
+function Get-VisibleSearchPage($controls) {
+    if (-not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) { return }
+    $image = Capture-Fixture
+    try {
+        for ($entry = 0; $entry -lt $controls.Count; $entry++) {
+            if (Test-BadgePanel $image $controls[$entry]) { $entry }
+        }
+    } finally { $image.Dispose() }
+}
+function Get-VisibleSearchFocus($controls, $indices) {
+    if (-not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) { return }
+    $image = Capture-Fixture
+    try {
+        $focused = @($indices | Where-Object { Test-FocusedBadge $image $controls[$_] })
+        if ($focused.Count -gt 1) { throw 'Search painted more than one focus badge' }
+        if ($focused.Count -eq 1) { return $focused[0] }
+    } finally { $image.Dispose() }
+}
 function Test-DoubleGlyph($bitmap, $control, [string]$code) {
     $glyphs = @{
         l = @(12, 4, 4, 4, 4, 14, 0)
@@ -166,12 +261,12 @@ function Has-DenseFrame([bool]$narrowed) {
 # documentation warns that same-process queries on the UI thread can
 # stall message dispatch. Query the synthetic control in a separate
 # process while continuously pumping the WinForms provider thread.
-function Get-IndependentPoint($control) {
+function Get-IndependentPoint($control, [switch]$IncludeIdentity) {
     $queryFile = Join-Path $fixtureDir 'query-point.ps1'
     $resultFile = Join-Path $fixtureDir 'query-point.json'
     Remove-Item -LiteralPath $resultFile -Force -ErrorAction SilentlyContinue
     @'
-param([long]$Hwnd, [long]$Root, [string]$Result)
+param([long]$Hwnd, [long]$Root, [string]$Result, [switch]$IncludeIdentity)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase
 $rootElement = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$Root)
@@ -181,13 +276,20 @@ $point = New-Object Windows.Point
 if (-not $element.TryGetClickablePoint([ref]$point)) {
     throw 'Independent UIA point unavailable'
 }
-@{ x = $point.X; y = $point.Y } | ConvertTo-Json | Set-Content -LiteralPath $Result
+$witness = @{ x = $point.X; y = $point.Y }
+if ($IncludeIdentity) {
+    $witness.name = $element.Current.Name
+    $witness.runtime_id = ($element.GetRuntimeId() -join ',')
+}
+$witness | ConvertTo-Json | Set-Content -LiteralPath $Result -Encoding UTF8
 '@ | Set-Content -LiteralPath $queryFile -Encoding UTF8
-    $client = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList @(
+    $arguments = @(
         '-NoProfile', '-NonInteractive', '-Mta', '-File', ('"' + $queryFile + '"'),
         '-Hwnd', $control.Handle.ToInt64(), '-Root', $form.Handle.ToInt64(),
         '-Result', ('"' + $resultFile + '"')
-    ) -WindowStyle Hidden -PassThru
+    )
+    if ($IncludeIdentity) { $arguments += '-IncludeIdentity' }
+    $client = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList $arguments -WindowStyle Hidden -PassThru
     try {
         Until 'independent out-of-process UIA point' 10000 { $client.HasExited }
         if ($client.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $resultFile)) {
@@ -195,6 +297,7 @@ if (-not $element.TryGetClickablePoint([ref]$point)) {
         }
         Assert-Foreground
         $point = Get-Content -LiteralPath $resultFile -Raw | ConvertFrom-Json
+        if ($IncludeIdentity) { return $point }
         return (New-Object Drawing.Point(
             ([int][Math]::Round($point.x, [MidpointRounding]::AwayFromZero)),
             ([int][Math]::Round($point.y, [MidpointRounding]::AwayFromZero))))
@@ -207,6 +310,178 @@ function Save-Fixture([string]$name) {
     $image = Capture-Fixture
     try { $image.Save((Join-Path $Evidence $name), [Drawing.Imaging.ImageFormat]::Png) }
     finally { $image.Dispose() }
+}
+# Only the explicit mixed-DPI lane invokes these helpers. A single-monitor
+# host, two copies of one display, or equal measured DPI cannot pass.
+function Set-MixedDpiFixtureAnchor($anchor) {
+    Assert-Foreground
+    $form.Location = New-Object Drawing.Point($anchor.x, $anchor.y)
+    $form.ClientSize = New-Object Drawing.Size($anchor.width, $anchor.height)
+    $button.SetBounds(120, 70, 200, 80)
+    Until 'owned fixture moved fully onto the planned display' 3000 {
+        Assert-Foreground
+        $bounds = [SemanticOracle]::OwnedBounds($form.Handle, [uint32]$PID)
+        $bounds.Left -ge $anchor.working_x -and $bounds.Top -ge $anchor.working_y -and
+            $bounds.Right -le $anchor.working_right -and $bounds.Bottom -le $anchor.working_bottom
+    }
+    Assert-Foreground
+    return [pscustomobject]@{
+        anchor = $anchor
+        monitor = [SemanticOracle]::OwnedWindowMonitor($form.Handle, [uint32]$PID)
+        dpi = [SemanticOracle]::OwnedWindowDpi($form.Handle, [uint32]$PID)
+    }
+}
+function Assert-MixedDpiWitness($target) {
+    Assert-Foreground
+    if ([SemanticOracle]::OwnedWindowDpi($form.Handle, [uint32]$PID) -ne $target.dpi -or
+        [SemanticOracle]::OwnedWindowMonitor($form.Handle, [uint32]$PID) -ne $target.monitor) {
+        throw 'Mixed-DPI layout no longer matches the measured fixture witness'
+    }
+}
+function Get-MixedDpiTargetPoint {
+    $point = Get-IndependentPoint $button
+    $corner = $button.PointToScreen([Drawing.Point]::Empty)
+    $extent = New-Object Drawing.Rectangle($corner.X, $corner.Y, $button.Width, $button.Height)
+    if (-not $extent.Contains($point.X, $point.Y)) { throw 'UIA point is outside the owned fixture button' }
+    return $point
+}
+function Assert-NoMixedDpiMouseOutput {
+    if ($form.ClickCount -ne 0 -or $button.MouseDownCount -ne 0 -or $button.MouseUpCount -ne 0 -or
+        $button.RightDownCount -ne 0 -or $button.RightUpCount -ne 0 -or
+        $button.MiddleDownCount -ne 0 -or $button.MiddleUpCount -ne 0) {
+        throw 'Mixed-DPI move fixture observed a mouse-button action'
+    }
+}
+function Select-MixedDpiFreshBadge($witness, [string]$imageName) {
+    Assert-MixedDpiWitness $witness
+    $origin = $form.PointToScreen((New-Object Drawing.Point(30, 35)))
+    $expected = Get-MixedDpiTargetPoint
+    if ($origin.X -eq $expected.X -and $origin.Y -eq $expected.Y) {
+        throw 'Positive cursor control must start away from the target'
+    }
+    if (-not [SemanticOracle]::SetCursorPos($origin.X, $origin.Y)) { throw 'Cannot position fixture pointer' }
+    [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+    Until 'fresh synthetic badge shows physical pixels' 2000 { Has-Label }
+    Assert-Cursor $origin.X $origin.Y
+    Save-Fixture $imageName
+    [SemanticOracle]::Key($form.Handle, 0x41, $nonce)
+    Until 'fresh native move reaches independent UIA point' 1500 {
+        Assert-Foreground
+        $actual = [SemanticOracle]::Cursor()
+        $actual.X -eq $expected.X -and $actual.Y -eq $expected.Y -and
+            -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+    }
+    Assert-MixedDpiWitness $witness
+    Assert-Cursor $expected.X $expected.Y
+    Assert-NoMixedDpiMouseOutput
+}
+function Invoke-MixedDpiFixture {
+    $result = [ordered]@{
+        schema_version = 1
+        commit = $ExpectedSha
+        executable_sha256 = $executableHash
+        outcome = 'not-run'
+        stage = 'mixed-dpi-prerequisite'
+        prerequisite_reason = $null
+        measured_dpi = @()
+        fresh_exact_move_count = 0
+        same_window_after_dpi_change = $false
+        stale_badge_no_output = $false
+        focus_loss_no_output = $false
+        zero_mouse_button_output = $false
+    }
+    $decoy = $null
+    try {
+        $areas = @([Windows.Forms.Screen]::AllScreens | ForEach-Object { $_.WorkingArea })
+        $anchors = @(Get-SemanticDpiAnchors $areas)
+        if ($anchors.Count -lt 2) {
+            $result.prerequisite_reason = 'fewer-than-two-usable-monitors'
+            return
+        }
+        $samples = @($anchors | ForEach-Object { Set-MixedDpiFixtureAnchor $_ })
+        $pair = Get-SemanticMixedDpiPair $samples
+        if ($null -eq $pair) {
+            $result.prerequisite_reason = 'no-distinct-monitor-dpi-pair'
+            return
+        }
+        $result.outcome = 'failed'
+        $result.measured_dpi = @($pair.first.dpi, $pair.second.dpi)
+        $sameHandle = $form.Handle
+        $result.stage = 'positive-a'
+        [void](Set-MixedDpiFixtureAnchor $pair.first.anchor)
+        Select-MixedDpiFreshBadge $pair.first 'mixed-dpi-fresh-a.png'
+        $result.fresh_exact_move_count++
+
+        $result.stage = 'stale-badge-after-dpi-change'
+        $oldPoint = Get-MixedDpiTargetPoint
+        $origin = $form.PointToScreen((New-Object Drawing.Point(30, 35)))
+        if (-not [SemanticOracle]::SetCursorPos($origin.X, $origin.Y)) { throw 'Cannot reset stale-case pointer' }
+        [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+        Until 'old physical badge was genuinely shown' 2000 { Has-Label }
+        Assert-Cursor $origin.X $origin.Y
+        [void](Set-MixedDpiFixtureAnchor $pair.second.anchor)
+        Assert-MixedDpiWitness $pair.second
+        $result.same_window_after_dpi_change = ($form.Handle -eq $sameHandle)
+        if (-not $result.same_window_after_dpi_change) { throw 'DPI move replaced the fixture HWND' }
+        $newPoint = Get-MixedDpiTargetPoint
+        if (($newPoint.X -eq $oldPoint.X -and $newPoint.Y -eq $oldPoint.Y) -or
+            ($newPoint.X -eq $origin.X -and $newPoint.Y -eq $origin.Y)) {
+            throw 'Stale move oracle must distinguish the two target points and original pointer'
+        }
+        # Only our same, foreground synthetic window can receive this key.
+        # Passing is allowed if the obsolete board already closed safely.
+        [SemanticOracle]::Key($form.Handle, 0x41, $nonce)
+        Until 'obsolete physical presentation closes' 2000 {
+            Assert-Foreground
+            Assert-Cursor $origin.X $origin.Y
+            -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+        }
+        # Allow a full action budget to expose any delayed stale output.
+        Pump 550
+        Assert-Foreground
+        Assert-Cursor $origin.X $origin.Y
+        Assert-NoMixedDpiMouseOutput
+        $result.stale_badge_no_output = $true
+
+        $result.stage = 'positive-b'
+        Select-MixedDpiFreshBadge $pair.second 'mixed-dpi-fresh-b.png'
+        $result.fresh_exact_move_count++
+
+        $result.stage = 'foreground-loss'
+        $decoy = New-Object SemanticFixtureHost
+        $decoy.Show()
+        $decoy.Location = New-Object Drawing.Point($pair.first.anchor.x, $pair.first.anchor.y)
+        $form.Activate()
+        [void][SemanticOracle]::SetForegroundWindow($form.Handle)
+        Until 'owned target regains foreground before focus-loss probe' 3000 {
+            [SemanticOracle]::GetForegroundWindow() -eq $form.Handle
+        }
+        $saved = [SemanticOracle]::Cursor()
+        [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+        Until 'badge shown before real synthetic focus switch' 2000 { Has-Label }
+        $decoy.Activate()
+        [void][SemanticOracle]::SetForegroundWindow($decoy.Handle)
+        Until 'only owned decoy became foreground and old badges vanished' 2000 {
+            [SemanticOracle]::GetForegroundWindow() -eq $decoy.Handle -and
+                -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+        }
+        # Deliberately send no synthetic key to the decoy or another window.
+        Pump 550
+        if ([SemanticOracle]::GetForegroundWindow() -ne $decoy.Handle) { throw 'Focus witness was interrupted' }
+        Assert-Cursor $saved.X $saved.Y
+        Assert-NoMixedDpiMouseOutput
+        if ($decoy.ClickCount -ne 0) { throw 'Owned decoy received a click' }
+        $result.focus_loss_no_output = $true
+        $result.zero_mouse_button_output = $true
+        $result.stage = 'done'
+        $result.outcome = 'pass'
+    } finally {
+        try {
+            $result | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $Evidence 'mixed-dpi-result.json')
+        } finally {
+            if ($decoy) { $decoy.Dispose() }
+        }
+    }
 }
 try {
     $form = New-Object SemanticFixtureHost
@@ -227,7 +502,17 @@ try {
     $env:CLICKLESS_SETTINGS_UI = 'native'
     $env:LOCALAPPDATA = $isolatedLocal
     $env:CLICKLESS_NO_DIALOG = '1'
+    if ($MixedDpiOnly) {
+        $executableHash = (Get-SemanticEvidenceSha256 $Executable).ToLowerInvariant()
+    }
     $daemon = Start-Process -FilePath $Executable -ArgumentList @('--no-tray', '--config', ('"' + $config + '"')) -PassThru
+    if ($MixedDpiOnly) {
+        $imagePath = [SemanticOracle]::ProcessImage($daemon.Handle)
+        if (-not [SemanticOracle]::SameFile((Resolve-Path -LiteralPath $Executable).Path, $imagePath) -or
+            (Get-SemanticEvidenceSha256 $imagePath).ToLowerInvariant() -cne $executableHash) {
+            throw 'Mixed-DPI daemon image identity or byte hash changed before the acceptance test'
+        }
+    }
     Until 'daemon grid overlay creation' 10000 {
         [SemanticOracle]::OwnsWindow('Clickless grid overlay', [uint32]$daemon.Id)
     }
@@ -257,7 +542,124 @@ try {
     if (-not [SemanticOracle]::SetCursorPos($start.X, $start.Y)) { throw 'Cannot set fixture start cursor' }
     Assert-Cursor $start.X $start.Y
 
+    if ($MixedDpiOnly) {
+        Invoke-MixedDpiFixture
+        return
+    }
+
     if ($ParityOnly) {
+        $originalTarget = Get-IndependentPoint $button -IncludeIdentity
+        if ($originalTarget.name -cne $targetText -or -not $originalTarget.runtime_id) {
+            throw 'Independent UIA client did not identify the original synthetic control'
+        }
+        function Worker-PreparedCount {
+            @(Select-String -LiteralPath $readyLog -SimpleMatch 'semantic fixture: worker prepared').Count
+        }
+        # Real WinForms HWND and OS process image are independent of a
+        # control's provider title/name. The config is this fixture's private
+        # LOCALAPPDATA, never the operator's real profile.
+        $privacyFile = Join-Path $isolatedLocal 'clickless\semantic-search-privacy.toml'
+        $fixtureProcessName = [IO.Path]::GetFileName([Diagnostics.Process]::GetCurrentProcess().MainModule.FileName)
+        if ($fixtureProcessName -notmatch '^[A-Za-z0-9][A-Za-z0-9_. -]*\.exe$') {
+            throw 'Cannot attest native name-search fixture process basename'
+        }
+        $denyThisProcess = "version = 1" + [Environment]::NewLine + 'exclude = ["' + $fixtureProcessName.ToUpperInvariant() + '"]'
+        $nameMetrics = 'semantic search provider metrics:'
+        $blockedStatus = 'semantic session cancelled: Semantic name search excluded for this application'
+        $readyBeforeDeniedSearch = Worker-PreparedCount
+        $metricsBeforeDeniedSearch = @(Select-String -LiteralPath $readyLog -SimpleMatch $nameMetrics).Count
+        [IO.File]::WriteAllText($privacyFile, $denyThisProcess)
+        [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+        Until 'ordinary name-free badges in an excluded app' 2000 { Has-Label }
+        foreach ($vk in @(0x76, 0x54, 0x45, 0x53, 0x54, 0x0d)) {
+            Assert-Foreground
+            [SemanticOracle]::Key($form.Handle, [byte]$vk, $nonce)
+            Pump 70
+        }
+        Until 'native privacy exclusion before name-search provider collection' 2000 {
+            @(Select-String -LiteralPath $readyLog -SimpleMatch $blockedStatus).Count -eq 1
+        }
+        if ((@(Select-String -LiteralPath $readyLog -SimpleMatch $nameMetrics).Count -ne $metricsBeforeDeniedSearch) -or (Has-Label)) {
+            throw 'Excluded app exposed a search result or finished a name collection'
+        }
+        Assert-Cursor $start.X $start.Y
+        Remove-Item -LiteralPath $privacyFile
+        Until 'worker ready after excluded query' 3500 { (Worker-PreparedCount) -gt $readyBeforeDeniedSearch }
+
+        # A previously fetched result must not allow re-reading its name or
+        # positioning the pointer when this app is excluded after the query.
+        $readyBeforePolicyEdit = Worker-PreparedCount
+        [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+        Until 'ordinary badge before the editable privacy control' 2000 { Has-Label }
+        foreach ($vk in @(0x76, 0x54, 0x45, 0x53, 0x54, 0x0d)) {
+            Assert-Foreground
+            [SemanticOracle]::Key($form.Handle, [byte]$vk, $nonce)
+            Pump 70
+        }
+        Until 'fresh query matches after removing exclusion' 2000 { (Has-Label) -and (@(Select-String -LiteralPath $readyLog -SimpleMatch $nameMetrics).Count -eq ($metricsBeforeDeniedSearch + 1)) }
+        [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
+        Pump 100
+        [IO.File]::WriteAllText($privacyFile, $denyThisProcess)
+        [SemanticOracle]::Key($form.Handle, 0x41, $nonce)
+        Until 'policy edit refuses the previously fetched click before hover' 2000 {
+            @(Select-String -LiteralPath $readyLog -SimpleMatch $blockedStatus).Count -eq 2
+        }
+        Assert-Cursor $start.X $start.Y
+        if ($button.MouseDownCount -ne 0 -or $button.MouseUpCount -ne 0 -or $other.ClickCount -ne 0) {
+            throw 'Stale name-search result emitted mouse-button input'
+        }
+        Remove-Item -LiteralPath $privacyFile
+        Until 'worker ready after changed-policy selection rejection' 3500 { (Worker-PreparedCount) -gt $readyBeforePolicyEdit }
+
+        # A fresh modal session provides the timing budget for both the
+        # negative transition and the independent provider read.
+        [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+        Until 'initial badge before the rename control' 2000 { Has-Label }
+        foreach ($vk in @(0x76, 0x54, 0x45, 0x53, 0x54, 0x0d)) {
+            [SemanticOracle]::Key($form.Handle, [byte]$vk, $nonce)
+            Pump 100
+        }
+        Until 'original name matched before rename' 2000 {
+            if (-not (Has-Label)) { return $false }
+            $image = Capture-Fixture
+            try { return (-not (Test-BadgePanel $image $other)) }
+            finally { $image.Dispose() }
+        }
+        [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
+        Pump 120
+        [SemanticOracle]::Key($form.Handle, 0x09, $nonce)
+        Until 'stale probe explicitly armed and focused target' 1500 {
+            (Get-FocusedButton) -eq 'target'
+        }
+        # Do not recreate the WinForms handle or change its bounds. This
+        # stale result would pass only a runtime-ID/point equality check.
+        $previousPrepared = Worker-PreparedCount
+        $replacement = 'Archive target'
+        $button.SetName($replacement)
+        $changedTarget = Get-IndependentPoint $button -IncludeIdentity
+        if ($changedTarget.name -cne $replacement -or
+            $changedTarget.runtime_id -cne $originalTarget.runtime_id -or
+            $changedTarget.x -ne $originalTarget.x -or $changedTarget.y -ne $originalTarget.y -or
+            (Get-FocusedButton) -ne 'target') {
+            throw 'Renamed-result control did not preserve the same live point, runtime ID, and painted result'
+        }
+        [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
+        Until 'same-control rename refuses the stale armed result' 2000 {
+            Select-String -LiteralPath $readyLog -SimpleMatch 'semantic session cancelled: Semantic search result changed; search again' -Quiet
+        }
+        Pump 550
+        Assert-Foreground
+        Assert-Cursor $start.X $start.Y
+        if ($form.ClickCount -ne 0 -or $button.MouseDownCount -ne 0 -or
+            $button.MouseUpCount -ne 0 -or $other.MouseDownCount -ne 0 -or
+            $other.MouseUpCount -ne 0 -or (Has-Label)) {
+            throw 'Stale search moved the cursor, clicked, or kept an actionable badge'
+        }
+        # Restore and submit again; do not treat rejection alone as a pass.
+        $button.SetName($targetText)
+        Until 'fresh worker after renamed-result rejection' 3500 {
+            (Worker-PreparedCount) -gt $previousPrepared
+        }
         [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
         Until 'two native labels visible' 2000 {
             if (-not (Has-Label)) { return $false }
@@ -266,13 +668,147 @@ try {
             finally { $image.Dispose() }
         }
         Save-Fixture 'parity-two-labels.png'
-        [SemanticOracle]::Key($form.Handle, 0x76, $nonce)
-        Until 'search entry replaces labels' 1000 {
-            if (-not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) { return $false }
+        # A persisted route cannot grant app identity to this unpackaged WinForms
+        # process. The real hook/worker must close instead of presenting the alias.
+        $aliasPath = Join-Path $isolatedLocal 'clickless\semantic-aliases.toml'
+        [IO.File]::WriteAllText($aliasPath, @'
+version = 1
+[[labels]]
+scope = { app = "Fixture.Test_publisher!App", profile = "windows-user", build = "Fixture.Test_1.0.0.0_x64__publisher" }
+route = ["FixtureWindow", "Control"]
+role = "button"
+label = "g"
+'@)
+        [SemanticOracle]::Key($form.Handle, 0x7a, $nonce)
+        Until 'saved labels rejected for real unpackaged provider' 2000 {
+            Select-String -LiteralPath $readyLog -SimpleMatch 'semantic session cancelled: Provider unavailable' -Quiet
+        }
+        Assert-Cursor $start.X $start.Y
+        # A previously valid saved key cannot move or click after rejection.
+        [SemanticOracle]::Key($form.Handle, 0x47, $nonce)
+        Pump 120
+        Assert-Cursor $start.X $start.Y
+        if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) {
+            throw 'Do not begin a read-only preview over a previous hint surface'
+        }
+        # Preview uses its own contained authenticated worker and emits
+        # only a sanitized denial for our real but unpackaged app.
+        $cli = Join-Path (Split-Path $Executable -Parent) 'clicklessctl.exe'
+        if (-not (Test-Path -LiteralPath $cli -PathType Leaf)) { throw 'Packaged console fixture unavailable' }
+        $probeInfo = New-Object Diagnostics.ProcessStartInfo
+        $probeInfo.FileName = $cli
+        $probeInfo.Arguments = '--preview-semantic-aliases'
+        $probeInfo.CreateNoWindow = $true
+        $probeInfo.UseShellExecute = $false
+        $probeInfo.RedirectStandardOutput = $true
+        $probeInfo.RedirectStandardError = $true
+        $previewBefore = [IO.File]::ReadAllText($aliasPath)
+        $probe = [Diagnostics.Process]::Start($probeInfo)
+        try {
+            if (-not $probe.WaitForExit(9500)) {
+                $probe.Kill()
+                throw 'Alias console preview exceeded its native fixture deadline'
+            }
+            $probeOut = $probe.StandardOutput.ReadToEnd()
+            $probeErr = $probe.StandardError.ReadToEnd()
+            if ($probe.ExitCode -ne 1 -or
+                $probeOut -notmatch 'not an attested same-user packaged app.*No labels activated' -or
+                ("$probeOut $probeErr") -match 'Fixture.Test|FixtureWindow|LocalAppData|runtime.?id') {
+                throw 'Alias console preview did not supply a redacted unpackaged-app denial'
+            }
+        } finally {
+            if (-not $probe.HasExited) { $probe.Kill() }
+            $probe.Dispose()
+        }
+        Assert-Foreground
+        Assert-Cursor $start.X $start.Y
+        if ([IO.File]::ReadAllText($aliasPath) -cne $previewBefore) {
+            throw 'Read-only alias console preview modified the saved rules'
+        }
+        [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+        Until 'regular discovery still available after saved-label rejection' 2000 {
+            if (-not (Has-Label)) { return $false }
             $image = Capture-Fixture
-            try { return (-not (Test-BadgePanel $image $button) -and -not (Test-BadgePanel $image $other)) }
+            try { return (Test-BadgePanel $image $other) }
             finally { $image.Dispose() }
         }
+        Remove-Item -LiteralPath $aliasPath
+        # Both names contain the literal 'st' regardless of the e variants.
+        foreach ($vk in @(0x76, 0x53, 0x54, 0x0d)) {
+            [SemanticOracle]::Key($form.Handle, [byte]$vk, $nonce)
+            Pump 100
+        }
+        Until 'two search matches, no implicit focus' 2000 {
+            if (-not (Has-Label)) { return $false }
+            $image = Capture-Fixture
+            try { return ((Test-BadgePanel $image $other) -and (Test-BadgePanel $image $button)) }
+            finally { $image.Dispose() }
+        }
+        $script:searchProfile = $null
+        Until 'private search profiling receipt' 2000 {
+            $line = Select-String -LiteralPath $readyLog -SimpleMatch 'semantic search provider metrics:' |
+                Select-Object -Last 1
+            if ($null -eq $line) { return $false }
+            $script:searchProfile = [regex]::Match($line.Line,
+                'metadata_batches=(\d+) metadata_fallbacks=(\d+) protection_checks=(\d+) name_reads=(\d+) elapsed_us=(\d+)')
+            return $script:searchProfile.Success
+        }
+        $searchCounts = @{
+            metadata_batches = [int]$script:searchProfile.Groups[1].Value
+            metadata_fallbacks = [int]$script:searchProfile.Groups[2].Value
+            protection_checks = [int]$script:searchProfile.Groups[3].Value
+            name_reads = [int]$script:searchProfile.Groups[4].Value
+            elapsed_us = [int]$script:searchProfile.Groups[5].Value
+        }
+        if ($searchCounts.name_reads -lt 2 -or
+            $searchCounts.name_reads -gt $searchCounts.protection_checks -or
+            $searchCounts.protection_checks -gt $searchCounts.metadata_batches -or
+            $searchCounts.metadata_fallbacks -gt $searchCounts.metadata_batches) {
+            throw 'Search profile did not attest metadata and live protection before name reads'
+        }
+        $searchCounts | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'parity-search-profile.json')
+        [SemanticOracle]::Key($form.Handle, 0x09, $nonce)
+        Until 'Tab visibly focuses a match' 1500 { (Get-FocusedButton) -ne 'neither' }
+        $firstFocus = Get-FocusedButton
+        Assert-Cursor $start.X $start.Y
+        [SemanticOracle]::Key($form.Handle, 0x28, $nonce)
+        Until 'Down visibly focuses the next match' 1500 {
+            $focused = Get-FocusedButton
+            $focused -ne 'neither' -and $focused -ne $firstFocus
+        }
+        Assert-Cursor $start.X $start.Y
+        [SemanticOracle]::Key($form.Handle, 0x26, $nonce)
+        Until 'Up returns to the original visibly focused match' 1500 {
+            (Get-FocusedButton) -eq $firstFocus
+        }
+        Assert-Cursor $start.X $start.Y
+        [SemanticOracle]::Key($form.Handle, 0x28, $nonce)
+        Until 'Down moves to the second match before Shift+Tab' 1500 {
+            $focused = Get-FocusedButton
+            $focused -ne 'neither' -and $focused -ne $firstFocus
+        }
+        [SemanticOracle]::ShiftTab($form.Handle, $nonce)
+        Until 'Shift+Tab returns to the previous visible ranked target' 1500 {
+            (Get-FocusedButton) -eq $firstFocus
+        }
+        Assert-Cursor $start.X $start.Y
+        Save-Fixture 'parity-ranked-focus.png'
+        # Edit the current query, then clear it before the existing typo test.
+        [SemanticOracle]::Key($form.Handle, 0x76, $nonce)
+        Pump 100
+        [SemanticOracle]::Key($form.Handle, 0x76, $nonce)
+        Pump 100
+        Until 'query editor clears actionable badges and focus' 1000 {
+            if (-not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) { return $false }
+            $image = Capture-Fixture
+            try {
+                return (-not (Test-BadgePanel $image $button) -and
+                        -not (Test-BadgePanel $image $other) -and
+                        -not (Test-FocusedBadge $image $button) -and
+                        -not (Test-FocusedBadge $image $other))
+            } finally { $image.Dispose() }
+        }
+        Assert-Cursor $start.X $start.Y
         # “tesx” does not match. Correct it in the same window and generation.
         foreach ($vk in @(0x54, 0x45, 0x53, 0x58)) {
             [SemanticOracle]::Key($form.Handle, [byte]$vk, $nonce)
@@ -297,6 +833,29 @@ try {
         if (-not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id) -or (Has-Label)) {
             throw 'Rapid typo correction closed search or exposed an actionable badge'
         }
+        # Undo both repairs to restore "tesx". Only a later Enter may submit it.
+        $retryBeforeUndo = @(Select-String -LiteralPath $readyLog -SimpleMatch 'semantic fixture: search retry presented').Count
+        [SemanticOracle]::Key($form.Handle, 0x73, $nonce)
+        [SemanticOracle]::Key($form.Handle, 0x73, $nonce)
+        Pump 100
+        if (-not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id) -or (Has-Label)) {
+            throw 'Undo exposed a result before explicit submit'
+        }
+        Assert-Cursor $start.X $start.Y
+        [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
+        Until 'undo restored the original non-matching draft' 2000 {
+            [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id) -and
+                (@(Select-String -LiteralPath $readyLog -SimpleMatch 'semantic fixture: search retry presented').Count -gt $retryBeforeUndo)
+        }
+        if (Has-Label) { throw 'Undo-restored no-match draft exposed a badge' }
+        Save-Fixture 'parity-search-after-undo.png'
+        # Redo survives a no-match submission, but cannot itself run a query.
+        [SemanticOracle]::Key($form.Handle, 0x74, $nonce)
+        [SemanticOracle]::Key($form.Handle, 0x74, $nonce)
+        Pump 100
+        if (-not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id) -or (Has-Label)) {
+            throw 'Redo exposed a result before explicit submit'
+        }
         Assert-Cursor $start.X $start.Y
         [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
         Until 'only the matching native name remains' 2000 {
@@ -307,6 +866,61 @@ try {
         }
         Assert-Cursor $start.X $start.Y
         Save-Fixture 'parity-filtered-label.png'
+
+        # Deliberately swap letters. The offer is derived only from "tset"
+        # and must never turn into a search or selection on its own.
+        foreach ($vk in @(0x76, 0x76, 0x54, 0x53, 0x45, 0x54, 0x0d)) {
+            [SemanticOracle]::Key($form.Handle, [byte]$vk, $nonce)
+            Pump 90
+        }
+        Until 'one text-only adjacent-swap offer was painted' 2000 {
+            [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id) -and
+                (Select-String -LiteralPath $readyLog -SimpleMatch 'semantic fixture: query swap offer presented' -Quiet)
+        }
+        if (Has-Label) { throw 'Typo offer exposed an actionable badge' }
+        Assert-Cursor $start.X $start.Y
+        Save-Fixture 'parity-swap-offer.png'
+        $readsBeforeTab = @(Select-String -LiteralPath $readyLog -SimpleMatch 'semantic search provider metrics:').Count
+        [SemanticOracle]::Key($form.Handle, 0x09, $nonce)
+        Pump 150
+        if (-not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id) -or
+            (Has-Label) -or
+            @(Select-String -LiteralPath $readyLog -SimpleMatch 'semantic search provider metrics:').Count -ne $readsBeforeTab) {
+            throw 'Tab lost the draft or started a search before explicit Enter'
+        }
+        Assert-Cursor $start.X $start.Y
+        [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
+        Until 'explicit submit of the corrected draft finds only the native target' 2000 {
+            if (-not (Has-Label)) { return $false }
+            $image = Capture-Fixture
+            try { return (-not (Test-BadgePanel $image $other)) }
+            finally { $image.Dispose() }
+        }
+        Assert-Cursor $start.X $start.Y
+
+        # Reopen, clear, then mistype 'texst'. Home, Right, Right and
+        # Delete fix the middle without replacing the suffix or activating a badge.
+        foreach ($vk in @(0x76, 0x76, 0x54, 0x45, 0x58, 0x53, 0x54)) {
+            [SemanticOracle]::Key($form.Handle, [byte]$vk, $nonce)
+            Pump 65
+        }
+        foreach ($vk in @(0x24, 0x27, 0x27, 0x2e)) {
+            [SemanticOracle]::Key($form.Handle, [byte]$vk, $nonce)
+        }
+        Pump 150
+        if (-not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id) -or (Has-Label)) {
+            throw 'Middle edit submitted the query or lost the visible search editor'
+        }
+        Assert-Cursor $start.X $start.Y
+        Save-Fixture 'parity-middle-edit.png'
+        [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
+        Until 'middle edit retained suffix and matched the exact target' 2000 {
+            if (-not (Has-Label)) { return $false }
+            $image = Capture-Fixture
+            try { return (-not (Test-BadgePanel $image $other)) }
+            finally { $image.Dispose() }
+        }
+        Assert-Cursor $start.X $start.Y
 
         # Re-enter and clear the draft, then explicitly insert U+00E9.
         # This Enter must insert only: it must not submit, move, or click.
@@ -332,6 +946,32 @@ try {
         }
         Assert-Cursor $start.X $start.Y
 
+        # F7 on results edits; F7 again clears. Enter an ordered fragment
+        # query, replace only the incorrect word using F2, then submit. A
+        # second independent query uses consecutive initials. Neither
+        # returning a single result nor editing it is permission to move.
+        foreach ($probe in @(
+            @{ Sequence = @(0x76, 0x76, 0x54, 0x45, 0x20, 0x5a, 0x71, 0x54, 0x41) }
+            @{ Sequence = @(0x76, 0x76, 0x54, 0x54) }
+        )) {
+            foreach ($vk in $probe.Sequence) {
+                [SemanticOracle]::Key($form.Handle, [byte]$vk, $nonce)
+                Pump 65
+            }
+            if (Has-Label) { throw 'Editing an abbreviation exposed an actionable badge' }
+            [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
+            Until 'abbreviation reveals only its matching native button' 2000 {
+                if (-not (Has-Label)) { return $false }
+                $image = Capture-Fixture
+                try { return (-not (Test-BadgePanel $image $other)) }
+                finally { $image.Dispose() }
+            }
+            Assert-Cursor $start.X $start.Y
+            if ($button.ClickCount -ne 0 -or $other.ClickCount -ne 0) {
+                throw 'Abbreviated search automatically invoked its result'
+            }
+        }
+
         [SemanticOracle]::Key($form.Handle, 0x53, $nonce)
         Pump 150
         Assert-Cursor $start.X $start.Y
@@ -340,7 +980,13 @@ try {
         Pump 150
         if (-not (Has-Label)) { throw 'Explicit click mode lost the matching label' }
         Assert-Cursor $start.X $start.Y
-        [SemanticOracle]::Key($form.Handle, 0x41, $nonce)
+        [SemanticOracle]::Key($form.Handle, 0x09, $nonce)
+        Until 'only the matching button visibly focused before dispatch' 1500 {
+            (Get-FocusedButton) -eq 'target'
+        }
+        Assert-Cursor $start.X $start.Y
+        $previousPrepared = Worker-PreparedCount
+        [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
         Until 'one actual click on the matching button' 2000 {
             $point = [SemanticOracle]::Cursor()
             $point.X -eq $expectedX -and $point.Y -eq $expectedY -and $button.ClickCount -eq 1
@@ -355,19 +1001,535 @@ try {
             throw 'Overlay survived committed click'
         }
         Save-Fixture 'parity-after-click.png'
+
+        function Assert-ButtonReceipts([int]$right, [int]$middle) {
+            if ($form.ClickCount -ne 1 -or $button.ClickCount -ne 1 -or
+                $button.MouseDownCount -ne 1 -or $button.MouseUpCount -ne 1 -or
+                $button.RightDownCount -ne $right -or $button.RightUpCount -ne $right -or
+                $button.MiddleDownCount -ne $middle -or $button.MiddleUpCount -ne $middle -or
+                $other.ClickCount -ne 0 -or $other.MouseDownCount -ne 0 -or
+                $other.MouseUpCount -ne 0 -or $other.RightDownCount -ne 0 -or
+                $other.RightUpCount -ne 0 -or $other.MiddleDownCount -ne 0 -or
+                $other.MiddleUpCount -ne 0) {
+                throw 'Wrong button, duplicate event, or event on the unrelated control'
+            }
+        }
+        $rightBefore = 0
+        $middleBefore = 0
+        Assert-ButtonReceipts $rightBefore $middleBefore
+        foreach ($trial in @(
+            @{ Name = 'right'; Key = 0x73; Right = 1; Middle = 0 }
+            @{ Name = 'middle'; Key = 0x74; Right = 1; Middle = 1 }
+        )) {
+            Until "fresh worker before $($trial.Name) click" 3500 {
+                (Worker-PreparedCount) -gt $previousPrepared
+            }
+            Assert-Foreground
+            if (-not [SemanticOracle]::SetCursorPos($start.X, $start.Y)) { throw 'Cannot reset alternate-click cursor' }
+            [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+            Until "visible label before $($trial.Name) click" 2000 { Has-Label }
+            [SemanticOracle]::Key($form.Handle, [byte]$trial.Key, $nonce)
+            Pump 150
+            if (-not (Has-Label)) { throw 'Arming the alternate click lost the real label' }
+            $beforeSelection = [SemanticOracle]::Cursor()
+            if ($beforeSelection.X -ne $start.X -or $beforeSelection.Y -ne $start.Y) {
+                throw 'Arming an alternate click moved the cursor'
+            }
+            Assert-ButtonReceipts $rightBefore $middleBefore
+            $previousPrepared = Worker-PreparedCount
+            [SemanticOracle]::Key($form.Handle, 0x41, $nonce)
+            Until "one balanced independent $($trial.Name) pair" 2000 {
+                $point = [SemanticOracle]::Cursor()
+                $point.X -eq $expectedX -and $point.Y -eq $expectedY -and
+                    $button.RightUpCount -eq $trial.Right -and $button.MiddleUpCount -eq $trial.Middle
+            }
+            Pump 150
+            Assert-Foreground
+            Assert-ButtonReceipts $trial.Right $trial.Middle
+            if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) {
+                throw 'Overlay survived verified alternate click'
+            }
+            $rightBefore = $trial.Right
+            $middleBefore = $trial.Middle
+        }
+        Until 'fresh worker before focus fixture' 3500 {
+            (Worker-PreparedCount) -gt $previousPrepared
+        }
+        $form.ClientSize = New-Object Drawing.Size(440, 340)
+        $field = $form.AddField(120, 265, 200)
+        $other.FocusControl()
+        if ($field.Focused -or $field.Text -ne '') { throw 'Focus fixture did not start on the decoy' }
+        $script:nativeFocus = [ordered]@{
+            stage = 'before-arming'
+            os_focus_before = [SemanticOracle]::FixtureKeyboardFocus($form.Handle, $field.Handle, [uint32]$PID)
+            os_focus_at_receipt = $null
+            field_got_focus_before = $field.GotFocusCount
+            field_got_focus_delta = $null
+            field_mouse_down = $null
+            worker_focus_phase = $null
+            worker_focus_reason = $null
+            worker_focus_notification = $null
+            worker_receipt_accepted = $false
+            terminal_delivery_observed = $false
+            deliveries = 0
+            foreign_scope_cancelled = $false
+            foreign_overlay_remained_hidden = $false
+            retired_label_no_output_on_return = $false
+        }
+        $startFocus = $form.PointToScreen((New-Object Drawing.Point(30, 35)))
+        if (-not [SemanticOracle]::SetCursorPos($startFocus.X, $startFocus.Y)) { throw 'Cannot reset focus cursor' }
+        [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+        Until 'visible original and text-field labels' 2000 {
+            if (-not (Has-Label)) { return $false }
+            $image = Capture-Fixture
+            try { return (Test-BadgePanel $image $field) }
+            finally { $image.Dispose() }
+        }
+        [SemanticOracle]::Key($form.Handle, 0x79, $nonce)
+        Pump 150
+        $armedCursor = [SemanticOracle]::Cursor()
+        if ($field.Focused -or $field.Text -ne '' -or -not (Has-Label) -or
+            $armedCursor.X -ne $startFocus.X -or $armedCursor.Y -ne $startFocus.Y) {
+            throw 'Arming focus changed the field, moved the pointer, or lost the visible labels'
+        }
+        $image = Capture-Fixture
+        try {
+            # Decode the real composited field badge before synthesizing its
+            # key sequence. The ergonomic allocator sorts a,d,s for three
+            # targets, so an assumed third home-row letter was wrong.
+            $fieldLabel = Read-SemanticPaintedBadge $image $field.Left $field.Top
+            if (-not $fieldLabel) { throw 'No exact visible field badge on the armed Focus frame' }
+        } finally { $image.Dispose() }
+        $script:nativeFocus.stage = 'selecting-painted-label'
+        $preparedBeforeFocus = Worker-PreparedCount
+        foreach ($letter in $fieldLabel.ToUpperInvariant().ToCharArray()) {
+            Assert-Foreground
+            [SemanticOracle]::Key($form.Handle, [byte]$letter, $nonce)
+        }
+        $script:nativeFocus.stage = 'awaiting-exact-focus'
+        Until 'one exact keyboard focus delivery and closed session' 2000 {
+            $field.Focused -and
+                -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id) -and
+                (Focus-DeliveryCount) -eq 1
+        }
+        # This is independently observed user-visible focus, not a
+        # claim that a retired worker scope was accepted as current.
+        if ($field.GotFocusCount -ne $script:nativeFocus.field_got_focus_before + 1 -or
+            [SemanticOracle]::FixtureKeyboardFocus($form.Handle,$field.Handle,[uint32]$PID) -cne 'selected-field') {
+            throw 'Focus was not independently witnessed on exactly the selected native field'
+        }
+        $script:nativeFocus.stage = 'exact-focus-confirmed'
+        if ($field.Text -ne '') { throw 'The semantic label leaked into the field' }
+        $afterFocus = [SemanticOracle]::Cursor()
+        if ($afterFocus.X -ne $startFocus.X -or $afterFocus.Y -ne $startFocus.Y -or $field.MouseDownCount -ne 0) {
+            throw 'Focus selection moved or clicked the physical pointer'
+        }
+        Assert-ButtonReceipts 1 1
+        [SemanticOracle]::Key($form.Handle, 0x37, $nonce)
+        Until 'ordinary OS key typed into the field after focus' 1500 { $field.Text -eq '7' }
+        $script:nativeFocus.stage = 'typed-after-focus'
+        Save-NativeFocusEvidence
+        Save-Fixture 'parity-focus-and-type.png'
+
+        # A real foreign HWND still invalidates an armed Focus generation
+        # even if the owner reactivates before the old chosen label is typed.
+        $other.FocusControl()
+        $seenFocus = $field.GotFocusCount
+        $acceptedFocus = (Focus-DeliveryCount)
+        Until 'fresh worker before armed focus invalidation' 3500 { (Worker-PreparedCount) -gt $preparedBeforeFocus }
+        $preparedBeforeInterruption = Worker-PreparedCount
+        [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+        Until 'fresh visible focus-negative labels' 2000 { Has-Label }
+        [SemanticOracle]::Key($form.Handle, 0x79, $nonce)
+        Pump 150
+        $image = Capture-Fixture
+        try { $oldFocusLabel = Read-SemanticPaintedBadge $image $field.Left $field.Top }
+        finally { $image.Dispose() }
+        if (-not $oldFocusLabel) { throw 'No exact painted field in focus-loss control' }
+        $script:nativeFocus.stage = 'armed-foreground-loss'
+        $initialScopeCancellations = Foreground-CancellationCount
+        Invoke-WithForeignForeground {
+            param($foreignWindow)
+            Until 'armed focus cancelled while different window remained foreground' 900 {
+                [SemanticOracle]::GetForegroundWindow() -eq $foreignWindow -and
+                    (Foreground-CancellationCount) -gt $initialScopeCancellations
+            }
+            $script:nativeFocus.foreign_scope_cancelled = $true
+            # Catch a notice incorrectly painted after a successful hide; a
+            # status that merely expires after two seconds cannot pass.
+            Pump 150
+            if ([SemanticOracle]::GetForegroundWindow() -ne $foreignWindow -or
+                [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) {
+                throw 'The retired mode or its notice remained visible outside its original foreground'
+            }
+            $script:nativeFocus.foreign_overlay_remained_hidden = $true
+        }
+        $oldFocusLabel.ToUpperInvariant().ToCharArray() | ForEach-Object {
+            [SemanticOracle]::Key($form.Handle, [byte]$_, $nonce)
+        }
+        Pump 150
+        $pointAfterReentry = [SemanticOracle]::Cursor()
+        if ($field.Focused -or $field.GotFocusCount -ne $seenFocus -or $field.Text -cne '7' -or
+            $acceptedFocus -ne (Focus-DeliveryCount) -or
+            $pointAfterReentry.X -ne $startFocus.X -or $pointAfterReentry.Y -ne $startFocus.Y -or $field.MouseDownCount -ne 0) {
+            throw 'Retired focus label regained authority after an actual foreground transition'
+        }
+        Assert-ButtonReceipts 1 1
+        $script:nativeFocus.retired_label_no_output_on_return = $true
+        $script:nativeFocus.stage = 'focus-retired-after-foreground-loss'
+        Save-NativeFocusEvidence
+        Until 'fresh worker after real focus loss' 3500 { (Worker-PreparedCount) -gt $preparedBeforeInterruption }
+        $originalLayout = $form.KeyboardLayout
+        $fixturePointer = [SemanticOracle]::Cursor()
+        $fixtureClicks = $form.ClickCount
+        try {
+            Assert-Foreground
+            $french = $form.LoadFixtureLayout('0000040C')
+            if ($french -eq $originalLayout) { throw 'French controls must run against a different starting layout' }
+            $form.SetFixtureLayout($french)
+            $deadKey = [SemanticFixtureHost]::FixtureDeadKey($french)
+            [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+            Until 'French layout admits visible hints with Latin key evidence' 2000 { Has-Label }
+            [SemanticOracle]::Key($form.Handle, 0x76, $nonce)
+            Pump 100
+            [SemanticOracle]::Key($form.Handle, [byte]$deadKey, $nonce)
+            Pump 100
+            # On AZERTY this unmodified virtual digit key is é, not 2. The
+            # matched target excludes the Cyrillic lookalike, and the dead
+            # key must not close, submit, alter the app, or compose text.
+            [SemanticOracle]::Key($form.Handle, 0x32, $nonce)
+            Pump 100
+            if ($field.Text -ne '7' -or $form.ClickCount -ne $fixtureClicks) {
+                throw 'Locale query input reached the foreground app or clicked'
+            }
+            [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
+            Until 'French direct accent yields only the expected native target' 2000 {
+                if (-not (Has-Label)) { return $false }
+                $image = Capture-Fixture
+                try { return ((Test-BadgePanel $image $button) -and -not (Test-BadgePanel $image $other)) }
+                finally { $image.Dispose() }
+            }
+            Save-Fixture 'parity-french-direct-accent.png'
+            [SemanticOracle]::Key($form.Handle, 0x09, $nonce)
+            Until 'localized result explicitly highlighted' 1500 { (Get-FocusedButton) -eq 'target' }
+            # Keep the exact foreground window, but invalidate its layout
+            # before the selected result can dispatch.
+            $form.SetFixtureLayout($originalLayout)
+            [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
+            Pump 120
+            Assert-Foreground
+            if (Has-Label) { throw 'A previously presented result survived changed layout' }
+            $observed = [SemanticOracle]::Cursor()
+            if ($observed.X -ne $fixturePointer.X -or $observed.Y -ne $fixturePointer.Y -or
+                $form.ClickCount -ne $fixtureClicks) {
+                throw 'A stale localized result moved or clicked after layout changed'
+            }
+        } finally {
+            if ($form.KeyboardLayout -ne $originalLayout) {
+                Assert-Foreground
+                $form.SetFixtureLayout($originalLayout)
+            }
+        }
+        Until 'previous layout session fully closed' 3500 {
+            -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+        }
+        # Real layout without the unmodified Latin label map. Use the
+        # fixture's own foreground thread on this disposable desktop only.
+        $nonLatinStart = [SemanticOracle]::Cursor()
+        $nonLatinClickCount = $form.ClickCount
+        $nonLatinDown = $button.MouseDownCount
+        $nonLatinUp = $button.MouseUpCount
+        $cyrillicDecoy = 'T' + [char]0x0435 + 'st decoy'
+        try {
+            Assert-Foreground
+            $russian = $form.LoadFixtureLayout('00000419')
+            if ($russian -eq $originalLayout -or [SemanticFixtureHost]::HasDirectLabelKeys($russian)) {
+                throw 'Fixture did not obtain a distinct Cyrillic layout lacking direct Latin labels'
+            }
+            $form.SetFixtureLayout($russian)
+            $workerBeforeLetter = Worker-PreparedCount
+            [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+            Until 'ordinary hints with no direct Latin keys' 2500 { Has-Label }
+            [SemanticOracle]::Key($form.Handle, 0x09, $nonce)
+            Until 'Cyrillic Tab paints the first actual target focus' 1500 { (Get-FocusedButton) -eq 'target' }
+            # The exact virtual key used for label a with a Latin layout
+            # must not activate even when this spatial target is focused.
+            [SemanticOracle]::Key($form.Handle, 0x41, $nonce)
+            Until 'a Latin-position key closes without activating a spatial target' 2000 {
+                -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+            }
+            $still = [SemanticOracle]::Cursor()
+            if ($still.X -ne $nonLatinStart.X -or $still.Y -ne $nonLatinStart.Y -or
+                $form.ClickCount -ne $nonLatinClickCount) {
+                throw 'Unsupported letter activated the focused native target'
+            }
+            Until 'worker ready for fresh Cyrillic activation' 3500 { (Worker-PreparedCount) -gt $workerBeforeLetter }
+            [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+            Until 'fresh Cyrillic hints after cancel' 2000 { Has-Label }
+            [SemanticOracle]::Key($form.Handle, 0x09, $nonce)
+            Until 'fresh Cyrillic Tab highlights only the target' 1500 { (Get-FocusedButton) -eq 'target' }
+            Save-Fixture 'parity-alt-layout-tab-highlight.png'
+            $still = [SemanticOracle]::Cursor()
+            if ($still.X -ne $nonLatinStart.X -or $still.Y -ne $nonLatinStart.Y -or
+                $form.ClickCount -ne $nonLatinClickCount) {
+                throw 'Cyrillic Tab emitted output before Enter'
+            }
+            $workerBeforeSearch = Worker-PreparedCount
+            [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
+            Until 'separate Enter moves to the exact independently verified point' 2000 {
+                $moved = [SemanticOracle]::Cursor()
+                $moved.X -eq $expectedX -and $moved.Y -eq $expectedY -and
+                    -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+            }
+            if ($form.ClickCount -ne $nonLatinClickCount -or $button.MouseDownCount -ne $nonLatinDown -or
+                $button.MouseUpCount -ne $nonLatinUp) {
+                throw 'Alternate-layout move recorded unexpected button input'
+            }
+
+            # With exactly the same real Cyrillic layout and synthetic
+            # controls, F7 must accept direct unmodified letters privately.
+            # Keep a Latin-only decoy to prove it did not guess physical keys.
+            $cyrillicWord = -join @([char]0x0442, [char]0x0435, [char]0x0441, [char]0x0442)
+            $button.SetName($cyrillicWord)
+            $other.SetName('test')
+            if ((Get-IndependentPoint $button -IncludeIdentity).name -cne $cyrillicWord -or
+                (Get-IndependentPoint $other -IncludeIdentity).name -cne 'test') {
+                throw 'Independent UIA did not see the synthetic Cyrillic and Latin names'
+            }
+            Assert-Foreground
+            if (-not [SemanticOracle]::SetCursorPos($nonLatinStart.X, $nonLatinStart.Y)) {
+                throw 'Cannot reset native cursor to the fixture witness'
+            }
+            Until 'worker ready for Cyrillic F7 query' 3500 { (Worker-PreparedCount) -gt $workerBeforeSearch }
+            $beforeCyrillicMetrics = @(Select-String -LiteralPath $readyLog -SimpleMatch $nameMetrics).Count
+            $beforeCyrillicField = $field.Text
+            $localizedDraftPaint = 'semantic fixture: localized draft painted'
+            $beforeCyrillicPaint = @(Select-String -LiteralPath $readyLog -SimpleMatch $localizedDraftPaint).Count
+            [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+            Until 'ordinary Cyrillic-layout hints before F7' 2000 { Has-Label }
+            [SemanticOracle]::Key($form.Handle, 0x76, $nonce)
+            Pump 100
+            foreach ($letter in $cyrillicWord.ToCharArray()) {
+                [SemanticOracle]::Key($form.Handle, ([SemanticFixtureHost]::PlainFixtureLetter($letter, $russian)), $nonce)
+                Pump 30
+            }
+            Until 'native Cyrillic draft glyph layer complete' 1500 {
+                @(Select-String -LiteralPath $readyLog -SimpleMatch $localizedDraftPaint).Count -eq ($beforeCyrillicPaint + 4)
+            }
+            # Read only the actual opaque query row of the isolated
+            # daemon's foreground-owned overlay, not a private desktop.
+            Assert-Foreground
+            $bounds = [SemanticOracle]::VisibleOverlayBounds($labelTitle, [uint32]$daemon.Id)
+            $queryWidth = $bounds.Right - $bounds.Left
+            if ($bounds.Bottom - $bounds.Top -ne 108 -or $queryWidth -lt 320 -or $queryWidth -gt 768) {
+                throw 'Native Unicode preview did not paint a bounded query-only frame'
+            }
+            $queryCrop = New-Object Drawing.Bitmap($queryWidth, 36)
+            $queryGraphics = [Drawing.Graphics]::FromImage($queryCrop)
+            try {
+                $queryDc = $queryGraphics.GetHdc()
+                try {
+                    [SemanticOracle]::Capture($queryDc, $bounds.Left, ($bounds.Top + 36), $queryWidth, 36)
+                } finally { $queryGraphics.ReleaseHdc($queryDc) }
+                Assert-Foreground
+                $afterCrop = [SemanticOracle]::VisibleOverlayBounds($labelTitle, [uint32]$daemon.Id)
+                if ($afterCrop.Left -ne $bounds.Left -or $afterCrop.Top -ne $bounds.Top -or
+                    $afterCrop.Right -ne $bounds.Right -or $afterCrop.Bottom -ne $bounds.Bottom) {
+                    throw 'Query capture failed the native overlay bounds witness'
+                }
+                $leftInk = $queryWidth
+                $rightInk = -1
+                for ($x = 4; $x -lt $queryWidth - 4; $x++) {
+                    for ($y = 4; $y -lt 32; $y++) {
+                        $pixel = $queryCrop.GetPixel($x,$y)
+                        if ($pixel.R -ge 185 -and $pixel.G -ge 185 -and $pixel.B -ge 185) {
+                            $leftInk = [Math]::Min($leftInk, $x)
+                            $rightInk = [Math]::Max($rightInk, $x)
+                        }
+                    }
+                }
+                # Four glyphs and a caret are much narrower than the
+                # code-point fallback of four Unicode code points.
+                $inkWidth = $rightInk - $leftInk + 1
+                if ($inkWidth -lt 22 -or $inkWidth -gt 110 -or
+                    [Math]::Abs(($leftInk + $rightInk) - $queryWidth) -gt 10) {
+                    throw 'Composited draft row was blank, off-center or still showing code point text'
+                }
+                $queryCrop.Save((Join-Path $Evidence 'parity-cyrillic-native-draft.png'), [Drawing.Imaging.ImageFormat]::Png)
+            } finally {
+                $queryGraphics.Dispose()
+                $queryCrop.Dispose()
+            }
+            $still = [SemanticOracle]::Cursor()
+            if ($still.X -ne $nonLatinStart.X -or $still.Y -ne $nonLatinStart.Y -or
+                $form.ClickCount -ne $nonLatinClickCount -or $field.Text -cne $beforeCyrillicField -or
+                @(Select-String -LiteralPath $readyLog -SimpleMatch $nameMetrics).Count -ne $beforeCyrillicMetrics) {
+                throw 'Cyrillic text escaped the explicitly opened search draft or submitted early'
+            }
+            [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
+            Until 'unmodified Cyrillic finds its own name only after Enter' 2000 {
+                if (@(Select-String -LiteralPath $readyLog -SimpleMatch $nameMetrics).Count -ne ($beforeCyrillicMetrics + 1)) { return $false }
+                if (-not (Has-Label)) { return $false }
+                $image = Capture-Fixture
+                try { return ((Test-BadgePanel $image $button) -and -not (Test-BadgePanel $image $other)) }
+                finally { $image.Dispose() }
+            }
+            [SemanticOracle]::Key($form.Handle, 0x09, $nonce)
+            Until 'Cyrillic name result explicitly highlighted without clicks' 1500 { (Get-FocusedButton) -eq 'target' }
+            $still = [SemanticOracle]::Cursor()
+            if ($still.X -ne $nonLatinStart.X -or $still.Y -ne $nonLatinStart.Y -or
+                $form.ClickCount -ne $nonLatinClickCount -or $field.Text -cne $beforeCyrillicField) {
+                throw 'Cyrillic filtered badge acted before a separate selection'
+            }
+            Save-Fixture 'parity-alt-layout-cyrillic-search.png'
+            [SemanticOracle]::Key($form.Handle, 0x1b, $nonce)
+            Until 'Cyrillic result close without dispatch' 2000 {
+                -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+            }
+        } finally {
+            $button.SetName($targetText)
+            $other.SetName($cyrillicDecoy)
+            if ($form.KeyboardLayout -ne $originalLayout) {
+                Assert-Foreground
+                $form.SetFixtureLayout($originalLayout)
+            }
+        }
+        $pageStartPoint = [SemanticOracle]::Cursor()
+        $pageStartClicks = $form.ClickCount
+        $form.ClientSize = New-Object Drawing.Size(620, 430)
+        $button.SetBounds(120, 290, 200, 55)
+        $other.SetBounds(120, 350, 200, 55)
+        $paging = @()
+        for ($idx = 0; $idx -lt 14; $idx++) {
+            $control = $form.AddButton(("Paging {0:00}" -f $idx))
+            $control.SetBounds((14 + 145 * ($idx % 4)), (14 + 54 * [Math]::Floor($idx / 4)), 125, 42)
+            $paging += $control
+        }
+        Pump 100
+        [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+        Until 'all 14 new WinForms controls have physical labels' 2500 {
+            @(Get-VisibleSearchPage $paging).Count -eq 14
+        }
+        foreach ($vk in @(0x76, 0x50, 0x41, 0x47, 0x49, 0x4e, 0x47, 0x0d)) {
+            [SemanticOracle]::Key($form.Handle, [byte]$vk, $nonce)
+            Pump 85
+        }
+        Until 'first bounded page of 12 ranked labels' 2500 {
+            @(Get-VisibleSearchPage $paging).Count -eq 12
+        }
+        $firstPage = @(Get-VisibleSearchPage $paging)
+        [SemanticOracle]::Key($form.Handle, 0x22, $nonce)
+        Until 'last page has exactly the two omitted results' 1500 {
+            $next = @(Get-VisibleSearchPage $paging)
+            $next.Count -eq 2 -and @($next | Where-Object { $firstPage -contains $_ }).Count -eq 0
+        }
+        $lastPage = @(Get-VisibleSearchPage $paging)
+        $script:initialEdge = $null
+        [SemanticOracle]::Key($form.Handle, 0x09, $nonce)
+        Until 'first result on the last page is independently highlighted' 1500 {
+            $script:initialEdge = Get-VisibleSearchFocus $paging $lastPage
+            $null -ne $script:initialEdge
+        }
+        [SemanticOracle]::ShiftTab($form.Handle, $nonce)
+        Until 'reverse tab crosses back to a visible result on the first page' 1500 {
+            ((@(Get-VisibleSearchPage $paging) -join ',') -eq ($firstPage -join ',')) -and
+                ($null -ne (Get-VisibleSearchFocus $paging $firstPage))
+        }
+        Save-Fixture 'parity-ranked-edge-backward.png'
+        [SemanticOracle]::Key($form.Handle, 0x28, $nonce)
+        Until 'Down crosses forward to the same first visible last-page result' 1500 {
+            ((@(Get-VisibleSearchPage $paging) -join ',') -eq ($lastPage -join ',')) -and
+                ((Get-VisibleSearchFocus $paging $lastPage) -eq $script:initialEdge)
+        }
+        Save-Fixture 'parity-ranked-edge-forward.png'
+        $afterEdge = [SemanticOracle]::Cursor()
+        if ($afterEdge.X -ne $pageStartPoint.X -or $afterEdge.Y -ne $pageStartPoint.Y -or
+            $form.ClickCount -ne $pageStartClicks) {
+            throw 'Cross-page keyboard navigation moved or clicked'
+        }
+        [SemanticOracle]::Key($form.Handle, 0x24, $nonce)
+        Until 'Home restores precisely the first set without choosing' 1500 {
+            (@(Get-VisibleSearchPage $paging) -join ',') -eq ($firstPage -join ',')
+        }
+        # Arm Click explicitly on page one; End must discard that mode and
+        # focus. A later page-two Tab/Enter uses the new Move state only.
+        [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
+        Pump 100
+        [SemanticOracle]::Key($form.Handle, 0x23, $nonce)
+        Until 'End restores the last set with no stale focus' 1500 {
+            (@(Get-VisibleSearchPage $paging) -join ',') -eq ($lastPage -join ',')
+        }
+        $beforePagedAction = [SemanticOracle]::Cursor()
+        if ($beforePagedAction.X -ne $pageStartPoint.X -or $beforePagedAction.Y -ne $pageStartPoint.Y -or
+            $form.ClickCount -ne $pageStartClicks) {
+            throw 'Paging or arming an action moved or clicked'
+        }
+        [SemanticOracle]::Key($form.Handle, 0x09, $nonce)
+        $script:pagedFocus = $null
+        Until 'Tab paints the newly chosen target on the last page' 1500 {
+            $image = Capture-Fixture
+            try {
+                $focus = @($lastPage | Where-Object { Test-FocusedBadge $image $paging[$_] })
+                if ($focus.Count -ne 1) { return $false }
+                $script:pagedFocus = $paging[$focus[0]]
+                return $true
+            } finally { $image.Dispose() }
+        }
+        $pageDestination = Get-IndependentPoint $script:pagedFocus
+        [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
+        Until 'new page result moved to its independent point' 1500 {
+            $cursor = [SemanticOracle]::Cursor()
+            $cursor.X -eq $pageDestination.X -and $cursor.Y -eq $pageDestination.Y
+        }
+        if ($form.ClickCount -ne $pageStartClicks) {
+            throw 'A Click armed on the previous page escaped onto the new target'
+        }
         @{
+            focus_armed_without_output = $true
+            exact_focus_without_move_or_click = $true
+            ordinary_key_typed_after_focus = $true
+            armed_focus_did_not_survive_foreign_window_and_return = $true
             typo_corrected_without_reactivation = $true
             rapid_edits_remained_non_invoking_before_submit = $true
+            undo_redo_changed_only_the_draft_until_explicit_submit = $true
+            swapped_letter_offer_required_acceptance_and_separate_submit = $true
             no_match_had_no_actionable_badges_or_clicks = $true
             unicode_insert_left_no_actionable_badges_or_clicks = $true
             explicit_unicode_query_matched_accented_native_name = $true
             search_matched_accented_native_name = $true
             search_omitted_cross_script_lookalike = $true
             search_filtered_native_name = $true
+            ordered_word_search_corrected_with_f2 = $true
+            corrected_middle_with_caret_without_dispatch = $true
+            read_only_alias_preview_denied_unattested_process = $true
+            french_direct_accent_after_rejected_dead_key = $true
+            layout_change_before_selection_caused_zero_output = $true
+            no_latin_layout_letter_did_not_dispatch = $true
+            no_latin_layout_tab_and_separate_enter_moved_to_exact_point_without_click = $true
+            direct_cyrillic_search_matched_only_real_name_after_explicit_submit = $true
+            direct_cyrillic_input_and_result_highlight_never_dispatched = $true
+            direct_cyrillic_draft_painted_bounded_native_glyphs = $true
+            ranked_search_pages_showed_disjoint_results = $true
+            ranked_keyboard_edges_crossed_both_directions_without_output = $true
+            page_change_cleared_previously_armed_click = $true
+            initials_filtered_without_moving_or_clicking = $true
+            ranked_focus_cycled_with_no_cursor_or_click = $true
+            reverse_tab_cycled_without_output = $true
+            query_editor_cleared_result_focus = $true
+            excluded_app_refused_query_with_no_actionable_search_results = $true
+            freshly_allowed_query_recovered_an_exact_badge = $true
+            changed_privacy_policy_refused_previous_click_before_hover = $true
+            same_runtime_id_and_point_rename_rejected_before_any_output = $true
+            fresh_query_after_rename_recovered_exact_click = $true
+            focused_enter_clicked_once_after_explicit_arming = $true
             hidden_label_no_action = $true
             target_clicks = $button.ClickCount
             target_down = $button.MouseDownCount
             target_up = $button.MouseUpCount
+            target_right_down = $button.RightDownCount
+            target_right_up = $button.RightUpCount
+            target_middle_down = $button.MiddleDownCount
+            target_middle_up = $button.MiddleUpCount
             other_clicks = $other.ClickCount
             total_clicks = $form.ClickCount
             independent_point = @($expectedX, $expectedY)
@@ -716,9 +1878,25 @@ try {
     Until 'simulated hide error reached cancellation path' 1500 {
         Fault-Logged 'semantic session cancelled: semantic fault: simulated selection hide failure'
     }
-    Until 'hide-failure status expires' 3500 {
-        -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+    Until 'passive hide-failure notice is visible in its original foreground' 900 {
+        Assert-Foreground
+        [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
     }
+    Invoke-WithForeignForeground {
+        param($foreignWindow)
+        Until 'already-visible passive notice dismissed on foreground loss' 650 {
+            [SemanticOracle]::GetForegroundWindow() -eq $foreignWindow -and
+                -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+        }
+    }
+    if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) {
+        throw 'An expired foreground generation recovered its passive notice'
+    }
+    [ordered]@{
+        same_foreground_fallback_visible = $true
+        native_foreground_change_hid_passive_notice = $true
+        original_foreground_did_not_revive_notice = $true
+    } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'passive-status-scope-result.json')
     Assert-Cursor $start.X $start.Y
     if (Test-Path -LiteralPath $faultFile) { throw 'One-shot fixture fault was not consumed' }
 
@@ -803,36 +1981,73 @@ try {
         }
     }
     $samples = @()
+    $attempts = @()
+    $lastGeneration = [uint64]0
     $benchmarkPath = Join-Path $Evidence 'benchmark-50-controls.json'
+    $traceFolder = Split-Path $readyLog -Parent
+    $marker = Join-Path $traceFolder 'discover-benchmark.enabled'
+    $daemonTrace = Join-Path $traceFolder 'discover-daemon.v1'
+    $providerTrace = Join-Path $traceFolder 'discover-provider.v1'
     try {
+        [IO.File]::WriteAllText($marker, '')
         for ($sample = 1; $sample -le 20; $sample++) {
-            Pump 800
-            Assert-Foreground
-            if (-not [SemanticOracle]::SetCursorPos($start.X, $start.Y)) { throw 'Cannot reset benchmark cursor' }
-            $watch = [Diagnostics.Stopwatch]::StartNew()
-            [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
-            Until "benchmark sample $sample all 50 badges" 2000 { Has-BenchmarkFrame }
-            $visible = $watch.Elapsed.TotalMilliseconds
-            Assert-Cursor $start.X $start.Y
-            if ($sample -eq 1) { Save-Fixture 'benchmark-50-visible.png' }
-            $watch.Restart()
-            [SemanticOracle]::Key($form.Handle, 0x41, $nonce)
-            Until "benchmark sample $sample exact move" 1500 {
-                $point = [SemanticOracle]::Cursor()
-                $point.X -eq $reported.X -and $point.Y -eq $reported.Y
+            $stage = 'fixture-ready'
+            $visible = $null
+            $move = $null
+            try {
+                Pump 800
+                Assert-Foreground
+                if (-not [SemanticOracle]::SetCursorPos($start.X, $start.Y)) { throw 'Cannot reset benchmark cursor' }
+                $stage = 'dispatch-key'
+                $watch = [Diagnostics.Stopwatch]::StartNew()
+                [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+                $stage = 'await-all-50-pixels'
+                Until "benchmark sample $sample all 50 badges" 2000 { Has-BenchmarkFrame }
+                $visible = $watch.Elapsed.TotalMilliseconds
+                $stage = 'verify-activation-no-output'
+                Assert-Cursor $start.X $start.Y
+                if ($sample -eq 1) { Save-Fixture 'benchmark-50-visible.png' }
+                $stage = 'dispatch-label'
+                $watch.Restart()
+                [SemanticOracle]::Key($form.Handle, 0x41, $nonce)
+                $stage = 'await-exact-move'
+                Until "benchmark sample $sample exact move" 1500 {
+                    $point = [SemanticOracle]::Cursor()
+                    $point.X -eq $reported.X -and $point.Y -eq $reported.Y
+                }
+                $move = $watch.Elapsed.TotalMilliseconds
+                $stage = 'verify-move-and-overlay'
+                Assert-Cursor $reported.X $reported.Y
+                if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) { throw 'Benchmark overlay did not hide' }
+                $samples += [pscustomobject]@{
+                    sample = $sample
+                    activation_to_visible_ms = [Math]::Round($visible, 3)
+                    selection_to_move_ms = [Math]::Round($move, 3)
+                }
+                $stage = 'passed'
+                Write-Host "Semantic benchmark sample $sample : visible=$visible ms move=$move ms"
+            } finally {
+                # This is after both timed sections, including on first failure.
+                # File/parse failures must not replace the real oracle result.
+                $trace = @{ coverage = 'unavailable'; generation = $lastGeneration }
+                try {
+                    $daemonRows = @(Read-SemanticDiscoverRows $daemonTrace)
+                    $providerRows = @(Read-SemanticDiscoverRows $providerTrace)
+                    $trace = Get-SemanticDiscoverTrace $daemonRows $providerRows $lastGeneration
+                    $lastGeneration = [uint64]$trace.generation
+                } catch { Write-Warning 'Semantic Discover trace unavailable; primary oracle unchanged' }
+                $attempts += [pscustomobject]@{
+                    sample = $sample
+                    oracle_stage = $stage
+                    activation_to_visible_ms = if ($null -ne $visible) { [Math]::Round($visible, 3) } else { $null }
+                    selection_to_move_ms = if ($null -ne $move) { [Math]::Round($move, 3) } else { $null }
+                    trace = $trace
+                }
             }
-            $move = $watch.Elapsed.TotalMilliseconds
-            Assert-Cursor $reported.X $reported.Y
-            if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) { throw 'Benchmark overlay did not hide' }
-            $samples += [pscustomobject]@{
-                sample = $sample
-                activation_to_visible_ms = [Math]::Round($visible, 3)
-                selection_to_move_ms = [Math]::Round($move, 3)
-            }
-            Write-Host "Semantic benchmark sample $sample : visible=$visible ms move=$move ms"
         }
         Save-Fixture 'benchmark-50-after-move.png'
     } finally {
+        Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
         $activationStats = Measure-Percentiles @($samples | ForEach-Object { $_.activation_to_visible_ms })
         @{
             runner = $env:RUNNER_OS
@@ -847,8 +2062,12 @@ try {
             selection_to_move = (Measure-Percentiles @($samples | ForEach-Object { $_.selection_to_move_ms }))
             meets_500ms_p95_goal = ($samples.Count -eq 20 -and $activationStats.p95_ms -lt 500)
             samples = $samples
-        } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $benchmarkPath
-        Get-Content -LiteralPath $benchmarkPath
+            discover_trace_version = 1
+            attempts = $attempts
+        } | ConvertTo-Json -Depth 9 | Set-Content -LiteralPath $benchmarkPath
+        # Full bounded details are in the uploaded artifact, not the console.
+        $lastAttempt = if ($attempts.Count -gt 0) { $attempts[-1] } else { $null }
+        Write-Host "Semantic benchmark completed $($samples.Count)/20; last stage=$($lastAttempt.oracle_stage); last trace=$($lastAttempt.trace.coverage)"
     }
 
     # Complete the bounded 1,024-event own-hook sample set with benign
@@ -1041,6 +2260,10 @@ try {
         Get-Content -LiteralPath $resourcePath
     }
 } catch {
+    if ($script:nativeFocus -and $script:nativeFocus.stage -ne 'typed-after-focus') {
+        try { Save-NativeFocusEvidence }
+        catch { Write-Warning 'Could not record independent fixture focus evidence' }
+    }
     @{
         error = $_.Exception.Message
         overlay_observed = $script:overlayObserved

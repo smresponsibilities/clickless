@@ -7,6 +7,14 @@ pub const MAX_PAYLOAD: usize = 256 * 1024;
 const MAGIC: u32 = u32::from_le_bytes(*b"CLAH");
 const VERSION: u16 = 2;
 
+/// Same-machine monotonic deadline for an action that mutates the foreground.
+/// Never authorize a stale request or an unbounded future request.
+pub fn action_tick_is_current(now: u64, deadline: u64) -> bool {
+    deadline
+        .checked_sub(now)
+        .is_some_and(|ms| (1..=500).contains(&ms))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u16)]
 pub enum Kind {
@@ -21,6 +29,9 @@ pub enum Kind {
     DiscoverScroll = 9,
     Scroll = 10,
     PrepareClick = 11,
+    Focus = 12,
+    SavedLabels = 13,
+    PreviewSavedLabels = 14,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +112,9 @@ impl Header {
             9 => Kind::DiscoverScroll,
             10 => Kind::Scroll,
             11 => Kind::PrepareClick,
+            12 => Kind::Focus,
+            13 => Kind::SavedLabels,
+            14 => Kind::PreviewSavedLabels,
             _ => return Err(FrameError::BadKind),
         };
         if bytes[8..12] != [0; 4] {
@@ -154,12 +168,23 @@ mod tests {
             Kind::DiscoverScroll,
             Kind::Scroll,
             Kind::PrepareClick,
+            Kind::Focus,
         ] {
             for size in [0, 1, MAX_PAYLOAD] {
                 let header = Header::new(kind, 2, 3, size).unwrap();
                 assert_eq!(Header::decode(&header.encode().unwrap()), Ok(header));
             }
         }
+    }
+
+    #[test]
+    fn native_action_tick_bounds_fail_closed() {
+        assert!(!action_tick_is_current(1000, 999));
+        assert!(!action_tick_is_current(1000, 1000));
+        assert!(action_tick_is_current(1000, 1001));
+        assert!(action_tick_is_current(1000, 1500));
+        assert!(!action_tick_is_current(1000, 1501));
+        assert!(!action_tick_is_current(1000, u64::MAX));
     }
 
     #[test]

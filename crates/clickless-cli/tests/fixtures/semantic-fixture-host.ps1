@@ -14,6 +14,17 @@ public sealed class SemanticFixtureHost : IDisposable {
     [DllImport("user32.dll", SetLastError=true)] private static extern bool GetClientRect(IntPtr hwnd, out RECT rect);
     [DllImport("user32.dll", SetLastError=true)] private static extern bool ClientToScreen(IntPtr hwnd, ref POINT point);
 
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern IntPtr GetKeyboardLayout(uint thread);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    private static extern IntPtr LoadKeyboardLayout(string language, uint flags);
+    [DllImport("user32.dll", SetLastError=true)]
+    private static extern IntPtr ActivateKeyboardLayout(IntPtr layout, uint flags);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    private static extern uint MapVirtualKeyEx(uint key, uint type, IntPtr layout);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    private static extern short VkKeyScanEx(char letter, IntPtr layout);
+
     private readonly Thread thread;
     private readonly ManualResetEventSlim ready = new ManualResetEventSlim(false);
     private Form form;
@@ -77,6 +88,49 @@ public sealed class SemanticFixtureHost : IDisposable {
     public int F12DownCount { get { return Volatile.Read(ref f12Down); } }
     public int F12UpCount { get { return Volatile.Read(ref f12Up); } }
     public void Activate() { OnUi(delegate { form.Activate(); }); }
+    public IntPtr KeyboardLayout {
+        get {
+            IntPtr current = IntPtr.Zero;
+            OnUi(delegate { current = GetKeyboardLayout(0); });
+            return current;
+        }
+    }
+
+    // This fixture is gated to an isolated GitHub Actions desktop; never
+    // load or activate a layout for any other window/process.
+    public IntPtr LoadFixtureLayout(string language) {
+        IntPtr layout = IntPtr.Zero;
+        OnUi(delegate {
+            if (GetForegroundWindow() != handle) throw new InvalidOperationException("Not fixture foreground");
+            layout = LoadKeyboardLayout(language, 0);
+            if (layout == IntPtr.Zero) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        });
+        return layout;
+    }
+    public void SetFixtureLayout(IntPtr layout) {
+        OnUi(delegate {
+            if (GetForegroundWindow() != handle) throw new InvalidOperationException("Not fixture foreground");
+            if (ActivateKeyboardLayout(layout, 0) == IntPtr.Zero || GetKeyboardLayout(0) != layout)
+                throw new InvalidOperationException("Fixture layout did not activate");
+        });
+    }
+    public static byte PlainFixtureLetter(char letter, IntPtr layout) {
+        short key = VkKeyScanEx(letter, layout);
+        if (key < 0x41 || key > 0x5a)
+            throw new InvalidOperationException("Fixture letter does not have an unmodified alphabetic virtual key");
+        return (byte)key;
+    }
+    public static bool HasDirectLabelKeys(IntPtr layout) {
+        foreach (char label in "asdfghjkl")
+            if (VkKeyScanEx(label, layout) != (short)Char.ToUpperInvariant(label)) return false;
+        return true;
+    }
+    public static int FixtureDeadKey(IntPtr layout) {
+        foreach (uint vk in new uint[] {0xba, 0xbb, 0xbc, 0xbd, 0xbe, 0xbf, 0xc0, 0xdb, 0xdc, 0xdd, 0xde, 0xdf, 0xe2})
+            if ((MapVirtualKeyEx(vk, 2, layout) & 0x80000000u) != 0) return (int)vk;
+        throw new InvalidOperationException("Fixture layout has no expected OEM dead key");
+    }
+
     public Size ClientSize {
         get {
             RECT rect;
@@ -107,6 +161,52 @@ public sealed class SemanticFixtureHost : IDisposable {
         });
         return result;
     }
+    public Field AddField(int x, int y, int width) {
+        Field result = null;
+        OnUi(delegate {
+            TextBox input = new TextBox();
+            input.AccessibleName = "Synthetic fixture field";
+            input.SetBounds(x, y, width, 24);
+            form.Controls.Add(input);
+            result = new Field(this, input);
+        });
+        return result;
+    }
+
+    public sealed class Field {
+        private readonly SemanticFixtureHost owner;
+        private readonly TextBox input;
+        private readonly Rectangle bounds;
+        private readonly IntPtr handle;
+        private int mouseDown, gotFocus;
+        internal Field(SemanticFixtureHost owner, TextBox input) {
+            this.owner = owner;
+            this.input = input;
+            this.bounds = input.Bounds;
+            handle = input.Handle;
+            input.GotFocus += delegate { Interlocked.Increment(ref gotFocus); };
+            input.MouseDown += delegate { Interlocked.Increment(ref mouseDown); };
+        }
+        public IntPtr Handle { get { return handle; } }
+        public int GotFocusCount { get { return Volatile.Read(ref gotFocus); } }
+        public int Left { get { return bounds.Left; } }
+        public int Top { get { return bounds.Top; } }
+        public int MouseDownCount { get { return Volatile.Read(ref mouseDown); } }
+        public bool Focused {
+            get {
+                bool focused = false;
+                owner.OnUi(delegate { focused = input.Focused; });
+                return focused;
+            }
+        }
+        public string Text {
+            get {
+                string text = null;
+                owner.OnUi(delegate { text = input.Text; });
+                return text;
+            }
+        }
+    }
     public void RemoveButton(Target target) {
         if (target.owner != this) throw new InvalidOperationException("Foreign fixture target");
         OnUi(delegate {
@@ -123,6 +223,11 @@ public sealed class SemanticFixtureHost : IDisposable {
         private int targetClicks;
         private int mouseDown;
         private int mouseUp;
+        private int rightDown, rightUp, middleDown, middleUp;
+        public int RightDownCount { get { return Volatile.Read(ref rightDown); } }
+        public int RightUpCount { get { return Volatile.Read(ref rightUp); } }
+        public int MiddleDownCount { get { return Volatile.Read(ref middleDown); } }
+        public int MiddleUpCount { get { return Volatile.Read(ref middleUp); } }
         public int ClickCount { get { return Volatile.Read(ref targetClicks); } }
         public int MouseDownCount { get { return Volatile.Read(ref mouseDown); } }
         public int MouseUpCount { get { return Volatile.Read(ref mouseUp); } }
@@ -134,9 +239,13 @@ public sealed class SemanticFixtureHost : IDisposable {
             button.Click += delegate { Interlocked.Increment(ref targetClicks); };
             button.MouseDown += delegate(object sender, MouseEventArgs args) {
                 if (args.Button == MouseButtons.Left) Interlocked.Increment(ref mouseDown);
+                else if (args.Button == MouseButtons.Right) Interlocked.Increment(ref rightDown);
+                else if (args.Button == MouseButtons.Middle) Interlocked.Increment(ref middleDown);
             };
             button.MouseUp += delegate(object sender, MouseEventArgs args) {
                 if (args.Button == MouseButtons.Left) Interlocked.Increment(ref mouseUp);
+                else if (args.Button == MouseButtons.Right) Interlocked.Increment(ref rightUp);
+                else if (args.Button == MouseButtons.Middle) Interlocked.Increment(ref middleUp);
             };
         }
         public IntPtr Handle { get { return handle; } }
@@ -144,7 +253,11 @@ public sealed class SemanticFixtureHost : IDisposable {
         public int Top { get { return bounds.Top; } }
         public int Width { get { return bounds.Width; } }
         public int Height { get { return bounds.Height; } }
+        public void FocusControl() {
+            owner.OnUi(delegate { if (!button.Focus()) throw new InvalidOperationException("Cannot focus the fixture decoy"); });
+        }
         public Point PointToScreen(Point point) { return ToScreen(handle, point); }
+        public void SetName(string title) { owner.OnUi(delegate { button.Text = title; }); }
         public void SetBounds(int x, int y, int width, int height) {
             owner.OnUi(delegate {
                 button.SetBounds(x, y, width, height);

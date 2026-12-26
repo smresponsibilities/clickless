@@ -67,7 +67,7 @@ Owner role: Input reviewer. 16 cases.
 | I-16 | Legacy modes | Grid/free before and after semantic | Unchanged existing behavior |
 
 ## P1 direct click
-Owner role: Windows input engineer. 16 cases.
+Owner role: Windows input engineer. 18 cases.
 
 | ID | Scenario | Procedure | Expected result |
 |---|---|---|---|
@@ -86,7 +86,9 @@ Owner role: Windows input engineer. 16 cases.
 | C-13 | Release failure | Partial then release fails | No duplicate click; unconfirmed release |
 | C-14 | Double prepare | Replay PrepareClick | Second refused |
 | C-15 | Unseen badge | Select occluded/unrendered label | No output |
-| C-16 | Right/middle/double | Future explicit variants | Exact independently measured event sequence |
+| C-16 | Right/middle | Arm with F4/F5, then select a visible native label | Exactly one matching down/up on the target, zero events on the decoy; double remains out of scope |
+| C-17 | Focus and type | Arm F10, choose a visible text-field hint | Native focus readback matches the exact field; no pointer movement, click or label leakage; next ordinary key reaches the field |
+| C-18 | Stale/unavailable focus | Refuse stale deadline, changed target, or unfocusable control | No fallback, refocus, click or typing. An already-dispatched provider operation cannot be recalled. |
 
 ## P1 name search
 Owner role: Text/privacy engineer. 18 cases.
@@ -101,7 +103,7 @@ Owner role: Text/privacy engineer. 18 cases.
 | S-06 | Text-bearing | Document/Edit/Combo | Excluded; no Value read |
 | S-07 | No query | Normal discovery | No name collection |
 | S-08 | Unicode NFC | Composed/decomposed accents | Specified equivalence |
-| S-09 | Devanagari | Combining marks | Grapheme-safe editing |
+| S-09 | Combining sequences | Move, insert or delete around a composed character | The caret and both delete directions stay on complete graphemes; unsafe input is still rejected |
 | S-10 | Japanese IME | Composition then commit | No premature submit |
 | S-11 | Dead key/AltGr | International layout | Correct text; no stuck keys |
 | S-12 | RTL/emoji | Arabic and emoji sequence | Legible UI; correct deletion |
@@ -133,11 +135,13 @@ Owner role: Provider/QA engineer. 19 cases.
 | D-14 | In-flight timeout | Provider accepts then stalls | Uncertain; never retry |
 | D-15 | Read-only fixture | Try Scroll on read-only worker | Rejected |
 | D-16 | Replay | Reuse consumed scroll token | Rejected |
-| D-17 | Continuous | Future sequence of explicit commands | Fresh permit each; bounded queue |
+| D-17 | Repeated commands in one Scroll session | Choose a region, wait for new painted labels, then choose again | One native step per selection; no held-key repeat, stale token, pointer output or after-Escape scroll |
 | D-18 | Reflow | Region changes after action | Reverify or cancel |
 | D-19 | Browser split pane | Edge actual DOM counters | Only selected pane scrolls |
 
 ## P2 alias persistence
+
+Windows packaged-app saved-label board: [scope, setup and remaining positive native controls](semantic-alias-draft.md).
 Owner role: Config engineer. 12 cases.
 
 | ID | Scenario | Procedure | Expected result |

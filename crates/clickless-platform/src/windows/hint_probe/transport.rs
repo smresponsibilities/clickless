@@ -4,36 +4,85 @@ mod failure;
 mod job;
 mod pipe;
 
+use clickless_core::hints::alias_book::{
+    AliasPreview, AliasPreviewReport, MAX_RULES, ResolvedLabels,
+};
+use clickless_core::hints::scroll::{ScrollDiscovery, ScrollReceipt};
+use clickless_core::hints::search::SearchAnswer;
 use clickless_core::hints::snapshot::{DiscoverySnapshot, SelectionToken};
 use clickless_core::hints::wire::payload::{
-    decode_snapshot, decode_token, encode_snapshot, encode_token,
+    SelectionSource, decode_scroll_discovery, decode_scroll_receipt, decode_search_answer,
+    decode_snapshot, decode_token, decode_verification, encode_scroll_discovery,
+    encode_scroll_receipt, encode_search_answer, encode_snapshot, encode_token,
+    encode_verification,
 };
 use clickless_core::hints::wire::{HEADER_LEN, Header, Kind};
 use std::time::{Duration, Instant};
 
 const DIAGNOSTIC_BUDGET: Duration = Duration::from_secs(5);
 
-// Rust 1.85-compatible fixed-size decoding; never suppress the Clippy lint.
-// Validate framing before allocation, then reject zero/duplicate identifiers.
-fn decode_search_ids(bytes: &[u8]) -> Result<Vec<u64>, String> {
-    if bytes.len() & 7 != 0 || bytes.len() / 8 > clickless_core::hints::MAX_TARGETS {
-        return Err("Invalid semantic search reply".into());
+// Fixed-width rows transfer only ephemeral IDs and user-defined ASCII
+// labels. Native package names, control paths and input files stay in worker.
+fn encode_saved_labels(labels: ResolvedLabels) -> Vec<u8> {
+    labels
+        .into_iter()
+        .flat_map(|(id, label)| {
+            let mut row = [0_u8; 12];
+            row[..8].copy_from_slice(&id.to_le_bytes());
+            row[8] = label.len() as u8;
+            row[9..9 + label.len()].copy_from_slice(label.as_bytes());
+            row
+        })
+        .collect()
+}
+
+fn decode_saved_labels(bytes: &[u8]) -> Result<ResolvedLabels, String> {
+    let count = bytes.len() / 12;
+    if count * 12 != bytes.len() || !(1..=MAX_RULES).contains(&count) {
+        return Err("Invalid saved label reply".into());
     }
+    let mut labels = Vec::with_capacity(count);
+    let mut seen = std::collections::HashSet::with_capacity(count);
     let mut remaining = bytes;
-    let mut ids = Vec::with_capacity(bytes.len() / 8);
-    let mut seen = std::collections::HashSet::with_capacity(bytes.len() / 8);
-    while let Some((chunk, rest)) = remaining.split_first_chunk::<8>() {
-        let id = u64::from_le_bytes(*chunk);
-        if id == 0 || !seen.insert(id) {
-            return Err("Invalid semantic search reply".into());
+    while let Some((row, rest)) = remaining.split_first_chunk::<12>() {
+        let id = u64::from_le_bytes(row[..8].try_into().unwrap());
+        let len = usize::from(row[8]);
+        if id == 0
+            || !seen.insert(id)
+            || !(1..=3).contains(&len)
+            || !row[9..9 + len].iter().all(|key| b"asdfghjkl".contains(key))
+            || row[9 + len..].iter().any(|&byte| byte != 0)
+        {
+            return Err("Invalid saved label reply".into());
         }
-        ids.push(id);
+        labels.push((
+            id,
+            std::str::from_utf8(&row[9..9 + len]).unwrap().to_owned(),
+        ));
         remaining = rest;
     }
-    if !remaining.is_empty() {
-        return Err("Invalid semantic search reply".into());
+    Ok(labels)
+}
+
+#[cfg(test)]
+mod saved_label_wire_tests {
+    use super::*;
+
+    #[test]
+    fn saved_labels_export_only_well_formed_ephemeral_ids_and_short_labels() {
+        let labels = vec![(7, "a".into()), (8, "ssd".into())];
+        let bytes = encode_saved_labels(labels.clone());
+        assert_eq!(bytes.len(), 24);
+        assert_eq!(decode_saved_labels(&bytes).unwrap(), labels);
+        assert!(decode_saved_labels(&[]).is_err());
+        assert!(decode_saved_labels(&bytes[..23]).is_err());
+        for (i, byte) in [(0, 0), (8, 0), (8, 4), (9, b'X'), (10, b'd'), (12, 7)] {
+            let mut bad = bytes.clone();
+            bad[i] = byte;
+            assert!(decode_saved_labels(&bad).is_err(), "byte {i}");
+        }
+        assert!(decode_saved_labels(&bytes.repeat(MAX_RULES)).is_err());
     }
-    Ok(ids)
 }
 
 fn deadline() -> Instant {
@@ -95,25 +144,60 @@ pub fn worker_entry() -> Option<Result<(), String>> {
                     Ok(Vec::new())
                 }
                 Kind::Discover | Kind::DiscoverScroll => (|| {
+                    let (generation, suffix) = payload
+                        .split_at_checked(8)
+                        .ok_or("Invalid discovery request")?;
+                    let generation = u64::from_le_bytes(generation.try_into().unwrap());
+                    if generation == 0 {
+                        return Err("Invalid discovery generation".into());
+                    }
+                    let previous = if suffix.is_empty() {
+                        None
+                    } else if request.kind == Kind::DiscoverScroll && suffix.len() == 8 {
+                        let previous = u64::from_le_bytes(suffix.try_into().unwrap());
+                        if previous == 0 || previous.checked_add(1) != Some(generation) {
+                            return Err("Invalid discovery generation".into());
+                        }
+                        Some(previous)
+                    } else {
+                        return Err("Invalid discovery request".into());
+                    };
+                    if provider.is_none() {
+                        provider = Some(open_provider(fixture)?);
+                    }
+                    let session = provider.as_mut().ok_or("Provider unavailable")?;
+                    if request.kind == Kind::DiscoverScroll {
+                        let reply = session.discover_scroll(request.epoch, generation, previous)?;
+                        encode_scroll_discovery(&reply)
+                            .map_err(|_| "Invalid scroll snapshot".into())
+                    } else {
+                        let (snapshot, _) = session.discover(request.epoch, generation)?;
+                        Ok(encode_snapshot(&snapshot))
+                    }
+                })(),
+                Kind::PreviewSavedLabels => (|| {
                     let generation = u64::from_le_bytes(
                         payload
                             .as_slice()
                             .try_into()
                             .map_err(|_| "Invalid discovery request")?,
                     );
-                    if generation == 0 {
-                        return Err("Invalid discovery generation".into());
-                    }
-                    if provider.is_none() {
-                        provider = Some(open_provider(fixture)?);
-                    }
                     let session = provider.as_mut().ok_or("Provider unavailable")?;
-                    let (snapshot, _) = if request.kind == Kind::DiscoverScroll {
-                        session.discover_scroll(request.epoch, generation)?
-                    } else {
-                        session.discover(request.epoch, generation)?
-                    };
-                    Ok(encode_snapshot(&snapshot))
+                    Ok(session
+                        .preview_saved_labels(request.epoch, generation)?
+                        .encode())
+                })(),
+                Kind::SavedLabels => (|| {
+                    let generation = u64::from_le_bytes(
+                        payload
+                            .as_slice()
+                            .try_into()
+                            .map_err(|_| "Invalid discovery request")?,
+                    );
+                    let provider = provider.as_mut().ok_or("Provider unavailable")?;
+                    Ok(encode_saved_labels(
+                        provider.open_saved_labels(request.epoch, generation)?,
+                    ))
                 })(),
                 Kind::Search => (|| {
                     let (generation, query) = payload
@@ -122,9 +206,9 @@ pub fn worker_entry() -> Option<Result<(), String>> {
                     let generation = u64::from_le_bytes(generation.try_into().unwrap());
                     let query =
                         std::str::from_utf8(query).map_err(|_| "Invalid semantic search")?;
-                    let session = provider.as_ref().ok_or("Provider unavailable")?;
-                    let ids = session.search(request.epoch, generation, query)?;
-                    Ok(ids.into_iter().flat_map(u64::to_le_bytes).collect())
+                    let session = provider.as_mut().ok_or("Provider unavailable")?;
+                    let answer = session.search(request.epoch, generation, query)?;
+                    encode_search_answer(answer).map_err(|_| "Invalid semantic search reply".into())
                 })(),
                 Kind::Scroll => (|| {
                     use clickless_core::hints::scroll::ScrollDirection;
@@ -139,20 +223,38 @@ pub fn worker_entry() -> Option<Result<(), String>> {
                         return Err("Stale worker epoch".into());
                     }
                     let session = provider.as_mut().ok_or("Provider unavailable")?;
-                    Ok(encode_token(session.scroll(token, direction, deadline)?))
+                    Ok(encode_scroll_receipt(
+                        session.scroll(token, direction, deadline)?,
+                    ))
+                })(),
+                Kind::Focus => (|| {
+                    let (tick, token_bytes) =
+                        payload.split_at_checked(8).ok_or("Invalid focus request")?;
+                    let deadline = u64::from_le_bytes(tick.try_into().unwrap());
+                    let (token, source) =
+                        decode_verification(token_bytes).map_err(|_| "Invalid focus token")?;
+                    if token.worker_epoch != request.epoch {
+                        return Err("Stale worker epoch".into());
+                    }
+                    let session = provider.as_mut().ok_or("Provider unavailable")?;
+                    Ok(encode_verification(
+                        session.focus(token, source, deadline)?,
+                        source,
+                    ))
                 })(),
                 Kind::Verify | Kind::PrepareClick => (|| {
-                    let token = decode_token(&payload).map_err(|_| "Invalid verification token")?;
+                    let (token, source) =
+                        decode_verification(&payload).map_err(|_| "Invalid verification token")?;
                     if token.worker_epoch != request.epoch {
                         return Err("Stale worker epoch".into());
                     }
                     let session = provider.as_mut().ok_or("Provider unavailable")?;
                     let verified = if request.kind == Kind::PrepareClick {
-                        session.prepare_click(token)?
+                        session.prepare_click(token, source)?
                     } else {
-                        session.verify(token)?
+                        session.verify(token, source)?
                     };
-                    Ok(encode_token(verified))
+                    Ok(encode_verification(verified, source))
                 })(),
                 _ => return Err("Unexpected worker message".into()),
             };
@@ -165,7 +267,7 @@ pub fn worker_entry() -> Option<Result<(), String>> {
                     // The wire payload stays a text-free allowlist code; record the
                     // full local reason here so CI evidence keeps the diagnostic.
                     crate::gui_error::log_event(&format!("worker request rejected: {reason}"));
-                    (Kind::Error, failure::encode(&reason).to_vec())
+                    (Kind::Error, failure::encode(&reason))
                 }
             };
             let reply = Header::new(kind, request.epoch, request.request, bytes.len())
@@ -354,19 +456,37 @@ impl Worker {
         generation: u64,
         until: Instant,
     ) -> Result<DiscoverySnapshot, String> {
+        Ok(self
+            .discover_scroll_board(generation, None, until)?
+            .snapshot)
+    }
+
+    pub(crate) fn discover_scroll_board(
+        &mut self,
+        generation: u64,
+        previous: Option<u64>,
+        until: Instant,
+    ) -> Result<ScrollDiscovery, String> {
         let epoch = self.epoch;
-        self.transact(
-            Kind::DiscoverScroll,
-            &generation.to_le_bytes(),
-            until,
-            |bytes| {
-                let snapshot = decode_snapshot(bytes).map_err(|_| "Invalid scroll snapshot")?;
-                if snapshot.worker_epoch() != epoch || snapshot.generation() != generation {
-                    return Err("Stale scroll discovery reply".into());
-                }
-                Ok(snapshot)
-            },
-        )
+        let mut payload = generation.to_le_bytes().to_vec();
+        if let Some(id) = previous {
+            if id == 0 || id.checked_add(1) != Some(generation) {
+                return Err("Invalid discovery generation".into());
+            }
+            payload.extend_from_slice(&id.to_le_bytes());
+        }
+        self.transact(Kind::DiscoverScroll, &payload, until, |bytes| {
+            let reply = decode_scroll_discovery(bytes).map_err(|_| "Invalid scroll snapshot")?;
+            if reply.snapshot.worker_epoch() != epoch
+                || reply.snapshot.generation() != generation
+                || reply
+                    .resume
+                    .is_some_and(|offer| Some(offer.previous_generation) != previous)
+            {
+                return Err("Stale scroll discovery reply".into());
+            }
+            Ok(reply)
+        })
     }
 
     pub fn scroll(
@@ -374,7 +494,7 @@ impl Worker {
         token: SelectionToken,
         direction: clickless_core::hints::scroll::ScrollDirection,
         until: Instant,
-    ) -> Result<SelectionToken, String> {
+    ) -> Result<ScrollReceipt, String> {
         use windows_sys::Win32::System::SystemInformation::GetTickCount64;
         let remaining = until
             .saturating_duration_since(Instant::now())
@@ -388,12 +508,67 @@ impl Worker {
         payload.extend_from_slice(&deadline.to_le_bytes());
         payload.extend_from_slice(&encode_token(token));
         self.transact(Kind::Scroll, &payload, until, |bytes| {
-            let receipt = decode_token(bytes).map_err(|_| "Invalid scroll receipt")?;
-            if receipt != token {
+            let receipt = decode_scroll_receipt(bytes).map_err(|_| "Invalid scroll receipt")?;
+            if receipt.token != token {
                 return Err("Stale scroll receipt".into());
             }
             Ok(receipt)
         })
+    }
+
+    pub fn focus(
+        &mut self,
+        token: SelectionToken,
+        source: SelectionSource,
+        until: Instant,
+    ) -> Result<SelectionToken, String> {
+        use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+        let remaining = until
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .min(500) as u64;
+        if remaining == 0 {
+            return Err("Semantic focus deadline expired".into());
+        }
+        let deadline = unsafe { GetTickCount64() }.saturating_add(remaining);
+        let mut payload = deadline.to_le_bytes().to_vec();
+        payload.extend_from_slice(&encode_verification(token, source));
+        self.transact(Kind::Focus, &payload, until, |bytes| {
+            let receipt = decode_verification(bytes).map_err(|_| "Invalid native focus receipt")?;
+            if receipt != (token, source) {
+                return Err("Stale native focus receipt".into());
+            }
+            Ok(receipt.0)
+        })
+    }
+
+    pub fn preview_saved_labels(
+        &mut self,
+        generation: u64,
+        until: Instant,
+    ) -> Result<AliasPreviewReport, String> {
+        self.transact(
+            Kind::PreviewSavedLabels,
+            &generation.to_le_bytes(),
+            until,
+            |bytes| {
+                AliasPreviewReport::decode(bytes)
+                    .ok_or_else(|| "Invalid saved label preview".into())
+            },
+        )
+    }
+
+    pub fn saved_labels(
+        &mut self,
+        generation: u64,
+        until: Instant,
+    ) -> Result<ResolvedLabels, String> {
+        self.transact(
+            Kind::SavedLabels,
+            &generation.to_le_bytes(),
+            until,
+            decode_saved_labels,
+        )
     }
 
     pub fn search(
@@ -401,7 +576,7 @@ impl Worker {
         generation: u64,
         query: &str,
         until: Instant,
-    ) -> Result<Vec<u64>, String> {
+    ) -> Result<SearchAnswer, String> {
         if generation == 0
             || query.trim().is_empty()
             || query.len() > clickless_core::hints::search::MAX_QUERY_BYTES
@@ -410,37 +585,43 @@ impl Worker {
         }
         let mut payload = generation.to_le_bytes().to_vec();
         payload.extend_from_slice(query.as_bytes());
-        self.transact(Kind::Search, &payload, until, decode_search_ids)
+        self.transact(Kind::Search, &payload, until, |bytes| {
+            decode_search_answer(bytes).map_err(|_| "Invalid semantic search reply".into())
+        })
     }
 
     pub fn prepare_click(
         &mut self,
         token: SelectionToken,
+        source: SelectionSource,
         until: Instant,
     ) -> Result<SelectionToken, String> {
-        self.verify_kind(Kind::PrepareClick, token, until)
+        self.verify_kind(Kind::PrepareClick, token, source, until)
     }
 
     pub fn verify(
         &mut self,
         token: SelectionToken,
+        source: SelectionSource,
         until: Instant,
     ) -> Result<SelectionToken, String> {
-        self.verify_kind(Kind::Verify, token, until)
+        self.verify_kind(Kind::Verify, token, source, until)
     }
 
     fn verify_kind(
         &mut self,
         kind: Kind,
         token: SelectionToken,
+        source: SelectionSource,
         until: Instant,
     ) -> Result<SelectionToken, String> {
-        self.transact(kind, &encode_token(token), until, |bytes| {
-            let observed = decode_token(bytes).map_err(|_| "Invalid verification payload")?;
-            if observed != token {
+        self.transact(kind, &encode_verification(token, source), until, |bytes| {
+            let observed =
+                decode_verification(bytes).map_err(|_| "Invalid verification payload")?;
+            if observed != (token, source) {
                 return Err("Stale verification reply".into());
             }
-            Ok(observed)
+            Ok(observed.0)
         })
     }
 
@@ -459,6 +640,38 @@ fn empty_reply(bytes: &[u8]) -> Result<(), String> {
         return Err("Unexpected nonempty worker reply".into());
     }
     Ok(())
+}
+
+/// Separate, read-only user command. Owns no hook, overlay or input adapter.
+pub fn preview_foreground_saved_labels(
+    executable: &std::path::Path,
+) -> Result<AliasPreviewReport, String> {
+    use clickless_core::hints::snapshot::{PointOrigin, SemanticRole};
+
+    super::verify_startup_dpi()?;
+    let watch = super::daemon_scope::DaemonWatch::start()?;
+    let scope = watch.capture()?;
+    let ready = Instant::now() + Duration::from_secs(2);
+    let mut worker = Worker::spawn(executable, 1, ready)?;
+    worker.prepare(ready)?;
+    watch.still_current(&scope)?;
+    let snapshot = worker.discover(1, Instant::now() + Duration::from_millis(500))?;
+    watch.correlate(&scope, &snapshot, 1, 1)?;
+    // Apply the same complete provider-point view as the runtime board, not
+    // the diagnostic probe's broader geometry-only snapshot.
+    let preview = if snapshot.truncated()
+        || snapshot.candidates().is_empty()
+        || snapshot.candidates().iter().any(|row| {
+            row.point_origin != PointOrigin::ProviderPoint || row.role == SemanticRole::Other
+        }) {
+        worker.cancel(Instant::now() + Duration::from_millis(500))?;
+        AliasPreviewReport::summary_only(AliasPreview::IncompleteDiscovery)
+    } else {
+        worker.preview_saved_labels(1, Instant::now() + Duration::from_millis(500))?
+    };
+    worker.shutdown(Instant::now() + Duration::from_secs(1))?;
+    watch.still_current(&scope)?;
+    Ok(preview)
 }
 
 /// Read-only packaged-binary smoke path; never starts a GUI or hooks.
@@ -565,34 +778,6 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn encoded_search_ids(ids: &[u64]) -> Vec<u8> {
-        ids.iter().flat_map(|id| id.to_le_bytes()).collect()
-    }
-
-    #[test]
-    fn search_reply_boundaries_and_bad_frames() {
-        assert_eq!(decode_search_ids(&[]).unwrap(), Vec::<u64>::new());
-        assert_eq!(
-            decode_search_ids(&encoded_search_ids(&[1])).unwrap(),
-            vec![1]
-        );
-        let full: Vec<u64> = (1..=clickless_core::hints::MAX_TARGETS as u64).collect();
-        assert_eq!(decode_search_ids(&encoded_search_ids(&full)).unwrap(), full);
-        let over: Vec<u64> = (1..=(clickless_core::hints::MAX_TARGETS + 1) as u64).collect();
-        assert!(decode_search_ids(&encoded_search_ids(&over)).is_err());
-        for tail in 1..8 {
-            let mut malformed = encoded_search_ids(&[7]);
-            malformed.extend(std::iter::repeat_n(0_u8, tail));
-            assert!(decode_search_ids(&malformed).is_err());
-        }
-        assert!(decode_search_ids(&encoded_search_ids(&[0])).is_err());
-        assert!(decode_search_ids(&encoded_search_ids(&[7, 7])).is_err());
-        assert_eq!(
-            decode_search_ids(&encoded_search_ids(&[u64::MAX])).unwrap(),
-            vec![u64::MAX]
-        );
-    }
 
     #[test]
     fn search_reply_rejects_stale_epoch_or_request() {

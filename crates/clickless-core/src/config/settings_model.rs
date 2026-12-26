@@ -90,7 +90,7 @@ pub fn semantic_activation_access(
 
 pub fn semantic_mode_guide(windows: bool, feature: bool) -> Option<&'static str> {
     (windows && feature).then_some(
-        "With hints visible: Enter arms Click; F7 searches by name; F6 scrolls; Esc closes.",
+        "Hints: Enter left, F4 right, F5 middle, F10 Focus. F6 scrolls; F7 searches; Esc closes.",
     )
 }
 
@@ -102,9 +102,9 @@ pub fn semantic_quick_start(
 ) -> Option<&'static [(&'static str, &'static str)]> {
     (windows && feature).then_some(&[
         ("1. Turn on hints", "Quit Clickless. In standalone Settings, choose F8 or F9, save, then restart. Off stays off."),
-        ("2. Find a control", "Press your chosen key. Type a visible label to move only, or press F7, type a name, then Enter. Plain letters match common accents."),
-        ("3. Correct or stop", "No matches? Edit with Backspace, or press F7 to clear. Enter on an empty search shows all labels. Esc closes without acting."),
-        ("4. Click or scroll", "When labels are visible, Enter arms Click. To scroll, press F6, choose a direction, then type the region label. F4/F5 scroll half a page in Scroll mode."),
+        ("2. Find a control", "Press your chosen key. Type a visible label to move only, or press F7, type a name, then Enter. Try “wor set” or “ws” for Workspace Settings. After searching, Tab or Up/Down highlights a visible match; Enter acts only on that highlight."),
+        ("3. Correct or stop", "Left/Right and Home/End move the caret. Backspace/Delete edit a character, F2 erases a word, and F7 clears. Enter on an empty search shows all labels. Esc closes without acting."),
+        ("4. Act on a label", "Enter arms left click, F4 right click, F5 middle click. F10 arms Focus: select a label, then type normally. For scroll, press F6, choose a direction, then type a region label. Wait for fresh labels before another step. F4/F5 choose half-pages."),
     ])
 }
 
@@ -360,7 +360,16 @@ mod tests {
         assert!(steps[0].1.contains("restart"));
         assert!(steps[1].1.contains("move only") && steps[1].1.contains("F7"));
         assert!(steps[2].1.contains("empty search") && steps[2].1.contains("Esc"));
-        assert!(steps[3].1.contains("arms Click") && steps[3].1.contains("region label"));
+        for detail in [
+            "Enter arms left click",
+            "F4 right click",
+            "F5 middle click",
+            "F10 arms Focus",
+            "region label",
+            "fresh labels",
+        ] {
+            assert!(steps[3].1.contains(detail), "{detail}");
+        }
     }
 
     #[test]
@@ -368,7 +377,7 @@ mod tests {
         assert_eq!(semantic_mode_guide(false, true), None);
         assert_eq!(semantic_mode_guide(true, false), None);
         let guide = semantic_mode_guide(true, true).unwrap();
-        for key in ["Enter", "F6", "F7", "Esc"] {
+        for key in ["Enter", "F6", "F7", "F10", "Esc"] {
             assert!(guide.contains(key));
         }
         assert!(

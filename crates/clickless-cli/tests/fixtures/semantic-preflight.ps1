@@ -27,6 +27,10 @@ foreach ($path in $paths) {
     }
     Write-Host "Parsed $($path.Name)"
 }
+. (Join-Path $PSScriptRoot 'semantic-discover-evidence.ps1')
+Test-SemanticDiscoverEvidence
+. (Join-Path $PSScriptRoot 'semantic-dpi-evidence.ps1')
+Test-SemanticDpiPlan
 . (Join-Path $PSScriptRoot 'semantic-window-evidence.ps1')
 # Exercise the exact screenshot receipt hash under the missing-cmdlet
 # condition, without needing a screenshot or GUI process.
@@ -43,6 +47,12 @@ try {
     Write-Host 'Screenshot evidence hash works without PowerShell module autoload'
 } finally { [IO.File]::Delete($knownFile) }
 . (Join-Path $PSScriptRoot 'semantic-oracle-win32.ps1')
+Test-SemanticPaintedBadgeDecoder
+. (Join-Path $PSScriptRoot 'semantic-scroll-receipt.ps1')
+Test-SemanticScrollReceipt
+. (Join-Path $PSScriptRoot 'semantic-alias-package.ps1')
+Test-AliasPackageManifest
+Test-SemanticAliasBadgeAnchorDecision
 . (Join-Path $PSScriptRoot 'semantic-fixture-host.ps1')
 # Compile the actual C# P/Invokes and validate the responsive wait with a
 # real WinForms timer, without showing a window or sending keyboard input.

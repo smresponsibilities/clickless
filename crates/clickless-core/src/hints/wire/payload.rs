@@ -1,12 +1,77 @@
-//! Fixed-width, text-free snapshot and selection payloads.
+//! Fixed-width, text-free snapshot, selection and search-answer payloads.
 //! Counts and exact lengths are validated before allocating vectors.
 use super::{FrameError, MAX_PAYLOAD};
 use crate::grid::Rect;
+use crate::hints::scroll::{ScrollBlock, ScrollDiscovery, ScrollReceipt, ScrollResume};
+use crate::hints::search::{MAX_TYPED_QUERY, SearchAnswer};
 use crate::hints::snapshot::{
     Candidate, CoordinateSpace, DiscoverySnapshot, MAX_MONITORS, Monitor, PointOrigin,
     SelectionToken, SemanticRole, WindowIdentity,
 };
 use crate::hints::{MAX_TARGETS, Target};
+use std::collections::HashSet;
+
+const SEARCH_SWAP_TAG: u8 = 0xf1;
+const SEARCH_SWAP_BYTES: usize = 10;
+
+/// Ordinary match replies stay byte-compatible: a sequence of u64 IDs.
+/// A separate fixed-width tagged answer contains only a swap offset and
+/// an ephemeral witness. Old ID-only decoders reject the unaligned frame.
+pub fn encode_search_answer(answer: SearchAnswer) -> Result<Vec<u8>, FrameError> {
+    match answer {
+        SearchAnswer::Matches(ids) => {
+            if ids.len() > MAX_TARGETS {
+                return Err(FrameError::Oversize);
+            }
+            let mut seen = HashSet::with_capacity(ids.len());
+            if ids.iter().any(|&id| id == 0 || !seen.insert(id)) {
+                return Err(FrameError::BadIdentity);
+            }
+            Ok(ids.into_iter().flat_map(u64::to_le_bytes).collect())
+        }
+        SearchAnswer::Swap { at, witness } => {
+            if usize::from(at) >= MAX_TYPED_QUERY - 1 || witness == 0 {
+                return Err(FrameError::BadIdentity);
+            }
+            let mut bytes = vec![SEARCH_SWAP_TAG, at];
+            bytes.extend_from_slice(&witness.to_le_bytes());
+            Ok(bytes)
+        }
+    }
+}
+
+pub fn decode_search_answer(bytes: &[u8]) -> Result<SearchAnswer, FrameError> {
+    if bytes.len() == SEARCH_SWAP_BYTES {
+        if bytes[0] != SEARCH_SWAP_TAG {
+            return Err(FrameError::BadFlags);
+        }
+        let at = bytes[1];
+        let witness = u64::from_le_bytes(bytes[2..].try_into().unwrap());
+        if usize::from(at) >= MAX_TYPED_QUERY - 1 || witness == 0 {
+            return Err(FrameError::BadIdentity);
+        }
+        return Ok(SearchAnswer::Swap { at, witness });
+    }
+    if bytes.len() & 7 != 0 {
+        return Err(FrameError::WrongLength);
+    }
+    let count = bytes.len() / 8;
+    if count > MAX_TARGETS {
+        return Err(FrameError::Oversize);
+    }
+    let mut seen = HashSet::with_capacity(count);
+    let mut ids = Vec::with_capacity(count);
+    let mut remaining = bytes;
+    while let Some((chunk, tail)) = remaining.split_first_chunk::<8>() {
+        let id = u64::from_le_bytes(*chunk);
+        if id == 0 || !seen.insert(id) {
+            return Err(FrameError::BadIdentity);
+        }
+        ids.push(id);
+        remaining = tail;
+    }
+    Ok(SearchAnswer::Matches(ids))
+}
 
 const WINDOW_BYTES: usize = 28;
 const MONITOR_BYTES: usize = 36;
@@ -202,6 +267,43 @@ pub fn decode_snapshot(payload: &[u8]) -> Result<DiscoverySnapshot, FrameError> 
     .map_err(|_| FrameError::BadIdentity)
 }
 
+/// Original read-only snapshots have no suffix. Only the scroll follow-up
+/// command may return the predecessor and target ID of a new visual offer.
+pub fn encode_scroll_discovery(reply: &ScrollDiscovery) -> Result<Vec<u8>, FrameError> {
+    let mut bytes = encode_snapshot(&reply.snapshot);
+    if let Some(resume) = reply.resume {
+        if resume.candidate(&reply.snapshot).is_none() {
+            return Err(FrameError::BadIdentity);
+        }
+        bytes.extend_from_slice(&resume.previous_generation.to_le_bytes());
+        bytes.extend_from_slice(&resume.target_id.to_le_bytes());
+    }
+    Ok(bytes)
+}
+
+pub fn decode_scroll_discovery(bytes: &[u8]) -> Result<ScrollDiscovery, FrameError> {
+    if let Ok(snapshot) = decode_snapshot(bytes) {
+        return Ok(ScrollDiscovery {
+            snapshot,
+            resume: None,
+        });
+    }
+    let base_len = bytes.len().checked_sub(16).ok_or(FrameError::WrongLength)?;
+    let (base, suffix) = bytes.split_at(base_len);
+    let snapshot = decode_snapshot(base)?;
+    let resume = ScrollResume {
+        previous_generation: u64::from_le_bytes(suffix[..8].try_into().unwrap()),
+        target_id: u64::from_le_bytes(suffix[8..].try_into().unwrap()),
+    };
+    if resume.candidate(&snapshot).is_none() {
+        return Err(FrameError::BadIdentity);
+    }
+    Ok(ScrollDiscovery {
+        snapshot,
+        resume: Some(resume),
+    })
+}
+
 pub fn encode_token(token: SelectionToken) -> Vec<u8> {
     let mut out = Vec::with_capacity(TOKEN_BYTES);
     out.extend_from_slice(&token.worker_epoch.to_le_bytes());
@@ -228,8 +330,102 @@ pub fn decode_token(payload: &[u8]) -> Result<SelectionToken, FrameError> {
     Ok(token)
 }
 
+/// A completed scroll uses the original exact token shape. A distinct,
+/// bounded suffix attests the worker reached no mutating provider call;
+/// old readers reject it rather than miscounting an action.
+pub fn encode_scroll_receipt(receipt: ScrollReceipt) -> Vec<u8> {
+    let mut bytes = encode_token(receipt.token);
+    if let Some(blocked) = receipt.blocked {
+        bytes.push(blocked as u8);
+    }
+    bytes
+}
+
+pub fn decode_scroll_receipt(bytes: &[u8]) -> Result<ScrollReceipt, FrameError> {
+    match bytes.split_at_checked(TOKEN_BYTES) {
+        Some((token, [])) => Ok(ScrollReceipt {
+            token: decode_token(token)?,
+            blocked: None,
+        }),
+        Some((token, [code])) => Ok(ScrollReceipt {
+            token: decode_token(token)?,
+            blocked: Some(ScrollBlock::decode(*code).ok_or(FrameError::BadFlags)?),
+        }),
+        _ => Err(FrameError::WrongLength),
+    }
+}
+
+/// Verification mode is part of the request and must echo in the receipt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionSource {
+    Labels,
+    Search,
+}
+
+pub fn encode_verification(token: SelectionToken, source: SelectionSource) -> Vec<u8> {
+    let mut payload = encode_token(token);
+    if source == SelectionSource::Search {
+        payload.push(1);
+    }
+    payload
+}
+
+pub fn decode_verification(
+    payload: &[u8],
+) -> Result<(SelectionToken, SelectionSource), FrameError> {
+    match payload.split_at_checked(TOKEN_BYTES) {
+        Some((token, [])) => Ok((decode_token(token)?, SelectionSource::Labels)),
+        Some((token, [1])) => Ok((decode_token(token)?, SelectionSource::Search)),
+        _ => Err(FrameError::WrongLength),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn search_wire_keeps_legacy_ids_and_strictly_separates_the_swap_offer() {
+        let encoded_ids = |ids: &[u64]| {
+            ids.iter()
+                .flat_map(|id| id.to_le_bytes())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(decode_search_answer(&[]), Ok(SearchAnswer::Matches(vec![])));
+        let full: Vec<_> = (1..=MAX_TARGETS as u64).collect();
+        assert_eq!(
+            decode_search_answer(&encoded_ids(&full)),
+            Ok(SearchAnswer::Matches(full))
+        );
+        assert!(decode_search_answer(&encoded_ids(&[1, 1])).is_err());
+        assert!(decode_search_answer(&[0; 8]).is_err());
+        assert!(
+            decode_search_answer(&encoded_ids(
+                &(1..=MAX_TARGETS as u64 + 1).collect::<Vec<_>>()
+            ))
+            .is_err()
+        );
+        for tail in 1..8 {
+            let mut bad = encoded_ids(&[7]);
+            bad.extend(std::iter::repeat_n(0, tail));
+            assert!(decode_search_answer(&bad).is_err());
+        }
+        let offer = encode_search_answer(SearchAnswer::Swap { at: 2, witness: 7 }).unwrap();
+        assert_eq!(offer.len(), 10);
+        assert_eq!(
+            decode_search_answer(&offer),
+            Ok(SearchAnswer::Swap { at: 2, witness: 7 })
+        );
+        let mut bad = offer.clone();
+        bad[0] ^= 1;
+        assert!(decode_search_answer(&bad).is_err());
+        let mut bad = offer.clone();
+        bad[1] = MAX_TYPED_QUERY as u8 - 1;
+        assert!(decode_search_answer(&bad).is_err());
+        let mut bad = offer.clone();
+        bad[2..].fill(0);
+        assert!(decode_search_answer(&bad).is_err());
+        assert!(encode_search_answer(SearchAnswer::Swap { at: 0, witness: 0 }).is_err());
+    }
+
     use super::*;
 
     fn snapshot(count: usize) -> DiscoverySnapshot {
@@ -278,6 +474,155 @@ mod tests {
         };
         assert_eq!(decode_token(&encode_token(token)).unwrap(), token);
         assert!(!bytes.windows(13).any(|part| part == b"FakeSecret#99"));
+    }
+
+    #[test]
+    fn scroll_discovery_only_accepts_a_new_matching_scroll_candidate() {
+        let sample = snapshot(1);
+        let fresh_scroll = |partial| {
+            DiscoverySnapshot::new(
+                sample.worker_epoch(),
+                5,
+                sample.window(),
+                sample.coordinate_space(),
+                sample.monitors().to_vec(),
+                vec![Candidate {
+                    target: Target {
+                        id: 41,
+                        bounds: Rect::new(0, 0, 32, 32),
+                    },
+                    point: (10, 10),
+                    point_origin: PointOrigin::InferredCenter,
+                    role: SemanticRole::Other,
+                    is_password: false,
+                }],
+            )
+            .unwrap()
+            .with_truncated(partial)
+        };
+        let resume = ScrollResume {
+            previous_generation: 4,
+            target_id: 41,
+        };
+        let old = encode_snapshot(&fresh_scroll(false));
+        assert!(decode_scroll_discovery(&old).unwrap().resume.is_none());
+        let wire = encode_scroll_discovery(&ScrollDiscovery {
+            snapshot: fresh_scroll(false),
+            resume: Some(resume),
+        })
+        .unwrap();
+        assert_eq!(wire.len(), old.len() + 16);
+        assert!(decode_snapshot(&wire).is_err());
+        let decoded = decode_scroll_discovery(&wire).unwrap();
+        assert_eq!(decoded.resume, Some(resume));
+        assert_eq!(decoded.snapshot, fresh_scroll(false));
+        assert!(
+            encode_scroll_discovery(&ScrollDiscovery {
+                snapshot: fresh_scroll(true),
+                resume: Some(resume),
+            })
+            .is_err()
+        );
+        for outcome in [
+            ScrollResume {
+                previous_generation: 0,
+                ..resume
+            },
+            ScrollResume {
+                previous_generation: 5,
+                ..resume
+            },
+            ScrollResume {
+                previous_generation: u64::MAX,
+                ..resume
+            },
+            ScrollResume {
+                target_id: 0,
+                ..resume
+            },
+            ScrollResume {
+                target_id: 42,
+                ..resume
+            },
+        ] {
+            let mut bytes = old.clone();
+            bytes.extend_from_slice(&outcome.previous_generation.to_le_bytes());
+            bytes.extend_from_slice(&outcome.target_id.to_le_bytes());
+            assert!(decode_scroll_discovery(&bytes).is_err());
+        }
+        for cut in old.len() + 1..wire.len() {
+            assert!(decode_scroll_discovery(&wire[..cut]).is_err());
+        }
+        let mut extra = wire;
+        extra.push(0xcb);
+        assert!(decode_scroll_discovery(&extra).is_err());
+    }
+
+    #[test]
+    fn blocked_scroll_receipts_are_strict_and_keep_legacy_completion_shape() {
+        let s = snapshot(1);
+        let token = SelectionToken {
+            worker_epoch: s.worker_epoch(),
+            generation: s.generation(),
+            window: s.window(),
+            candidate: s.candidates()[0],
+        };
+        let success = ScrollReceipt {
+            token,
+            blocked: None,
+        };
+        let legacy = encode_token(token);
+        assert_eq!(encode_scroll_receipt(success), legacy);
+        assert_eq!(decode_scroll_receipt(&legacy), Ok(success));
+        for code in 0..=u8::MAX {
+            let mut payload = legacy.clone();
+            payload.push(code);
+            match code {
+                1 | 2 => {
+                    let decoded = decode_scroll_receipt(&payload).unwrap();
+                    assert_eq!(decoded.token, token);
+                    assert_eq!(decoded.blocked.unwrap() as u8, code);
+                    assert!(decode_token(&payload).is_err());
+                    assert_eq!(encode_scroll_receipt(decoded), payload);
+                }
+                _ => assert!(decode_scroll_receipt(&payload).is_err()),
+            }
+            payload.push(0);
+            assert!(decode_scroll_receipt(&payload).is_err());
+        }
+    }
+
+    #[test]
+    fn verification_keeps_legacy_labels_and_rejects_malformed_search_tags() {
+        let s = snapshot(1);
+        let token = SelectionToken {
+            worker_epoch: s.worker_epoch(),
+            generation: s.generation(),
+            window: s.window(),
+            candidate: s.candidates()[0],
+        };
+        let labels = encode_verification(token, SelectionSource::Labels);
+        let search = encode_verification(token, SelectionSource::Search);
+        assert_eq!(labels, encode_token(token));
+        assert_eq!(
+            decode_verification(&labels),
+            Ok((token, SelectionSource::Labels))
+        );
+        assert_eq!(
+            decode_verification(&search),
+            Ok((token, SelectionSource::Search))
+        );
+        assert!(
+            decode_token(&search).is_err(),
+            "old decoder must not drop the source"
+        );
+        for tag in 0..=u8::MAX {
+            let mut marked = labels.clone();
+            marked.push(tag);
+            assert_eq!(decode_verification(&marked).is_ok(), tag == 1);
+            marked.push(0);
+            assert!(decode_verification(&marked).is_err());
+        }
     }
 
     #[test]
