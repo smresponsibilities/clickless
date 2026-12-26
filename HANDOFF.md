@@ -9,7 +9,7 @@ Red: no public release; historical prepublication source differs from draft rebu
 
 ## Semantic navigation / Homerow parity
 
-See [semantic engineering handoff](docs/semantic-engineering-handoff.md) and [semantic parity checkpoint](docs/semantic-parity-checkpoint.md) for the consolidated Homerow parity baseline integrated onto `main`, alongside BOM/CRLF config hardening, redacted TOML parse errors, and single-pass `ElementFromHandleBuildCache` root caching. Keep release gates intact.
+Start with the [compact certification roadmap](docs/semantic-parity-checkpoint.md) for the current main, draft and native evidence boundaries. The [engineering handoff](docs/semantic-engineering-handoff.md) is historical, not an instruction to open another parity branch. Keep release gates intact.
 
 ## Ticket 028 follow-up: unreadable default profiles
 

@@ -13,6 +13,9 @@ New-Item -ItemType Directory -Path $directory, $Evidence -Force | Out-Null
 $fixture = $null
 $daemon = $null
 $hwnd = [IntPtr]::Zero
+$log = $null
+$script:latestStage = 'start'
+$script:starterOverlayObserved = $false
 $savedCursor = [SemanticOracle]::Cursor()
 $nonce = [uint32](Get-Random -Minimum 1000000 -Maximum 2000000000)
 $savedEnv = @{}
@@ -20,6 +23,7 @@ foreach ($name in @('CLICKLESS_SEMANTIC_HOTKEY','CLICKLESS_SEMANTIC_TEST_INPUT',
     $savedEnv[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
 }
 function Wait-For([string]$description, [int]$milliseconds, [scriptblock]$test) {
+    $script:latestStage = $description
     $watch = [Diagnostics.Stopwatch]::StartNew()
     do {
         if (& $test) { return }
@@ -51,9 +55,10 @@ function Send-Key([byte]$vk) {
 function Overlay-Visible {
     [SemanticOracle]::VisibleOverlay('Clickless semantic overlay', [uint32]$daemon.Id)
 }
-function Badge-Painted([int]$x, [int]$y, [int[]]$rows, [string]$screenshot = '') {
+function Badge-Painted([int]$x, [int]$y, [string]$screenshot = '', [switch]$Starter) {
     Assert-Foreground
     if (-not (Overlay-Visible)) { return $false }
+    if ($Starter) { $script:starterOverlayObserved = $true }
     $bitmap = New-Object Drawing.Bitmap(64, 36)
     $graphics = [Drawing.Graphics]::FromImage($bitmap)
     try {
@@ -61,15 +66,8 @@ function Badge-Painted([int]$x, [int]$y, [int[]]$rows, [string]$screenshot = '')
         try { [SemanticOracle]::Capture($dc, $x, $y, 64, 36) }
         finally { $graphics.ReleaseHdc($dc) }
         Assert-Foreground
-        for ($row=0; $row -lt 7; $row++) {
-            for ($col=0; $col -lt 5; $col++) {
-                $pixel = $bitmap.GetPixel(26 + 3*$col, 9 + 3*$row)
-                $lit = $pixel.R -gt 220 -and $pixel.G -gt 220 -and $pixel.B -gt 220
-                $dark = $pixel.R -lt 65 -and $pixel.G -lt 65 -and $pixel.B -lt 65
-                $expected = ($rows[$row] -band (1 -shl (4 - $col))) -ne 0
-                if (($expected -and -not $lit) -or (-not $expected -and -not $dark)) { return $false }
-            }
-        }
+        $label = Read-SemanticPaintedBadge $bitmap 0 0
+        if (-not $label) { return $false }
         if ($screenshot.Length -gt 0) {
             $bitmap.Save((Join-Path $Evidence $screenshot), [Drawing.Imaging.ImageFormat]::Png)
         }
@@ -159,13 +157,14 @@ try {
     Wait-For 'authenticated daemon worker prepared' 10000 { Has-Marker 'semantic fixture: worker prepared' }
     Send-Key 0x77
     Wait-For 'starter badge from real Move hints' 2000 {
-        Badge-Painted $starter[0] $starter[1] @(0,14,1,15,17,15,0)
+        # WPF scrollbars expose their own buttons; the starter's visible
+        # label need not be a. The starter is never selected.
+        Badge-Painted $starter[0] $starter[1] -Starter
     }
     Send-Key 0x75
-    $d = @(1,1,13,19,17,15,0)
     Wait-For 'first directly visible inner scroll badge' 2000 {
         (Has-Marker 'semantic fixture: new scroll labels presented step=0') -and
-            (Badge-Painted $before[0] $before[1] $d)
+            (Badge-Painted $before[0] $before[1])
     }
     Focus-InnerByTab
     Send-Key 0x0d
@@ -192,7 +191,7 @@ try {
         Send-Key 0x0d
         $reason = "semantic fixture: scroll blocked before dispatch: $($blocked.Reason)"
         Wait-For "no-dispatch receipt with fresh unarmed badges: $($blocked.Reason)" 2000 {
-            (Has-Marker $reason) -and (Badge-Painted $before[0] $before[1] $d) -and -not (Inner-Focused)
+            (Has-Marker $reason) -and (Badge-Painted $before[0] $before[1]) -and -not (Inner-Focused)
         }
         Assert-Offsets 0
         Send-Key 0x0d
@@ -209,7 +208,7 @@ try {
         $now = @(Read-Numbers 'scroll-oracle' 8)
         $now.Count -eq 8 -and $now[4] -gt 0 -and
             (Has-Marker 'semantic fixture: new scroll labels presented step=1') -and
-            ((Inner-Focused 'scroll-chain-step1.png') -or (Badge-Painted $before[0] $before[1] $d 'scroll-chain-step1.png'))
+            ((Inner-Focused 'scroll-chain-step1.png') -or (Badge-Painted $before[0] $before[1] 'scroll-chain-step1.png'))
     }
     $first = @(Read-Numbers 'scroll-oracle' 8)
     Start-Sleep -Milliseconds 250
@@ -235,7 +234,7 @@ try {
         $now = @(Read-Numbers 'scroll-oracle' 8)
         $now.Count -eq 8 -and $now[4] -gt $first[4] -and
             (Has-Marker 'semantic fixture: new scroll labels presented step=2') -and
-            ((Inner-Focused 'scroll-chain-step2.png') -or (Badge-Painted $before[0] $before[1] $d 'scroll-chain-step2.png'))
+            ((Inner-Focused 'scroll-chain-step2.png') -or (Badge-Painted $before[0] $before[1] 'scroll-chain-step2.png'))
     }
     $second = @(Read-Numbers 'scroll-oracle' 8)
     if ([Math]::Abs(2 * ($second[4] - $first[4]) - $before[7]) -gt 3) {
@@ -263,8 +262,19 @@ try {
         two_separate_enters_verified_on_fresh_painted_inner_badges = $true
         escape_closed_chain = $true
         unchanged_cursor_and_zero_clicks = $true
+        starter_opaque_badge_observed = $script:starterOverlayObserved
     } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'scroll-chain-result.json')
+} catch {
+    @{
+        stop_stage = $script:latestStage
+        starter_overlay_observed = $script:starterOverlayObserved
+        foreground_matches_fixture = ($hwnd -ne [IntPtr]::Zero -and [SemanticOracle]::GetForegroundWindow() -eq $hwnd)
+    } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'scroll-chain-failure.json')
+    throw
 } finally {
+    if ($log -and (Test-Path -LiteralPath $log)) {
+        Copy-Item -LiteralPath $log -Destination (Join-Path $Evidence 'scroll-chain-daemon.log') -ErrorAction SilentlyContinue
+    }
     [IO.File]::WriteAllText((Join-Path $directory 'stop'), 'stop')
     foreach ($process in @($daemon, $fixture)) {
         if ($process) {

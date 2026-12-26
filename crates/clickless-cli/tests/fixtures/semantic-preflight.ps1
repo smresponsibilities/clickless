@@ -47,6 +47,7 @@ try {
     Write-Host 'Screenshot evidence hash works without PowerShell module autoload'
 } finally { [IO.File]::Delete($knownFile) }
 . (Join-Path $PSScriptRoot 'semantic-oracle-win32.ps1')
+Test-SemanticPaintedBadgeDecoder
 . (Join-Path $PSScriptRoot 'semantic-fixture-host.ps1')
 # Compile the actual C# P/Invokes and validate the responsive wait with a
 # real WinForms timer, without showing a window or sending keyboard input.

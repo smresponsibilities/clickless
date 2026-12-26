@@ -207,6 +207,69 @@ public static class SemanticOracle {
         if (!GetCursorPos(out p)) throw new InvalidOperationException("GetCursorPos failed");
         return p;
     }
+    // Independent binary pixel oracle for already painted 64 x 36 badges.
+    // Letters and glyph rows are fixtures, not read from Clickless, IPC,
+    // target IDs, clipboard or provider attributes.
+    private const string BadgeAlphabet = "asdfghjkl";
+    private static readonly int[,] BadgeGlyphs = new int[,] {
+        {0,14,1,15,17,15,0}, {0,15,16,14,1,30,0}, {1,1,13,19,17,15,0},
+        {6,9,8,28,8,8,0}, {0,15,17,15,1,17,14}, {16,16,22,25,17,17,0},
+        {2,0,6,2,2,18,12}, {16,16,18,20,24,20,18}, {12,4,4,4,4,4,0}
+    };
+    public static string DecodeBadgeLabel(byte[] ink) {
+        // Ink values: 0 dark, 1 bright, 2 ambiguous. Interior only;
+        // border pixels never participate in glyph identification.
+        if (ink == null || ink.Length != 60 * 24) return null;
+        int totalWhite = 0;
+        foreach (byte pixel in ink) {
+            if (pixel > 2) return null;
+            if (pixel == 1) totalWhite++;
+        }
+        // The inset color border may be neither bright nor dark. It
+        // cannot satisfy any glyph pixel, but outside the glyph it is
+        // decoration, not a second label.
+        string decoded = null;
+        for (int count = 1; count <= 3; count++) {
+            int x0 = 32 - ((6 * count - 1) * 3) / 2 - 2;
+            int white = 0;
+            char[] chars = new char[count];
+            bool valid = true;
+            for (int i = 0; i < count && valid; i++) {
+                int found = -1;
+                for (int candidate = 0; candidate < BadgeAlphabet.Length; candidate++) {
+                    bool match = true;
+                    int candidateWhite = 0;
+                    for (int row = 0; row < 7 && match; row++) {
+                        for (int col = 0; col < 5 && match; col++) {
+                            bool lit = ((BadgeGlyphs[candidate,row] >> (4-col)) & 1) != 0;
+                            for (int dy = 0; dy < 3 && match; dy++) {
+                                for (int dx = 0; dx < 3; dx++) {
+                                    int x = x0 + 18 * i + 3 * col + dx;
+                                    int y = 1 + 3 * row + dy; // Fixture area begins at physical y=7.
+                                    if (ink[y * 60 + x] != (lit ? 1 : 0)) { match = false; break; }
+                                    if (lit) candidateWhite++;
+                                }
+                            }
+                        }
+                    }
+                    if (match) {
+                        if (found != -1) return null;
+                        found = candidate;
+                        white += candidateWhite;
+                    }
+                }
+                if (found < 0) valid = false;
+                else chars[i] = BadgeAlphabet[found];
+            }
+            // A partial glyph, foreign bright pixel, different stride or
+            // touching label is not credible even if a substring matches.
+            if (valid && white == totalWhite) {
+                if (decoded != null) return null;
+                decoded = new string(chars);
+            }
+        }
+        return decoded;
+    }
     public static bool VisibleOverlay(string title, uint expectedPid) {
         return FindOwnedWindow(title, expectedPid, true) != IntPtr.Zero;
     }
@@ -219,3 +282,64 @@ public static class SemanticOracle {
     }
 }
 '@
+
+# Read only a known fixture control's badge rectangle, not an arbitrary
+# matching letter somewhere else on the overlay.
+function Read-SemanticPaintedBadge($bitmap, [int]$left, [int]$top) {
+    if ($left -lt 0 -or $top -lt 0 -or $left + 64 -gt $bitmap.Width -or $top + 36 -gt $bitmap.Height) { return }
+    $panel = $bitmap.GetPixel($left + 3, $top + 3)
+    if ([Math]::Abs([int]$panel.R - 24) -gt 3 -or [Math]::Abs([int]$panel.G - 28) -gt 3 -or
+        [Math]::Abs([int]$panel.B - 38) -gt 3) { return }
+    $area = New-Object byte[] (60 * 24)
+    for ($y = 0; $y -lt 24; $y++) {
+        for ($x = 0; $x -lt 60; $x++) {
+            $p = $bitmap.GetPixel($left + 2 + $x, $top + 7 + $y)
+            $area[$y * 60 + $x] = if ($p.R -gt 220 -and $p.G -gt 220 -and $p.B -gt 220) { 1 }
+                elseif ($p.R -lt 65 -and $p.G -lt 65 -and $p.B -lt 65) { 0 } else { 2 }
+        }
+    }
+    return [SemanticOracle]::DecodeBadgeLabel($area)
+}
+
+# Synthetic preflight controls; does not call a Windows API. The live
+# interaction still needs an owned foreground target and actual pixels.
+function Test-SemanticPaintedBadgeDecoder {
+    $singleRows = @(0,15,16,14,1,30,0) # s, observed in the failed focus fixture.
+    $aRows = @(0,14,1,15,17,15,0)
+    $dRows = @(1,1,13,19,17,15,0)
+    function New-TestBadgeMask([string]$label) {
+        $ink = New-Object byte[] (60 * 24)
+        $xStart = 30 - [int][Math]::Floor(((6 * $label.Length - 1) * 3) / 2)
+        for ($i = 0; $i -lt $label.Length; $i++) {
+            $rows = switch ($label[$i]) { 'a' { $aRows }; 'd' { $dRows }; 's' { $singleRows }; default { throw 'Unexpected synthetic badge glyph' } }
+            for ($y = 0; $y -lt 21; $y++) {
+                for ($x = 0; $x -lt 15; $x++) {
+                    $row = [int][Math]::Floor($y / 3)
+                    $col = [int][Math]::Floor($x / 3)
+                    $ink[($y + 1) * 60 + $xStart + 18*$i + $x] = [byte](($rows[$row] -shr (4 - $col)) -band 1)
+                }
+            }
+        }
+        return ,$ink
+    }
+    foreach ($inputCode in @('s','ds','ads')) {
+        if ([SemanticOracle]::DecodeBadgeLabel((New-TestBadgeMask $inputCode)) -cne $inputCode) {
+            throw "Exact painted badge replay failed: $inputCode"
+        }
+    }
+    $withNoise = New-TestBadgeMask 's'
+    $withNoise[60] = 1
+    $ambiguous = New-TestBadgeMask 's'
+    $ambiguous[60 + 23] = 2 # Inside the exact one-letter glyph, not on the decorative border.
+    foreach ($invalid in @(
+        @{ Pixels = (New-Object byte[] (60 * 24)); Reason = 'empty' },
+        @{ Pixels = (New-Object byte[] 9); Reason = 'short' },
+        @{ Pixels = $withNoise; Reason = 'foreign bright pixel' },
+        @{ Pixels = $ambiguous; Reason = 'ambiguous color' }
+    )) {
+        if ([SemanticOracle]::DecodeBadgeLabel($invalid.Pixels)) {
+            throw "A non-credible badge was decoded: $($invalid.Reason)"
+        }
+    }
+    Write-Host 'Semantic badge pixel preflight passed (three real shapes, four negative controls)'
+}

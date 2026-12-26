@@ -1025,23 +1025,16 @@ label = "g"
         }
         $image = Capture-Fixture
         try {
-            if (-not (Test-BadgePanel $image $field)) { throw 'Focus fixture has no visible field badge' }
-            # The field is third in spatial order. Verify the actual visible
-            # rendered 'd' rather than inferring from the worker's candidate IDs.
-            $rows = @(1, 1, 13, 19, 17, 15, 0)
-            for ($row = 0; $row -lt 7; $row++) {
-                for ($col = 0; $col -lt 5; $col++) {
-                    $pixel = $image.GetPixel($field.Left + 26 + 3 * $col, $field.Top + 9 + 3 * $row)
-                    $lit = $pixel.R -gt 220 -and $pixel.G -gt 220 -and $pixel.B -gt 220
-                    $dark = $pixel.R -lt 65 -and $pixel.G -lt 65 -and $pixel.B -lt 65
-                    $expected = ($rows[$row] -band (1 -shl (4 - $col))) -ne 0
-                    if (($expected -and -not $lit) -or (-not $expected -and -not $dark)) {
-                        throw 'Focus fixture badge is not the visible field label d'
-                    }
-                }
-            }
+            # Decode the real composited field badge before synthesizing its
+            # key sequence. The ergonomic allocator sorts a,d,s for three
+            # targets, so an assumed third home-row letter was wrong.
+            $fieldLabel = Read-SemanticPaintedBadge $image $field.Left $field.Top
+            if (-not $fieldLabel) { throw 'No exact visible field badge on the armed Focus frame' }
         } finally { $image.Dispose() }
-        [SemanticOracle]::Key($form.Handle, 0x44, $nonce)
+        foreach ($letter in $fieldLabel.ToUpperInvariant().ToCharArray()) {
+            Assert-Foreground
+            [SemanticOracle]::Key($form.Handle, [byte]$letter, $nonce)
+        }
         Until 'exact keyboard focus confirmed and session closed' 2000 {
             $field.Focused -and
                 -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id) -and
