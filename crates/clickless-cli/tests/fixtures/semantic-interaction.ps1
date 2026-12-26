@@ -1847,6 +1847,42 @@ label = "g"
             $paint = Get-RankedSearchPaint $paging
             (($paint.visible -join ',') -eq ($lastPage -join ',')) -and $paint.focused -eq -1
         }
+        # Occupied result view: use a real key and actual composited pixels,
+        # not the internal rank array, to attest one-result inspection.
+        $densityTimer = [Diagnostics.Stopwatch]::StartNew()
+        $keys = 0
+        [SemanticOracle]::Key($form.Handle, 0x09, $nonce); $keys++
+        Until 'last page edge is physically highlighted before inspection' 1500 {
+            $paint = Get-RankedSearchPaint $paging
+            $paint.visible.Count -eq 2 -and $paint.focused -eq $lastPage[0]
+        }
+        [SemanticOracle]::Key($form.Handle, 0x72, $nonce); $keys++
+        Until 'F3 paints only the same ranked result and clears its old highlight' 1500 {
+            $paint = Get-RankedSearchPaint $paging
+            $paint.visible.Count -eq 1 -and $paint.visible[0] -eq $lastPage[0] -and $paint.focused -eq -1
+        }
+        Save-Fixture 'parity-ranked-inspect-one.png'
+        [SemanticOracle]::Key($form.Handle, 0x22, $nonce); $keys++
+        Until 'PageDown paints the other result on its own without choosing it' 1500 {
+            $paint = Get-RankedSearchPaint $paging
+            $paint.visible.Count -eq 1 -and $paint.visible[0] -eq $lastPage[1] -and $paint.focused -eq -1
+        }
+        [SemanticOracle]::Key($form.Handle, 0x09, $nonce); $keys++
+        Until 'Tab highlights only the one freshly painted result' 1500 {
+            $paint = Get-RankedSearchPaint $paging
+            $paint.visible.Count -eq 1 -and $paint.visible[0] -eq $lastPage[1] -and $paint.focused -eq $lastPage[1]
+        }
+        [SemanticOracle]::ShiftTab($form.Handle, $nonce); $keys++
+        Until 'reverse Tab traverses the previous one-result view after paint' 1500 {
+            $paint = Get-RankedSearchPaint $paging
+            $paint.visible.Count -eq 1 -and $paint.visible[0] -eq $lastPage[0] -and $paint.focused -eq $lastPage[0]
+        }
+        [SemanticOracle]::Key($form.Handle, 0x72, $nonce); $keys++
+        Until 'F3 restores the original last page but not its old highlight' 1500 {
+            $paint = Get-RankedSearchPaint $paging
+            (($paint.visible -join ',') -eq ($lastPage -join ',')) -and $paint.focused -eq -1
+        }
+        $densityTimer.Stop()
         $beforePagedAction = [SemanticOracle]::Cursor()
         if ($beforePagedAction.X -ne $pageStartPoint.X -or $beforePagedAction.Y -ne $pageStartPoint.Y -or
             $form.ClickCount -ne $pageStartClicks) {
@@ -1904,6 +1940,10 @@ label = "g"
             page_jump_cleared_previous_focus = $true
             navigation_no_pointer_or_click = $true
             final_enter_verified_pointer_only = $true
+            inspection_one_result_no_inherited_focus = $true
+            inspection_reverse_browsing_then_restore_no_output = $true
+            inspection_workflow_keystrokes = $keys
+            inspection_workflow_elapsed_ms = [Math]::Round($densityTimer.Elapsed.TotalMilliseconds, 3)
         } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'ranked-page-navigation-result.json')
         @{
             focus_armed_without_output = $true

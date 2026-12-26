@@ -1317,6 +1317,51 @@ mod tests {
     }
 
     #[test]
+    fn isolated_rank_paints_a_badge_that_was_unreachable_in_the_crowd() {
+        use crate::hints::search::{PageTurn, SearchPage};
+        let monitor = Rect::new(0, 0, 1280, 720);
+        let ranked: Vec<_> = (1..=14).collect();
+        let mut hints = HintSession::new(
+            1,
+            ranked
+                .iter()
+                .map(|&id| Target {
+                    id,
+                    bounds: Rect::new(500, 300, 20, 20),
+                })
+                .collect(),
+        )
+        .unwrap();
+        let page = SearchPage::default();
+        assert!(hints.filter(page.visible(&ranked).unwrap()));
+        let crowded =
+            semantic_frame_with_status(hints.visible(), &[monitor], false, Some("move / f3 one"))
+                .unwrap();
+        let hidden = page
+            .visible(&ranked)
+            .unwrap()
+            .iter()
+            .copied()
+            .find(|&id| !crowded.directly_visible(id))
+            .expect("test has nonactionable overflow");
+        let mut single = page.toggle_density(&ranked, None).unwrap();
+        while single.visible(&ranked).unwrap() != [hidden] {
+            let next = single.turn(ranked.len(), PageTurn::Next).unwrap();
+            assert_ne!(next, single);
+            single = next;
+        }
+        assert!(hints.filter(single.visible(&ranked).unwrap()));
+        let mut isolated =
+            semantic_frame_with_status(hints.visible(), &[monitor], false, Some("move / f3 all"))
+                .unwrap();
+        assert!(isolated.directly_visible(hidden));
+        assert_eq!(isolated.focused_target(), None);
+        assert_eq!(isolated.step_ranked(&ranked, false), Some(hidden));
+        assert!(isolated.focus(hidden));
+        assert_eq!(isolated.focused_target(), Some(hidden));
+    }
+
+    #[test]
     fn ranked_focus_wraps_with_exact_badge_pixels_and_skips_overflow() {
         let monitor = Rect::new(0, 0, 1280, 720);
         let session = HintSession::new(

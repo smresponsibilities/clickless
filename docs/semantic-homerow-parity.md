@@ -78,6 +78,8 @@ After searching, **Tab** or **Down** highlights the next directly visible result
 
 The keyboard path uses the same focus/scope stamp, independently visible badge, hide acknowledgment, exact provider point, HWND/UIA ownership, and post-hover click checks as label entry. The native parity harness tests focus pixels and zero output while browsing, then one balanced click on the independently verified WinForms control. No changes to the discovery deadline or eager provider-point admission. The existing discovery benchmark's 50 live point calls cannot be hidden by admitting unproved bounding-box centers as action-ready badges.
 
+**F3** changes a ranked result board to one result at a time when badges crowd each other. It starts at the highlighted result or the current page's first result, but clears the highlight and resets to Move. Browse with Page Up/Down or Tab/Shift+Tab, then explicitly confirm a directly painted badge. **F3** again shows the full page containing the current rank. Inside the search editor, F3 still opens code-point entry. This does not authorize a click from an overflow list or carry an armed action into the new view.
+
 ### Choose the mouse button without leaving hints
 
 In a Windows hint session, **Enter** without a focused result arms a left (primary) click, **F4** arms right (secondary) click, and **F5** arms middle click. The banner names the armed action. Press the same mode key again to return to Move, or select a different mode. Then type a visible label or, in search results, highlight a match and press Enter. Arming never outputs input; every new session still starts in Move. In F6 Scroll mode, F4/F5 retain their half-page meanings.

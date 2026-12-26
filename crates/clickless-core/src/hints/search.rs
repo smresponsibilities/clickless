@@ -2,6 +2,7 @@
 //! wire extension, or input dispatch. Callers must establish permission and
 //! protection status before reading names from a provider.
 use super::MAX_TARGETS;
+use super::action::SemanticAction;
 use super::snapshot::{Candidate, DiscoverySnapshot};
 use std::collections::{HashMap, HashSet, VecDeque};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
@@ -26,7 +27,10 @@ pub enum PageTurn {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SearchPage(usize);
+pub struct SearchPage {
+    index: usize,
+    single: bool,
+}
 
 /// Navigation either highlights a currently painted target or requests a
 /// new page. A page request includes no target or activation authority.
@@ -37,18 +41,70 @@ pub enum SearchStep {
 }
 
 impl SearchPage {
+    pub fn is_single(self) -> bool {
+        self.single
+    }
+
+    pub fn caption(
+        self,
+        count: usize,
+        action: SemanticAction,
+        focused: bool,
+        partial: bool,
+    ) -> Option<String> {
+        let (page, pages) = self.position(count)?;
+        (count > 1).then(|| {
+            format!(
+                "{} {page}/{pages} / {}{} / f3 {}{}",
+                action.label(),
+                if pages > 1 { "pg " } else { "" },
+                if focused { "enter" } else { "tab" },
+                if self.single { "all" } else { "one" },
+                if partial { " / partial" } else { "" },
+            )
+        })
+    }
+
+    fn page_size(self) -> usize {
+        if self.single { 1 } else { SEARCH_PAGE_SIZE }
+    }
+
+    /// Change density around a visible rank witness, or the page's first
+    /// rank when nothing was highlighted. This carries no focus or action.
+    pub fn toggle_density(self, ranked: &[u64], focused: Option<u64>) -> Option<Self> {
+        self.position(ranked.len())?;
+        if ranked.len() < 2 {
+            return None;
+        }
+        let page_start = self.index * self.page_size();
+        let offset = match focused {
+            Some(id) => self
+                .visible(ranked)?
+                .iter()
+                .position(|&candidate| candidate == id)?,
+            None => 0,
+        };
+        let mut next = Self {
+            index: 0,
+            single: !self.single,
+        };
+        next.index = (page_start + offset) / next.page_size();
+        Some(next)
+    }
+
     pub fn position(self, count: usize) -> Option<(usize, usize)> {
-        let pages = count.div_ceil(SEARCH_PAGE_SIZE);
-        (count <= MAX_TARGETS && self.0 < pages).then_some((self.0 + 1, pages))
+        let pages = count.div_ceil(self.page_size());
+        (count <= MAX_TARGETS && self.index < pages).then_some((self.index + 1, pages))
     }
 
     pub fn visible(self, ranked: &[u64]) -> Option<&[u64]> {
         if ranked.is_empty() {
-            return (self.0 == 0).then_some(ranked);
+            return (self.index == 0).then_some(ranked);
         }
         self.position(ranked.len())?;
-        let start = self.0 * SEARCH_PAGE_SIZE;
-        Some(&ranked[start..(start + SEARCH_PAGE_SIZE).min(ranked.len())])
+        let size = self.page_size();
+        let start = self.index * size;
+        Some(&ranked[start..(start + size).min(ranked.len())])
     }
 
     /// Walk the full ranked list while considering only the active page's
@@ -88,22 +144,25 @@ impl SearchPage {
             return edge().map(SearchStep::Focus);
         }
         let index = if backward {
-            self.0.checked_sub(1).unwrap_or(pages - 1)
+            self.index.checked_sub(1).unwrap_or(pages - 1)
         } else {
-            (self.0 + 1) % pages
+            (self.index + 1) % pages
         };
-        Some(SearchStep::Page(Self(index)))
+        Some(SearchStep::Page(Self { index, ..self }))
     }
 
     pub fn turn(self, count: usize, direction: PageTurn) -> Option<Self> {
         let (_, pages) = self.position(count)?;
         let last = pages - 1;
-        Some(Self(match direction {
-            PageTurn::Previous => self.0.saturating_sub(1),
-            PageTurn::Next => (self.0 + 1).min(last),
-            PageTurn::First => 0,
-            PageTurn::Last => last,
-        }))
+        Some(Self {
+            index: match direction {
+                PageTurn::Previous => self.index.saturating_sub(1),
+                PageTurn::Next => (self.index + 1).min(last),
+                PageTurn::First => 0,
+                PageTurn::Last => last,
+            },
+            ..self
+        })
     }
 }
 
@@ -878,6 +937,60 @@ mod tests {
         assert_eq!(first.turn(ranked.len(), PageTurn::Previous), Some(first));
         assert_eq!(last.visible(&[1, 2]), None);
         assert_eq!(first.position(MAX_TARGETS + 1), None);
+    }
+
+    #[test]
+    fn one_at_a_time_keeps_rank_anchor_without_reusing_focus() {
+        let ranked: Vec<_> = (1..=26).collect();
+        let second = SearchPage::default()
+            .turn(ranked.len(), PageTurn::Next)
+            .unwrap();
+        assert_eq!(second.visible(&ranked).unwrap(), &ranked[12..24]);
+        let isolated = second.toggle_density(&ranked, Some(17)).unwrap();
+        assert!(isolated.is_single());
+        assert_eq!(isolated.position(ranked.len()), Some((17, 26)));
+        assert_eq!(isolated.visible(&ranked), Some(&[17][..]));
+        assert!(second.toggle_density(&ranked, Some(3)).is_none());
+        assert_eq!(isolated.toggle_density(&ranked, None), Some(second));
+        let SearchStep::Page(next) = isolated
+            .navigate(&ranked, Some(17), false, |id| id == 17)
+            .unwrap()
+        else {
+            panic!("one-at-a-time navigation must request another page");
+        };
+        assert!(next.is_single());
+        assert_eq!(next.visible(&ranked), Some(&[18][..]));
+        let tiny = SearchPage::default();
+        assert!(tiny.toggle_density(&[1], None).is_none());
+        assert!(tiny.toggle_density(&[], None).is_none());
+    }
+
+    #[test]
+    fn densest_rank_caption_keeps_visible_action_and_density_controls_at_320_pixels() {
+        use crate::backend::Button;
+        let ranks: Vec<_> = (1..=MAX_TARGETS as u64).collect();
+        let ordinary = SearchPage::default()
+            .turn(ranks.len(), PageTurn::Last)
+            .unwrap();
+        let single = ordinary
+            .toggle_density(&ranks, ranks.last().copied())
+            .unwrap();
+        for (page, cue) in [(ordinary, "f3 one"), (single, "f3 all")] {
+            for action in [
+                SemanticAction::Move,
+                SemanticAction::Focus,
+                SemanticAction::Click(Button::Middle),
+            ] {
+                let caption = page.caption(ranks.len(), action, true, true).unwrap();
+                assert!((caption.len() * 6 + 4) <= 320, "{caption}");
+                assert!(caption.starts_with(action.label()));
+                assert!(
+                    caption.contains(cue)
+                        && caption.contains("pg enter")
+                        && caption.ends_with("partial")
+                );
+            }
+        }
     }
 
     #[test]

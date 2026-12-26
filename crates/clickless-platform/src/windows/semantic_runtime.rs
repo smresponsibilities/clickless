@@ -63,7 +63,7 @@ const HOME: u32 = 0x24;
 const END: u32 = 0x23;
 const DELETE: u32 = 0x2e;
 const ERASE_WORD: u32 = 0x71; // F2, scoped to the active search editor.
-const UNICODE: u32 = 0x72; // F3, only inside the search editor.
+const UNICODE: u32 = 0x72; // F3: Unicode in the editor, single/all in results.
 const F4: u32 = 0x73; // Right click in hints; half page up in Scroll.
 const F5: u32 = 0x74; // Middle click in hints; half page down in Scroll.
 const SCROLL: u32 = 0x75; // F6, only while semantic labels are active.
@@ -139,6 +139,7 @@ enum Intent {
     ApplySwapOffer,
     NavigateResults { backward: bool },
     ChangeSearchPage(PageTurn),
+    ToggleSearchDensity,
     ActivateResult,
     StartScroll,
     ScrollDirection(ScrollDirection),
@@ -205,6 +206,7 @@ struct Capture {
     query_swap_shown: bool,
     search_results: bool,
     search_paged: bool,
+    search_density: bool,
     scroll_targets: bool,
     spatial_targets: bool,
     ordinary_targets: bool,
@@ -229,6 +231,7 @@ impl Capture {
             query_swap_shown: false,
             search_results: false,
             search_paged: false,
+            search_density: false,
             scroll_targets: false,
             spatial_targets: false,
             ordinary_targets: false,
@@ -256,6 +259,7 @@ impl Capture {
         self.query_swap_shown = false;
         self.search_results = false;
         self.search_paged = false;
+        self.search_density = false;
         self.scroll_targets = false;
         self.spatial_targets = false;
         self.ordinary_targets = false;
@@ -475,6 +479,8 @@ impl Capture {
         } else {
             None
         };
+        let change_density =
+            self.search_density && !self.query_mode && !self.scroll_mode && key.vk == UNICODE;
         let turn_page = if self.search_paged && !self.query_mode && !self.scroll_mode {
             match key.vk {
                 0x21 => Some(PageTurn::Previous),
@@ -517,6 +523,7 @@ impl Capture {
                     && key.vk == FOLLOW)
                 || apply_swap
                 || turn_page.is_some()
+                || change_density
                 || edit_query.is_some()
                 || (self.query_mode && matches!(key.vk, UNICODE | ERASE_WORD))
                 || if self.query_mode {
@@ -573,6 +580,8 @@ impl Capture {
                 Intent::ToggleClickFollow
             } else if let Some(button) = alternate_button {
                 Intent::ToggleClick(button)
+            } else if change_density {
+                Intent::ToggleSearchDensity
             } else if let Some(direction) = turn_page {
                 Intent::ChangeSearchPage(direction)
             } else if result_navigation {
@@ -1436,11 +1445,14 @@ impl Runtime {
             .ok_or("No active semantic snapshot")?;
         let monitors: Vec<_> = snapshot.monitors().iter().map(|m| m.bounds).collect();
         let session = self.session.as_ref().ok_or("No semantic session")?;
-        let page_position =
-            (!session.saved_board && !session.scroll_mode && session.submitted_query.is_some())
-                .then(|| session.search_page.position(session.ranked_matches.len()))
-                .flatten()
-                .filter(|&(_, pages)| pages > 1);
+        let search_density = !session.saved_board
+            && !session.scroll_mode
+            && session.submitted_query.is_some()
+            && session.ranked_matches.len() > 1;
+        let search_position = search_density
+            .then(|| session.search_page.position(session.ranked_matches.len()))
+            .flatten();
+        let page_position = search_position.filter(|&(_, pages)| pages > 1);
         // Requesting the edge is not selecting a target: the renderer
         // establishes visibility for this new page before focus is chosen.
         let show_focus_action = session.focused_match.is_some() || backward_edge.is_some();
@@ -1453,17 +1465,16 @@ impl Runtime {
         } else {
             "tab to highlight"
         };
-        let paged_status = |(page, total), focused| {
-            format!(
-                "{} / {page} of {total} / pgup pgdn{}{}",
-                session.action.label(),
-                if focused { " / enter" } else { " / tab" },
-                if snapshot.truncated() {
-                    " / partial"
-                } else {
-                    ""
-                }
-            )
+        let ranked_status = |focused| {
+            session
+                .search_page
+                .caption(
+                    session.ranked_matches.len(),
+                    session.action,
+                    focused,
+                    snapshot.truncated(),
+                )
+                .ok_or("Invalid ranked search caption")
         };
         let scroll_banner = |focused| {
             let direction = session.scroll.direction.map(ScrollDirection::name);
@@ -1500,8 +1511,8 @@ impl Runtime {
                 Some(&status),
             )?
         } else {
-            let text = if let Some(position) = page_position {
-                paged_status(position, show_focus_action)
+            let text = if search_position.is_some() {
+                ranked_status(show_focus_action)?
             } else if spatial_board && session.click_follow {
                 session
                     .action
@@ -1547,12 +1558,12 @@ impl Runtime {
         if backward_edge.is_some() && wanted_focus.is_none() {
             // No focus means the crowd cannot advertise Enter. Its existing
             // paging/navigation keys still let the user reach another page.
-            let position = page_position.ok_or("Search edge requested outside ranked pages")?;
+            page_position.ok_or("Search edge requested outside ranked pages")?;
             frame = semantic_frame_with_status(
                 self.controller.visible(),
                 &monitors,
                 snapshot.truncated(),
-                Some(&paged_status(position, false)),
+                Some(&ranked_status(false)?),
             )?;
         }
         if let Some(focused) = wanted_focus
@@ -1595,6 +1606,7 @@ impl Runtime {
         session.presentation = Some(frame);
         self.capture.search_results = search_results;
         self.capture.search_paged = page_position.is_some();
+        self.capture.search_density = search_density;
         self.capture.scroll_targets = scroll_targets;
         self.capture.spatial_targets = spatial_targets;
         self.capture.ordinary_targets = spatial_targets && !session.saved_board;
@@ -1894,12 +1906,29 @@ impl Runtime {
             return Ok(());
         }
         let outcome = match intent {
-            Intent::ChangeSearchPage(_) | Intent::NavigateResults { .. } => {
+            Intent::ChangeSearchPage(_)
+            | Intent::NavigateResults { .. }
+            | Intent::ToggleSearchDensity => {
                 let frame = session
                     .presentation
                     .as_ref()
                     .ok_or("Results not presented")?;
                 let (next, edge_focus) = match intent {
+                    Intent::ToggleSearchDensity => {
+                        if !self.capture.search_density
+                            || session.submitted_query.is_none()
+                            || session.scroll_mode
+                            || session.saved_board
+                            || frame.focused_target() != session.focused_match
+                        {
+                            return Err("Search density unavailable".into());
+                        }
+                        let next = session
+                            .search_page
+                            .toggle_density(&session.ranked_matches, frame.focused_target())
+                            .ok_or("Search density anchor unavailable")?;
+                        (next, None)
+                    }
                     Intent::ChangeSearchPage(turn) => {
                         if !self.capture.search_paged {
                             return Err("Search pages unavailable".into());
@@ -1946,8 +1975,8 @@ impl Runtime {
                     return Err("Semantic search scope changed".into());
                 }
                 session.search_page = next;
-                // A different page starts move-only with no previous prefix,
-                // focus or action authority, whether reached by edge or jump.
+                // A different page or density starts move-only with no old
+                // prefix, highlight, or click authorization.
                 session.action = Action::Move;
                 session.selected_action = None;
                 session.focused_match = None;
@@ -3867,6 +3896,25 @@ mod tests {
             Some(true)
         );
         assert!(capture.owners.is_empty());
+    }
+
+    #[test]
+    fn f3_density_is_only_owned_by_ready_ranked_results() {
+        for (search_density, query_mode, scroll_mode, expected) in [
+            (false, false, false, None),
+            (true, false, false, Some(Intent::ToggleSearchDensity)),
+            (false, true, false, Some(Intent::UnicodeEntry)),
+            (false, false, true, None),
+        ] {
+            let mut capture = Capture::new(ACTIVATION);
+            capture.active = true;
+            capture.ready = true;
+            capture.search_density = search_density;
+            capture.query_mode = query_mode;
+            capture.scroll_mode = scroll_mode;
+            capture.key(key(UNICODE, true, false), true, false, false);
+            assert_eq!(capture.queue.pop_front(), expected);
+        }
     }
 
     #[test]
