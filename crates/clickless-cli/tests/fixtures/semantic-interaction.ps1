@@ -1610,15 +1610,25 @@ label = "g"
             $cyrillicWorkflow = [Diagnostics.Stopwatch]::StartNew()
             Cyrillic-Key 0x77
             Until 'ordinary Cyrillic-layout hints before F7' 2000 { Has-Label }
+            $editorMarker = 'semantic fixture: search editor opened'
+            $editorBefore = @(Select-String -LiteralPath $readyLog -SimpleMatch $editorMarker).Count
             Cyrillic-Key 0x76
-            Pump 100
-            $cyrillicTypo = -join @($cyrillicWord[0], $cyrillicWord[2], $cyrillicWord[1], $cyrillicWord[3])
-            foreach ($letter in $cyrillicTypo.ToCharArray()) {
-                Cyrillic-Key ([SemanticFixtureHost]::PlainFixtureLetter($letter, $russian))
-                Pump 30
+            Until 'native Cyrillic search editor presented before typing' 1500 {
+                @(Select-String -LiteralPath $readyLog -SimpleMatch $editorMarker).Count -eq ($editorBefore + 1)
             }
-            Until 'native Cyrillic draft glyph layer complete' 1500 {
-                @(Select-String -LiteralPath $readyLog -SimpleMatch $localizedDraftPaint).Count -eq ($beforeCyrillicPaint + 4)
+            $cyrillicTypo = -join @($cyrillicWord[0], $cyrillicWord[2], $cyrillicWord[1], $cyrillicWord[3])
+            $cyrillicEditOrdinal = 0
+            $firstGlyph = [Diagnostics.Stopwatch]::StartNew()
+            foreach ($letter in $cyrillicTypo.ToCharArray()) {
+                $cyrillicEditOrdinal++
+                Cyrillic-Key ([SemanticFixtureHost]::PlainFixtureLetter($letter, $russian))
+                # This is a deliberate-key workflow proof, not the separate
+                # burst-input test. A missing real key is never resent.
+                Until "native Cyrillic glyph ${cyrillicEditOrdinal} painted once" 1500 {
+                    @(Select-String -LiteralPath $readyLog -SimpleMatch $localizedDraftPaint).Count -eq
+                        ($beforeCyrillicPaint + $cyrillicEditOrdinal)
+                }
+                if ($cyrillicEditOrdinal -eq 1) { $firstGlyph.Stop() }
             }
             # Read only the actual opaque query row of the isolated
             # daemon's foreground-owned overlay, not a private desktop.
@@ -1746,6 +1756,7 @@ label = "g"
                 no_latin_decoy_input = $true
                 quiet_independent_point = $true
                 workflow_keystrokes = $script:cyrillicKeystrokes
+                first_key_to_native_glyph_ms = [Math]::Round($firstGlyph.Elapsed.TotalMilliseconds, 3)
                 first_submit_to_swap_offer_ms = [Math]::Round($cyrillicLatency.Elapsed.TotalMilliseconds, 3)
                 confirm_to_exact_click_and_close_ms = [Math]::Round($cyrillicConfirm.Elapsed.TotalMilliseconds, 3)
                 workflow_elapsed_ms = [Math]::Round($cyrillicWorkflow.Elapsed.TotalMilliseconds, 3)

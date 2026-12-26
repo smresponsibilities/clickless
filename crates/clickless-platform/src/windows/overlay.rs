@@ -160,9 +160,10 @@ impl WindowsOverlay {
     /// Semantic frames are opaque badges, never pointer markers. Reuse the
     /// existing layered window rather than creating a second overlay backend.
     #[cfg(feature = "semantic-hints")]
-    pub fn show_semantic(
+    pub(super) fn show_semantic(
         &mut self,
         frame: &clickless_core::hints::presentation::SemanticFrame,
+        raster: Option<&mut super::overlay_query::QueryRaster>,
     ) -> Result<(), String> {
         let theme = OverlayTheme {
             panel_alpha: 255,
@@ -174,7 +175,8 @@ impl WindowsOverlay {
         let localized = frame
             .native_query()
             .and_then(|preview| {
-                super::overlay_query::coverage(preview)
+                raster
+                    .and_then(|raster| raster.coverage(preview))
                     .map(|mask| preview.apply_grayscale_mask(&mut target, &mask))
             })
             .unwrap_or(false);

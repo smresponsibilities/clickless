@@ -844,6 +844,7 @@ pub(super) struct Runtime {
     controller: Controller,
     watch: DaemonWatch,
     overlay: Option<WindowsOverlay>,
+    query_raster: Option<super::overlay_query::QueryRaster>,
     session: Option<Session>,
     retired: Option<JoinHandle<()>>,
     warm: Option<WarmWorker>,
@@ -889,6 +890,7 @@ impl Runtime {
             controller: Controller::default(),
             watch: DaemonWatch::start()?,
             overlay: None,
+            query_raster: super::overlay_query::QueryRaster::prepare(),
             session: None,
             retired: None,
             warm: None,
@@ -1056,7 +1058,11 @@ impl Runtime {
         }
         #[cfg(feature = "test-fixture-target")]
         let overlay_started = Instant::now();
-        let result = self.overlay.as_mut().unwrap().show_semantic(frame);
+        let result = self
+            .overlay
+            .as_mut()
+            .unwrap()
+            .show_semantic(frame, self.query_raster.as_mut());
         #[cfg(feature = "test-fixture-target")]
         if self.fixture_input.is_some() {
             crate::gui_error::log_event(&format!(
@@ -1765,6 +1771,10 @@ impl Runtime {
             session.unicode_entry = None;
             self.capture.query_mode = true;
             self.show(&frame)?;
+            #[cfg(feature = "test-fixture-target")]
+            if self.fixture_input.is_some() {
+                crate::gui_error::log_event("semantic fixture: search editor opened");
+            }
             return Ok(());
         }
         if let Some(query) = session.query.as_mut() {
