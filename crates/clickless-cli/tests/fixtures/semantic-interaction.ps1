@@ -1214,15 +1214,42 @@ label = "g"
             Until 'localized result explicitly highlighted' 1500 { (Get-FocusedButton) -eq 'target' }
             # Keep the exact foreground window, but invalidate its layout
             # before the selected result can dispatch.
-            $form.SetFixtureLayout($originalLayout)
-            [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
-            Pump 120
+            $dialogEnterBefore = $form.DialogEnterCount
+            $targetClicksBefore = $button.ClickCount
+            $decoyClicksBefore = $other.ClickCount
+            $mouseBefore = @($button.MouseDownCount, $button.MouseUpCount, $other.MouseDownCount, $other.MouseUpCount,
+                $button.RightDownCount, $button.RightUpCount, $other.RightDownCount, $other.RightUpCount,
+                $button.MiddleDownCount, $button.MiddleUpCount, $other.MiddleDownCount, $other.MiddleUpCount,
+                $field.MouseDownCount) -join ','
+            $marker = '^semantic fixture: stale layout confirmation discarded$'
+            $discardedBefore = @(Select-String -LiteralPath $readyLog -Pattern $marker).Count
+            $form.SwitchFixtureLayoutAndConfirm($french, $originalLayout, $nonce)
+            Pump 180
             Assert-Foreground
-            if (Has-Label) { throw 'A previously presented result survived changed layout' }
+            $overlayClosed = -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
             $observed = [SemanticOracle]::Cursor()
-            if ($observed.X -ne $fixturePointer.X -or $observed.Y -ne $fixturePointer.Y -or
-                $form.ClickCount -ne $fixtureClicks) {
-                throw 'A stale localized result moved or clicked after layout changed'
+            $mouseAfter = @($button.MouseDownCount, $button.MouseUpCount, $other.MouseDownCount, $other.MouseUpCount,
+                $button.RightDownCount, $button.RightUpCount, $other.RightDownCount, $other.RightUpCount,
+                $button.MiddleDownCount, $button.MiddleUpCount, $other.MiddleDownCount, $other.MiddleUpCount,
+                $field.MouseDownCount) -join ','
+            $layoutReceipt = [ordered]@{
+                restored_layout_observed = $form.KeyboardLayout -eq $originalLayout
+                overlay_closed = $overlayClosed
+                stale_confirm_discarded = (@(Select-String -LiteralPath $readyLog -Pattern $marker).Count -eq ($discardedBefore + 1))
+                pointer_unchanged = ($observed.X -eq $fixturePointer.X -and $observed.Y -eq $fixturePointer.Y)
+                mouse_receipts_unchanged = $mouseBefore -ceq $mouseAfter
+                dialog_enter_delta = $form.DialogEnterCount - $dialogEnterBefore
+                target_click_delta = $button.ClickCount - $targetClicksBefore
+                decoy_click_delta = $other.ClickCount - $decoyClicksBefore
+                total_click_delta = $form.ClickCount - $fixtureClicks
+            }
+            $layoutReceipt | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'stale-layout-confirmation-result.json')
+            if (-not $layoutReceipt.restored_layout_observed -or -not $layoutReceipt.overlay_closed -or
+                -not $layoutReceipt.stale_confirm_discarded -or -not $layoutReceipt.pointer_unchanged -or
+                -not $layoutReceipt.mouse_receipts_unchanged -or $layoutReceipt.dialog_enter_delta -ne 0 -or
+                $layoutReceipt.target_click_delta -ne 0 -or $layoutReceipt.decoy_click_delta -ne 0 -or
+                $layoutReceipt.total_click_delta -ne 0) {
+                throw 'Stale localized confirmation escaped its board (see stale-layout-confirmation-result.json)'
             }
         } finally {
             if ($form.KeyboardLayout -ne $originalLayout) {

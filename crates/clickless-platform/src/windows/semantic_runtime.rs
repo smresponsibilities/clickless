@@ -182,6 +182,7 @@ fn is_shift(vk: u32) -> bool {
     matches!(vk, 0x10 | 0xa0 | 0xa1)
 }
 
+#[derive(Clone, Copy)]
 struct HookKey {
     id: PhysicalKeyId,
     vk: u32,
@@ -305,6 +306,31 @@ impl Capture {
                 other: modifiers_held,
             },
         )
+    }
+
+    // Enter on a still-presented selection belongs to the board, even
+    // when a layout change means we can only discard it. Do not turn that
+    // confirmation into a default-button press in the underlying app.
+    fn discard_stale_confirmation(
+        &mut self,
+        key: HookKey,
+        modifiers: Modifiers,
+        same_foreground: bool,
+    ) -> bool {
+        if !same_foreground
+            || !key.down
+            || key.injected
+            || key.vk != ENTER
+            || modifiers.any()
+            || self.result_shifts.iter().any(Option::is_some)
+            || !self.active
+            || !self.ready
+            || !self.result_focused
+        {
+            return false;
+        }
+        self.cancel();
+        self.owners.down(key.id, Owner::Captured).owner == Owner::Captured
     }
 
     fn key_with_modifiers(
@@ -830,6 +856,8 @@ pub(super) struct Runtime {
     hook_consumed: usize,
     #[cfg(feature = "test-fixture-target")]
     hook_reported: bool,
+    #[cfg(feature = "test-fixture-target")]
+    fixture_discarded_layout_enter: bool,
 }
 
 impl Runtime {
@@ -873,6 +901,8 @@ impl Runtime {
             hook_consumed: 0,
             #[cfg(feature = "test-fixture-target")]
             hook_reported: false,
+            #[cfg(feature = "test-fixture-target")]
+            fixture_discarded_layout_enter: false,
         }))
     }
 
@@ -904,13 +934,6 @@ impl Runtime {
                         as usize
                         == hwnd
             });
-        let allowed = allowed
-            && !(down
-                && self.capture.active
-                && self
-                    .session
-                    .as_ref()
-                    .is_some_and(|session| !session.local.input_layout_current()));
         let was_active = self.capture.active;
         let hook_key = HookKey {
             id: PhysicalKeyId::from_windows(scan, key.flags & 1 != 0, key.vkCode),
@@ -918,6 +941,30 @@ impl Runtime {
             down,
             injected,
         };
+        let stale_layout_scope = if allowed && down && was_active {
+            self.session
+                .as_ref()
+                .filter(|session| !session.local.input_layout_current())
+                .map(|session| session.local.activation_stamp())
+        } else {
+            None
+        };
+        if let Some(origin) = stale_layout_scope
+            && hook_key.vk == ENTER
+            && !hook_key.injected
+            && self.capture.discard_stale_confirmation(
+                hook_key,
+                modifiers,
+                self.watch.activation_stamp().ok() == Some(origin),
+            )
+        {
+            #[cfg(feature = "test-fixture-target")]
+            {
+                self.fixture_discarded_layout_enter = self.fixture_input.is_some();
+            }
+            return Some(true);
+        }
+        let allowed = allowed && stale_layout_scope.is_none();
         let outcome = if self.status_lease.is_some() {
             self.capture.key_during_status(hook_key, allowed, modifiers)
         } else {
@@ -2575,7 +2622,14 @@ impl Runtime {
 
     pub(super) fn pump(&mut self, clock: Instant, allowed: bool, out: &mut impl OutputBackend) {
         #[cfg(feature = "test-fixture-target")]
-        self.report_hook_samples();
+        {
+            self.report_hook_samples();
+            if std::mem::take(&mut self.fixture_discarded_layout_enter) {
+                crate::gui_error::log_event(
+                    "semantic fixture: stale layout confirmation discarded",
+                );
+            }
+        }
         let notice_origin = self
             .session
             .as_ref()
@@ -2650,6 +2704,65 @@ mod tests {
             discovery_until: now + IPC_BUDGET,
             session_until: now + SESSION_BUDGET,
         }
+    }
+
+    #[test]
+    fn stale_layout_fences_only_the_armed_confirm_pair_in_the_same_scope() {
+        let modifiers = Modifiers::default();
+        let mut capture = Capture::new(ACTIVATION);
+        capture.active = true;
+        capture.ready = true;
+        capture.result_focused = true;
+
+        // Old code passed this to WinForms as an ordinary dialog Enter.
+        assert!(capture.discard_stale_confirmation(key(ENTER, true, false), modifiers, true));
+        assert!(!capture.active && capture.cancelled && capture.queue.is_empty());
+        assert_eq!(
+            capture.key(key(ENTER, true, false), true, false, false),
+            Some(true)
+        );
+        assert_eq!(
+            capture.key(key(ENTER, false, false), true, false, false),
+            Some(true)
+        );
+        assert_eq!(
+            capture.key(key(ENTER, true, false), true, false, false),
+            None
+        );
+        assert_eq!(
+            capture.key(key(ENTER, false, false), true, false, false),
+            None
+        );
+    }
+
+    #[test]
+    fn stale_layout_never_claims_unowned_or_foreign_keys() {
+        let modifiers = Modifiers::default();
+        let mut capture = Capture::new(ACTIVATION);
+        capture.active = true;
+        capture.ready = true;
+        capture.result_focused = true;
+        assert!(!capture.discard_stale_confirmation(key(ENTER, true, false), modifiers, false));
+        assert!(!capture.discard_stale_confirmation(key(ENTER, true, true), modifiers, true));
+        assert!(!capture.discard_stale_confirmation(key(ENTER, false, false), modifiers, true));
+        assert!(!capture.discard_stale_confirmation(key(0x41, true, false), modifiers, true));
+        assert!(!capture.discard_stale_confirmation(
+            key(ENTER, true, false),
+            Modifiers {
+                shift: false,
+                other: true
+            },
+            true
+        ));
+
+        let ordinary = key(ENTER, true, false);
+        assert!(capture.owners.down(ordinary.id, Owner::Passthrough).fresh);
+        assert!(!capture.discard_stale_confirmation(ordinary, modifiers, true));
+        assert_eq!(capture.owners.up(ordinary.id), Owner::Passthrough);
+
+        capture.active = true;
+        capture.ready = true;
+        assert!(!capture.discard_stale_confirmation(key(ENTER, true, false), modifiers, true));
     }
 
     #[test]

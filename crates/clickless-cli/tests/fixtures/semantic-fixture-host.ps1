@@ -20,14 +20,23 @@ public sealed class SemanticFixtureHost : IDisposable {
     private static extern IntPtr LoadKeyboardLayout(string language, uint flags);
     [DllImport("user32.dll", SetLastError=true)]
     private static extern IntPtr ActivateKeyboardLayout(IntPtr layout, uint flags);
+    [DllImport("user32.dll")] private static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)]
     private static extern uint MapVirtualKeyEx(uint key, uint type, IntPtr layout);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)]
     private static extern short VkKeyScanEx(char letter, IntPtr layout);
 
+    private sealed class ObservedForm : Form {
+        public int DialogEnterCount;
+        protected override bool ProcessDialogKey(Keys keyData) {
+            if (keyData == Keys.Enter) Interlocked.Increment(ref DialogEnterCount);
+            return base.ProcessDialogKey(keyData);
+        }
+    }
+
     private readonly Thread thread;
     private readonly ManualResetEventSlim ready = new ManualResetEventSlim(false);
-    private Form form;
+    private ObservedForm form;
     private IntPtr handle;
     private Exception startupError;
     private int clicks;
@@ -46,7 +55,7 @@ public sealed class SemanticFixtureHost : IDisposable {
         IntPtr previous = SetThreadDpiAwarenessContext(new IntPtr(-4));
         try {
             if (previous == IntPtr.Zero) throw new InvalidOperationException("Fixture DPI context unavailable");
-            using (Form window = new Form()) {
+            using (ObservedForm window = new ObservedForm()) {
                 form = window;
                 window.Text = "Clickless synthetic interaction fixture";
                 window.FormBorderStyle = FormBorderStyle.None;
@@ -85,6 +94,7 @@ public sealed class SemanticFixtureHost : IDisposable {
 
     public IntPtr Handle { get { return handle; } }
     public int ClickCount { get { return Volatile.Read(ref clicks); } }
+    public int DialogEnterCount { get { return Volatile.Read(ref form.DialogEnterCount); } }
     public int F12DownCount { get { return Volatile.Read(ref f12Down); } }
     public int F12UpCount { get { return Volatile.Read(ref f12Up); } }
     public void Activate() { OnUi(delegate { form.Activate(); }); }
@@ -112,6 +122,21 @@ public sealed class SemanticFixtureHost : IDisposable {
             if (GetForegroundWindow() != handle) throw new InvalidOperationException("Not fixture foreground");
             if (ActivateKeyboardLayout(layout, 0) == IntPtr.Zero || GetKeyboardLayout(0) != layout)
                 throw new InvalidOperationException("Fixture layout did not activate");
+        });
+    }
+    // One bounded STA transaction: verify the old layout and foreground,
+    // change it, then deliver a real marked Enter without a controller
+    // round trip in which the daemon might already dismiss the board.
+    public void SwitchFixtureLayoutAndConfirm(IntPtr oldLayout, IntPtr newLayout, uint nonce) {
+        OnUi(delegate {
+            if (nonce == 0 || GetForegroundWindow() != handle ||
+                oldLayout == newLayout || GetKeyboardLayout(0) != oldLayout)
+                throw new InvalidOperationException("Stale-layout fixture lacks its original foreground/layout");
+            if (ActivateKeyboardLayout(newLayout, 0) == IntPtr.Zero ||
+                GetKeyboardLayout(0) != newLayout || GetForegroundWindow() != handle)
+                throw new InvalidOperationException("Stale-layout fixture could not attest the new layout");
+            keybd_event(0x0d, 0x1c, 0, new UIntPtr(nonce));
+            keybd_event(0x0d, 0x1c, 2, new UIntPtr(nonce));
         });
     }
     public static byte PlainFixtureLetter(char letter, IntPtr layout) {
