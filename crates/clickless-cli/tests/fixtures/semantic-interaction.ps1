@@ -622,6 +622,35 @@ try {
         function Worker-PreparedCount {
             @(Select-String -LiteralPath $readyLog -SimpleMatch 'semantic fixture: worker prepared').Count
         }
+        # Standard mapped layout: browse the actual painted labels without
+        # entering search or knowing their letters. Traversal must not emit
+        # pointer or click events; a separate Enter moves to the exact point.
+        $beforeOrdinary = Worker-PreparedCount
+        [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+        Until 'ordinary mapped-layout labels before keyboard traversal' 2000 { Has-Label }
+        [SemanticOracle]::Key($form.Handle, 0x09, $nonce)
+        Until 'ordinary Tab highlights the first real button' 1500 { (Get-FocusedButton) -eq 'target' }
+        Assert-Cursor $start.X $start.Y
+        [SemanticOracle]::Key($form.Handle, 0x28, $nonce)
+        Until 'ordinary Down highlights the independently positioned second button' 1500 { (Get-FocusedButton) -eq 'other' }
+        Assert-Cursor $start.X $start.Y
+        [SemanticOracle]::ShiftTab($form.Handle, $nonce)
+        Until 'ordinary reverse Tab returns to the first target' 1500 { (Get-FocusedButton) -eq 'target' }
+        Assert-Cursor $start.X $start.Y
+        Save-Fixture 'parity-ordinary-tab-highlight.png'
+        [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
+        Until 'separate Enter on ordinary badge moved to the exact provider point' 2000 {
+            $ordinaryPoint = [SemanticOracle]::Cursor()
+            $ordinaryPoint.X -eq $expectedX -and $ordinaryPoint.Y -eq $expectedY -and
+                -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+        }
+        Assert-Cursor $expectedX $expectedY
+        if ($button.MouseDownCount -ne 0 -or $button.MouseUpCount -ne 0 -or $other.ClickCount -ne 0) {
+            throw 'Ordinary keyboard-only traversal emitted mouse-button input'
+        }
+        if (-not [SemanticOracle]::SetCursorPos($start.X, $start.Y)) { throw 'Cannot restore baseline after ordinary browse' }
+        Until 'worker ready after ordinary keyboard-only selection' 3500 { (Worker-PreparedCount) -gt $beforeOrdinary }
+
         # Real WinForms HWND and OS process image are independent of a
         # control's provider title/name. The config is this fixture's private
         # LOCALAPPDATA, never the operator's real profile.
@@ -1656,6 +1685,8 @@ label = "g"
             read_only_alias_preview_denied_unattested_process = $true
             french_direct_accent_after_rejected_dead_key = $true
             layout_change_before_selection_caused_zero_output = $true
+            standard_layout_tab_down_and_reverse_tab_were_noninvoking = $true
+            standard_layout_separate_enter_moved_to_exact_provider_point_without_click = $true
             no_latin_layout_letter_did_not_dispatch = $true
             no_latin_layout_tab_and_separate_enter_moved_to_exact_point_without_click = $true
             direct_cyrillic_search_matched_only_real_name_after_explicit_submit = $true

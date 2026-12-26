@@ -85,7 +85,9 @@ pub struct ScrollResumeBudget(u64);
 
 impl ScrollResumeBudget {
     pub const DISCOVERY_MS: u64 = 500;
-    pub const RPC_TIMEOUT_MS: u32 = 40;
+    // UIAutomationCore has been observed to reject timeouts below 50 ms.
+    // The worker also verifies what the OS actually accepted before probing.
+    pub const RPC_TIMEOUT_MS: u32 = 50;
     const PER_CHECK_MS: u64 = 2 * Self::RPC_TIMEOUT_MS as u64;
     const PRESENT_MS: u64 = 50;
 
@@ -308,10 +310,11 @@ mod tests {
         // the former "before 100 ms from start" gate discarded the offer.
         assert!(budget.has_room(1_152, 2));
         assert!(!budget.has_room(1_152, 3));
-        assert!(budget.has_room(1_289, 2));
-        assert!(!budget.has_room(1_290, 2));
-        assert!(budget.has_room(1_369, 1));
-        assert!(!budget.has_room(1_370, 1));
+        assert!(budget.has_room(1_157, 2)); // Latest failed native scan: 157.289 ms.
+        assert!(budget.has_room(1_249, 2));
+        assert!(!budget.has_room(1_250, 2));
+        assert!(budget.has_room(1_349, 1));
+        assert!(!budget.has_room(1_350, 1));
         assert!(budget.has_room(1_449, 0));
         assert!(!budget.has_room(1_450, 0));
         assert!(!budget.has_room(1_501, 0));

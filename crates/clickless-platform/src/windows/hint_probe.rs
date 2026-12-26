@@ -522,6 +522,59 @@ struct ScrollWitness {
     displays: Vec<super::display::Display>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScrollResumeOutcome {
+    MissingWitness,
+    ChangedScope,
+    NoTime,
+    AmbiguousIdentity,
+    ChangedRoleOrBounds,
+    DeadlineSetting,
+    OldBounds,
+    ElementCompare,
+    Offered,
+}
+
+/// Set both UIA timeouts for just the optional calls. If this Windows build
+/// rejects or silently clamps a value above the reserved budget, decline
+/// continuation. On restore failure no subsequent action uses this worker.
+fn with_scroll_resume_timeouts<T>(
+    automation: &IUIAutomation2,
+    probe: impl FnOnce() -> T,
+) -> Result<Option<T>, String> {
+    let (Ok(connection), Ok(transaction)) = (unsafe { automation.ConnectionTimeout() }, unsafe {
+        automation.TransactionTimeout()
+    }) else {
+        return Ok(None);
+    };
+    let cap = ScrollResumeBudget::RPC_TIMEOUT_MS;
+    let configure = || unsafe {
+        automation.SetConnectionTimeout(connection.min(cap))?;
+        automation.SetTransactionTimeout(transaction.min(cap))?;
+        Ok::<_, ::windows::core::Error>((
+            automation.ConnectionTimeout()?,
+            automation.TransactionTimeout()?,
+        ))
+    };
+    let result = configure()
+        .ok()
+        .filter(|&(connect, transaction)| {
+            (1..=cap).contains(&connect) && (1..=cap).contains(&transaction)
+        })
+        .map(|_| probe());
+    // Attempt both restores even after partial setup or a read error.
+    let restored_connection = unsafe { automation.SetConnectionTimeout(connection) };
+    let restored_transaction = unsafe { automation.SetTransactionTimeout(transaction) };
+    if restored_connection.is_err()
+        || restored_transaction.is_err()
+        || unsafe { automation.ConnectionTimeout() }.ok() != Some(connection)
+        || unsafe { automation.TransactionTimeout() }.ok() != Some(transaction)
+    {
+        return Err("Cannot restore native provider timeouts".into());
+    }
+    Ok(result)
+}
+
 struct RetainedGeneration {
     epoch: u64,
     generation: u64,
@@ -669,62 +722,71 @@ impl ProbeSession {
         request: Option<(u64, u64)>,
     ) -> Result<ScrollDiscovery, String> {
         use windows_sys::Win32::System::SystemInformation::GetTickCount64;
-        let (previous, budget) = request
-            .and_then(|(previous, deadline)| {
-                let budget =
-                    ScrollResumeBudget::from_deadline(unsafe { GetTickCount64() }, deadline)?;
-                Some((previous, budget))
-            })
-            .unzip();
+        let budget = request.and_then(|(_, deadline)| {
+            ScrollResumeBudget::from_deadline(unsafe { GetTickCount64() }, deadline)
+        });
         let witness = self.last_scroll.take();
         let started = Instant::now();
         let (snapshot, _) = self.discover_mode(epoch, generation, true)?;
-        let Some(((witness, fresh), budget)) =
-            witness.as_ref().zip(self.retained.as_ref()).zip(budget)
-        else {
-            return Ok(ScrollDiscovery {
-                snapshot,
-                resume: None,
-            });
-        };
-        let support = witness.anchor;
-        let revision = fresh.snapshot_window.revision;
         let mut resume = None;
-        if previous == Some(support.generation)
-            && !snapshot.truncated()
-            && support.worker_epoch == epoch
-            && support.window == snapshot.window()
-            && support.generation.checked_add(1) == Some(generation)
-            && witness.window_bounds == fresh.window_bounds
-            && witness.displays == fresh.displays
-            && budget.has_room(unsafe { GetTickCount64() }, 2)
-        {
-            let mut matched = fresh
-                .candidates
-                .values()
-                .filter(|candidate| candidate.runtime_id == witness.runtime_id);
-            if let (Some(candidate), None) = (matched.next(), matched.next()) {
-                let offered = ScrollResume {
-                    previous_generation: support.generation,
-                    target_id: candidate.candidate.target.id,
-                };
-                if support.accepts(&snapshot, offered)
-                    && unsafe { candidate.element.CachedControlType() }.ok()
-                        == Some(witness.native_role)
+        if let Some((previous, _)) = request {
+            let mut outcome = ScrollResumeOutcome::MissingWitness;
+            if let Some((witness, fresh)) = witness.as_ref().zip(self.retained.as_ref()) {
+                let support = witness.anchor;
+                let revision = fresh.snapshot_window.revision;
+                if snapshot.truncated()
+                    || previous != support.generation
+                    || support.worker_epoch != epoch
+                    || support.window != snapshot.window()
+                    || support.generation.checked_add(1) != Some(generation)
+                    || witness.window_bounds != fresh.window_bounds
+                    || witness.displays != fresh.displays
                 {
-                    self.guard(fresh.window, started, revision)?;
-                    if self.confirm_scroll_resume(witness, candidate, budget)? {
-                        resume = Some(offered);
+                    outcome = ScrollResumeOutcome::ChangedScope;
+                } else if let Some(budget) =
+                    budget.filter(|budget| budget.has_room(unsafe { GetTickCount64() }, 2))
+                {
+                    let mut matched = fresh
+                        .candidates
+                        .values()
+                        .filter(|candidate| candidate.runtime_id == witness.runtime_id);
+                    outcome = ScrollResumeOutcome::AmbiguousIdentity;
+                    if let (Some(candidate), None) = (matched.next(), matched.next()) {
+                        let offered = ScrollResume {
+                            previous_generation: support.generation,
+                            target_id: candidate.candidate.target.id,
+                        };
+                        outcome = ScrollResumeOutcome::ChangedRoleOrBounds;
+                        if support.accepts(&snapshot, offered)
+                            && unsafe { candidate.element.CachedControlType() }.ok()
+                                == Some(witness.native_role)
+                        {
+                            self.guard(fresh.window, started, revision)?;
+                            outcome = self.confirm_scroll_resume(witness, candidate, budget)?;
+                            if outcome == ScrollResumeOutcome::Offered {
+                                resume = Some(offered);
+                            }
+                            self.guard(fresh.window, started, revision)?;
+                            if WindowIdentity::capture(fresh.window)? != fresh.identity
+                                || window_bounds(fresh.window)? != fresh.window_bounds
+                                || super::display::displays() != fresh.displays
+                            {
+                                return Err("Native window or display identity changed".into());
+                            }
+                        }
                     }
-                    self.guard(fresh.window, started, revision)?;
-                    if WindowIdentity::capture(fresh.window)? != fresh.identity
-                        || window_bounds(fresh.window)? != fresh.window_bounds
-                        || super::display::displays() != fresh.displays
-                    {
-                        return Err("Native window or display identity changed".into());
-                    }
+                } else {
+                    outcome = ScrollResumeOutcome::NoTime;
                 }
             }
+            #[cfg(feature = "test-fixture-target")]
+            if std::env::var_os("CLICKLESS_SEMANTIC_TEST_INPUT").is_some() {
+                crate::gui_error::log_event(&format!(
+                    "semantic fixture: scroll continuation {outcome:?}"
+                ));
+            }
+            #[cfg(not(feature = "test-fixture-target"))]
+            let _ = outcome;
         }
         Ok(ScrollDiscovery { snapshot, resume })
     }
@@ -734,32 +796,18 @@ impl ProbeSession {
         witness: &ScrollWitness,
         candidate: &RetainedCandidate,
         budget: ScrollResumeBudget,
-    ) -> Result<bool, String> {
+    ) -> Result<ScrollResumeOutcome, String> {
         use windows_sys::Win32::System::SystemInformation::GetTickCount64;
         let tick = || unsafe { GetTickCount64() };
         if !budget.has_room(tick(), 2) {
-            return Ok(false);
+            return Ok(ScrollResumeOutcome::NoTime);
         }
-        // Scope both UIA timeouts to these optional reads. The supervisor
-        // still enforces its original deadline if a native call stalls.
-        // Leave every actual selection/action at its original timeouts.
-        let (Ok(connection), Ok(transaction)) =
-            (unsafe { self.automation.ConnectionTimeout() }, unsafe {
-                self.automation.TransactionTimeout()
-            })
-        else {
-            return Ok(false);
-        };
-        let short = ScrollResumeBudget::RPC_TIMEOUT_MS;
-        let configure = || unsafe {
-            self.automation
-                .SetConnectionTimeout(connection.min(short))?;
-            self.automation
-                .SetTransactionTimeout(transaction.min(short))
-        };
-        let confirmed = configure().is_ok() && budget.has_room(tick(), 2) && {
+        Ok(with_scroll_resume_timeouts(&self.automation, || {
+            if !budget.has_room(tick(), 2) {
+                return ScrollResumeOutcome::NoTime;
+            }
             // The old provider object must still answer for this exact
-            // rectangle. A recycled RuntimeId is not sufficient.
+            // rectangle. A recycled RuntimeId is not enough.
             let old_live = unsafe { witness.element.CurrentBoundingRectangle() }
                 .ok()
                 .map(|rect| {
@@ -770,21 +818,29 @@ impl ProbeSession {
                         i64::from(rect.bottom) - i64::from(rect.top),
                     )
                 });
-            old_live == Some(witness.live_rect)
-                && budget.has_room(tick(), 1)
-                && unsafe {
-                    self.automation
-                        .CompareElements(&witness.element, &candidate.element)
-                }
-                .is_ok_and(|same| same.as_bool())
-        };
-        // Attempt both restores even after partial setup or a read error.
-        let restored_connection = unsafe { self.automation.SetConnectionTimeout(connection) };
-        let restored_transaction = unsafe { self.automation.SetTransactionTimeout(transaction) };
-        if restored_connection.is_err() || restored_transaction.is_err() {
-            return Err("Cannot restore native provider timeouts".into());
-        }
-        Ok(confirmed && budget.has_room(tick(), 0))
+            if old_live != Some(witness.live_rect) {
+                return ScrollResumeOutcome::OldBounds;
+            }
+            if !budget.has_room(tick(), 1) {
+                return ScrollResumeOutcome::NoTime;
+            }
+            if !unsafe {
+                self.automation
+                    .CompareElements(&witness.element, &candidate.element)
+            }
+            .is_ok_and(|same| same.as_bool())
+            {
+                return ScrollResumeOutcome::ElementCompare;
+            }
+            ScrollResumeOutcome::Offered
+        })?
+        .map_or(ScrollResumeOutcome::DeadlineSetting, |outcome| {
+            if budget.has_room(tick(), 0) {
+                outcome
+            } else {
+                ScrollResumeOutcome::NoTime
+            }
+        }))
     }
 
     fn discover_mode(
@@ -2166,5 +2222,42 @@ mod private_search_name_tests {
         )
         .unwrap();
         assert_eq!(output, Some("fixture"));
+    }
+}
+
+#[cfg(test)]
+mod scroll_resume_native_tests {
+    use super::*;
+
+    #[test]
+    fn optional_scroll_settings_are_accepted_and_restored_by_native_uia() {
+        let _apartment = Apartment::initialize().unwrap();
+        let automation: IUIAutomation2 =
+            unsafe { CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) }.unwrap();
+        unsafe {
+            automation.SetConnectionTimeout(200).unwrap();
+            automation.SetTransactionTimeout(350).unwrap();
+            // Report the preceding failed version's setting without forcing
+            // a specific rejection mode on every supported Windows build.
+            let old_connection = automation.SetConnectionTimeout(40).is_ok();
+            let old_transaction = automation.SetTransactionTimeout(40).is_ok();
+            let prior_connection_readback = automation.ConnectionTimeout().unwrap();
+            let prior_transaction_readback = automation.TransactionTimeout().unwrap();
+            eprintln!(
+                "UIA 40ms check: connection_ok={old_connection} transaction_ok={old_transaction} connection_readback={prior_connection_readback} transaction_readback={prior_transaction_readback}"
+            );
+            automation.SetConnectionTimeout(200).unwrap();
+            automation.SetTransactionTimeout(350).unwrap();
+        }
+        let readback = with_scroll_resume_timeouts(&automation, || unsafe {
+            (
+                automation.ConnectionTimeout().unwrap(),
+                automation.TransactionTimeout().unwrap(),
+            )
+        })
+        .unwrap();
+        assert_eq!(readback, Some((50, 50)));
+        assert_eq!(unsafe { automation.ConnectionTimeout() }.unwrap(), 200);
+        assert_eq!(unsafe { automation.TransactionTimeout() }.unwrap(), 350);
     }
 }

@@ -760,18 +760,18 @@ impl Action {
     fn banner(self, filtered: bool, focused: bool, partial: bool) -> String {
         let qualifier = if partial { " / partial" } else { "" };
         let help = match (self, filtered, focused) {
-            (_, true, true) => " / enter acts / shift-tab / f7",
+            (_, _, true) => " / enter acts / shift-tab / f7",
             (Self::Move, true, false) => " / tab / enter left / f10 focus",
-            (Self::Move, false, _) if partial => " / enter / f4 f5 / f10 focus",
-            (Self::Move, false, _) => " / enter left / f4 f5 / f10 focus / f7",
+            (Self::Move, false, false) if partial => " / tab / enter / f4 f5 / f10 focus",
+            (Self::Move, false, false) => " / tab / enter left / f4 f5 / f10 focus / f7",
             (Self::Focus, true, false) => " / tab or label / f10 move",
-            (Self::Focus, false, _) => " / label / f10 move / f7",
+            (Self::Focus, false, false) => " / tab or label / f10 move / f7",
             (Self::Click(Button::Left), true, false) => " / tab or label / enter move",
             (Self::Click(Button::Right), true, false) => " / tab or label / f4 move",
             (Self::Click(Button::Middle), true, false) => " / tab or label / f5 move",
-            (Self::Click(Button::Left), false, _) => " / label / enter move / f7",
-            (Self::Click(Button::Right), false, _) => " / label / f4 move / f7",
-            (Self::Click(Button::Middle), false, _) => " / label / f5 move / f7",
+            (Self::Click(Button::Left), false, false) => " / tab or label / enter move / f7",
+            (Self::Click(Button::Right), false, false) => " / tab or label / f4 move / f7",
+            (Self::Click(Button::Middle), false, false) => " / tab or label / f5 move / f7",
         };
         format!("{}{qualifier}{help}", self.label())
     }
@@ -1410,8 +1410,9 @@ impl Runtime {
         // establishes visibility for this new page before focus is chosen.
         let show_focus_action = session.focused_match.is_some() || backward_edge.is_some();
         let layout_fallback = !session.local.has_label_keys();
-        let spatial_board =
-            layout_fallback && !session.scroll_mode && session.submitted_query.is_none();
+        // Ordinary and saved badges are navigable even when their letter
+        // shortcuts are available. Ranked and scroll boards stay separate.
+        let spatial_board = !session.scroll_mode && session.submitted_query.is_none();
         let spatial_help = if show_focus_action {
             "tab / enter"
         } else {
@@ -1453,11 +1454,7 @@ impl Runtime {
             }
         };
         let mut frame = if session.saved_board {
-            let status = if spatial_board {
-                format!("saved / move only / {spatial_help}")
-            } else {
-                "saved labels / move only / esc".into()
-            };
+            let status = format!("saved / move only / {spatial_help}");
             semantic_frame_with_status(self.controller.visible(), &monitors, false, Some(&status))?
         } else if session.scroll_mode {
             let status = scroll_banner(session.focused_match.is_some() || scroll_offer.is_some());
@@ -1470,7 +1467,7 @@ impl Runtime {
         } else {
             let text = if let Some(position) = page_position {
                 paged_status(position, show_focus_action)
-            } else if spatial_board {
+            } else if spatial_board && layout_fallback {
                 let partial = if snapshot.truncated() {
                     " / partial"
                 } else {
@@ -1908,10 +1905,7 @@ impl Runtime {
                                     && self.capture.result_focused
                                     && session.scroll.direction.is_some()
                             } else if self.capture.spatial_targets {
-                                self.capture.layout_fallback
-                                    && !session.local.has_label_keys()
-                                    && session.submitted_query.is_none()
-                                    && self.capture.result_focused
+                                session.submitted_query.is_none() && self.capture.result_focused
                             } else {
                                 self.capture.search_results
                                     && self.capture.result_focused
@@ -3308,6 +3302,42 @@ mod tests {
     }
 
     #[test]
+    fn mapped_layout_browses_ordinary_badges_and_keeps_explicit_letter_actions() {
+        let mut capture = Capture::new(ACTIVATION);
+        capture.active = true;
+        capture.ready = true;
+        capture.spatial_targets = true;
+        for (vk, expected) in [
+            (TAB, Intent::NavigateResults { backward: false }),
+            (DOWN, Intent::NavigateResults { backward: false }),
+            (UP, Intent::NavigateResults { backward: true }),
+            (ENTER, Intent::ToggleClick(Button::Left)),
+        ] {
+            for down in [true, true, false] {
+                assert_eq!(
+                    capture.key(key(vk, down, false), true, false, false),
+                    Some(true)
+                );
+            }
+            assert_eq!(capture.queue.pop_front(), Some(expected));
+            assert!(capture.queue.is_empty());
+        }
+        capture.result_focused = true;
+        for (vk, expected) in [(ENTER, Intent::ActivateResult), (0x41, Intent::Letter('a'))] {
+            assert_eq!(
+                capture.key(key(vk, true, false), true, false, false),
+                Some(true)
+            );
+            assert_eq!(capture.queue.pop_front(), Some(expected));
+            assert_eq!(
+                capture.key(key(vk, false, false), true, false, false),
+                Some(true)
+            );
+        }
+        assert!(capture.owners.is_empty());
+    }
+
+    #[test]
     fn page_navigation_owns_one_ready_result_key_only_and_cannot_queue_a_selection() {
         for (vk, direction) in [
             (0x21, PageTurn::Previous),
@@ -3600,7 +3630,8 @@ mod tests {
                     );
                 }
             }
-            for (filtered, focused) in [(false, false), (true, false), (true, true)] {
+            for (filtered, focused) in [(false, false), (false, true), (true, false), (true, true)]
+            {
                 for partial in [false, true] {
                     let banner = action.banner(filtered, focused, partial);
                     assert!(banner.starts_with(action.label()));
