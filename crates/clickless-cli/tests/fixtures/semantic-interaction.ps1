@@ -3,11 +3,14 @@ param(
     [Parameter(Mandatory=$true)][string]$Evidence,
     [switch]$ParityOnly,
     [switch]$MixedDpiOnly,
+    [switch]$ClickFollowOnly,
     [string]$ExpectedSha
 )
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true') { throw 'Interaction fixture requires an isolated GitHub Actions desktop' }
-if ($ParityOnly -and $MixedDpiOnly) { throw 'Choose one isolated interaction lane' }
+if (([int]$ParityOnly.IsPresent + [int]$MixedDpiOnly.IsPresent + [int]$ClickFollowOnly.IsPresent) -gt 1) {
+    throw 'Choose one isolated interaction lane'
+}
 if ($MixedDpiOnly) {
     if ($ExpectedSha -cnotmatch '^[a-f0-9]{40}$') { throw 'Mixed-DPI test requires the exact checkout SHA' }
     $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..\..\..')).Path
@@ -557,7 +560,7 @@ try {
     $targetText = if ($ParityOnly) { 'T' + [char]0x00e9 + 'st target' } else { 'Test target' }
     $button = $form.AddButton($targetText)
     $button.SetBounds(120, 70, 200, 80)
-    if ($ParityOnly) {
+    if ($ParityOnly -or $ClickFollowOnly) {
         # U+0435 is Cyrillic, not an accented form of Latin e.
         $other = $form.AddButton('T' + [char]0x0435 + 'st decoy')
         $other.SetBounds(120, 165, 200, 65)
@@ -611,6 +614,88 @@ try {
 
     if ($MixedDpiOnly) {
         Invoke-MixedDpiFixture
+        return
+    }
+
+    if ($ClickFollowOnly) {
+        $button.FocusControl()
+        Assert-Foreground
+        function Follow-PaintCount {
+            @(Select-String -LiteralPath $readyLog -SimpleMatch 'semantic fixture: labels presented').Count
+        }
+        function Follow-Key([byte]$vk) {
+            Assert-Foreground
+            [SemanticOracle]::Key($form.Handle, $vk, $nonce)
+        }
+        function Follow-Assert([int]$first, [int]$second) {
+            if ($button.ClickCount -ne $first -or $other.ClickCount -ne $second -or
+                $button.MouseDownCount -ne $first -or $button.MouseUpCount -ne $first -or
+                $other.MouseDownCount -ne $second -or $other.MouseUpCount -ne $second -or
+                $form.ClickCount -ne ($first + $second)) {
+                throw 'Follow-through emitted a missing, duplicate, or wrong-target click'
+            }
+        }
+        Follow-Key 0x77
+        Until 'first ordinary board before optional continuation' 2000 { Has-Label }
+        $paint = Follow-PaintCount
+        Follow-Key 0x7b
+        Until 'explicit F12 switch paints without output' 1500 { (Follow-PaintCount) -gt $paint }
+        Assert-Cursor $start.X $start.Y
+        $oldSecond = Get-IndependentPoint $other
+        $other.SetBounds(225, 178, 170, 65)
+        $newSecond = Get-IndependentPoint $other
+        if ($oldSecond.X -eq $newSecond.X -or $oldSecond.Y -eq $newSecond.Y) {
+            throw 'Relocated native second target failed its independent point oracle'
+        }
+        $paint = Follow-PaintCount
+        Follow-Key 0x0d
+        Until 'explicit arm paints before first keyboard selection' 1500 { (Follow-PaintCount) -gt $paint }
+        Follow-Key 0x09
+        Until 'first control focused independently' 1500 { (Get-FocusedButton) -eq 'target' }
+        Assert-Cursor $start.X $start.Y
+        $paint = Follow-PaintCount
+        Follow-Key 0x0d
+        Until 'one click followed by labels at the relocated control' 2500 {
+            if ($button.ClickCount -ne 1 -or (Follow-PaintCount) -le $paint -or
+                -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) { return $false }
+            $bitmap = Capture-Fixture
+            try { Test-BadgePanel $bitmap $other } finally { $bitmap.Dispose() }
+        }
+        if ((Get-FocusedButton) -ne 'neither') { throw 'The next board inherited a stale highlight' }
+        $afterFirst = [SemanticOracle]::Cursor()
+        if ($afterFirst.X -ne $expectedX -or $afterFirst.Y -ne $expectedY) {
+            throw 'First click did not use the independently observed point'
+        }
+        Pump 200
+        Follow-Assert 1 0
+        Save-Fixture 'follow-through-fresh-board.png'
+        $paint = Follow-PaintCount
+        Follow-Key 0x7b
+        Until 'explicit F12 off before second action' 1500 { (Follow-PaintCount) -gt $paint }
+        $paint = Follow-PaintCount
+        Follow-Key 0x0d
+        Until 'fresh second click requires a new arm' 1500 { (Follow-PaintCount) -gt $paint }
+        Follow-Assert 1 0
+        [SemanticOracle]::ShiftTab($form.Handle, $nonce)
+        Until 'reverse Tab highlights only the relocated control' 1500 { (Get-FocusedButton) -eq 'other' }
+        Follow-Assert 1 0
+        Follow-Key 0x0d
+        Until 'separate final Enter clicks exactly once and closes the ordinary board' 2500 {
+            $p = [SemanticOracle]::Cursor()
+            $other.ClickCount -eq 1 -and $p.X -eq $newSecond.X -and $p.Y -eq $newSecond.Y -and
+                -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+        }
+        Follow-Assert 1 1
+        @{
+            first_click_at_independent_point = $true
+            same_window_new_board_after_one_activation = $true
+            fresh_relocated_control_painted = $true
+            no_inherited_highlight_or_extra_click = $true
+            second_click_requires_new_arm_navigation_and_confirm = $true
+            click_follow_disabled_closes_board = $true
+            first_button_pairs = $button.MouseUpCount
+            second_button_pairs = $other.MouseUpCount
+        } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'click-follow-result.json')
         return
     }
 

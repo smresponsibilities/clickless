@@ -158,6 +158,12 @@ jobs:
         run: |
           & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-interaction.ps1" -Executable "$env:RUNNER_TEMP\semantic-fixture-bin\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence" -ParityOnly
 
+      - name: Independent same-window click follow-through fixture
+        if: ${{ !cancelled() && steps.semantic_fixture_build.outcome == 'success' }}
+        shell: powershell
+        run: |
+          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-interaction.ps1" -Executable "$env:RUNNER_TEMP\semantic-fixture-bin\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence" -ClickFollowOnly
+
       - name: Independent WPF nested-scroll native fixture
         if: ${{ !cancelled() && steps.semantic_fixture_build.outcome == 'success' }}
         shell: pwsh

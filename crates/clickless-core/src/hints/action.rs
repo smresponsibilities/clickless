@@ -63,6 +63,31 @@ impl SemanticAction {
         }
     }
 
+    pub fn click_follow_banner(self, focused: bool, partial: bool) -> String {
+        let next = if focused { "enter acts" } else { "tab" };
+        let partial = if partial { " / partial" } else { "" };
+        format!("{} / follow / {next}{partial} / f12", self.label())
+    }
+
+    /// An advisory refresh only, after a delivered, explicitly armed click.
+    /// Never carry the hint session into text entry or password surfaces.
+    pub fn permits_click_followup(self, candidate: super::snapshot::Candidate) -> bool {
+        use super::snapshot::{PointOrigin, SemanticRole};
+        self == Self::Click(Button::Left)
+            && !candidate.is_password
+            && candidate.point_origin == PointOrigin::ProviderPoint
+            && matches!(
+                candidate.role,
+                SemanticRole::Button
+                    | SemanticRole::Link
+                    | SemanticRole::Toggle
+                    | SemanticRole::MenuItem
+                    | SemanticRole::Tab
+                    | SemanticRole::ListItem
+                    | SemanticRole::TreeItem
+            )
+    }
+
     pub fn accepts_focus_receipt(self, selected: Option<Self>, post_hover: bool) -> bool {
         self == Self::Focus && selected == Some(Self::Focus) && !post_hover
     }
@@ -71,6 +96,50 @@ impl SemanticAction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refresh_is_only_for_verified_primary_non_text_candidates() {
+        use super::super::{
+            Target,
+            snapshot::{Candidate, PointOrigin, SemanticRole},
+        };
+        let candidate = Candidate {
+            target: Target {
+                id: 1,
+                bounds: crate::grid::Rect::new(0, 0, 40, 40),
+            },
+            point: (10, 10),
+            point_origin: PointOrigin::ProviderPoint,
+            role: SemanticRole::Button,
+            is_password: false,
+        };
+        let action = SemanticAction::Click(Button::Left);
+        assert!(action.permits_click_followup(candidate));
+        for never in [
+            SemanticAction::Move,
+            SemanticAction::Focus,
+            SemanticAction::Click(Button::Right),
+            SemanticAction::Click(Button::Middle),
+        ] {
+            assert!(!never.permits_click_followup(candidate));
+        }
+        for role in [
+            SemanticRole::Edit,
+            SemanticRole::Document,
+            SemanticRole::ComboBox,
+            SemanticRole::Other,
+        ] {
+            assert!(!action.permits_click_followup(Candidate { role, ..candidate }));
+        }
+        assert!(!action.permits_click_followup(Candidate {
+            is_password: true,
+            ..candidate
+        }));
+        assert!(!action.permits_click_followup(Candidate {
+            point_origin: PointOrigin::InferredCenter,
+            ..candidate
+        }));
+    }
 
     #[test]
     fn only_the_armed_post_hover_button_may_dispatch_and_each_badge_banner_fits() {
@@ -147,6 +216,14 @@ mod tests {
                         "{banner}"
                     );
                     assert!(frame.directly_visible(1));
+                    let follow = action.click_follow_banner(focused, partial);
+                    assert!(
+                        follow.len() * 6 + 4 <= status.rect.width as usize,
+                        "{follow}"
+                    );
+                    assert_eq!(follow.contains("enter acts"), focused);
+                    assert_eq!(follow.contains("partial"), partial);
+                    assert!(follow.contains("f12"));
                 }
             }
         }

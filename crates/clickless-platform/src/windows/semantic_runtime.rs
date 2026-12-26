@@ -54,6 +54,7 @@ const ENTER: u32 = 0x0d;
 const TAB: u32 = 0x09;
 const FOCUS: u32 = 0x79; // F10, visible hints only.
 const SAVED: u32 = 0x7a; // F11, explicitly open Windows saved labels.
+const FOLLOW: u32 = 0x7b; // F12, continue ordinary same-window hints after a click.
 const UP: u32 = 0x26;
 const DOWN: u32 = 0x28;
 const LEFT: u32 = 0x25;
@@ -71,6 +72,7 @@ const QUEUE_CAP: usize = 16;
 const IPC_BUDGET: Duration = Duration::from_millis(500);
 const SESSION_BUDGET: Duration = Duration::from_secs(20);
 const MAX_SCROLL_STEPS: u8 = 12;
+const MAX_CLICK_FOLLOWUPS: u8 = 4;
 
 fn scroll_followup_deadline(now: Instant, session_end: Instant, attempted: u8) -> Option<Instant> {
     // Do not create a sub-budget shorter than one normal discovery or
@@ -126,6 +128,7 @@ enum Intent {
     Backspace,
     ToggleClick(Button),
     ToggleFocus,
+    ToggleClickFollow,
     StartSearch,
     OpenSavedLabels,
     QueryKey(u8),
@@ -204,6 +207,7 @@ struct Capture {
     search_paged: bool,
     scroll_targets: bool,
     spatial_targets: bool,
+    ordinary_targets: bool,
     layout_fallback: bool,
     result_focused: bool,
     scroll_mode: bool,
@@ -227,6 +231,7 @@ impl Capture {
             search_paged: false,
             scroll_targets: false,
             spatial_targets: false,
+            ordinary_targets: false,
             layout_fallback: false,
             result_focused: false,
             scroll_mode: false,
@@ -253,6 +258,7 @@ impl Capture {
         self.search_paged = false;
         self.scroll_targets = false;
         self.spatial_targets = false;
+        self.ordinary_targets = false;
         self.result_focused = false;
     }
 
@@ -505,6 +511,10 @@ impl Capture {
                 || alternate_button.is_some()
                 || (!self.query_mode && !self.scroll_mode && matches!(key.vk, FOCUS | SAVED))
                 || result_navigation
+                || (self.ordinary_targets
+                    && !self.query_mode
+                    && !self.scroll_mode
+                    && key.vk == FOLLOW)
                 || apply_swap
                 || turn_page.is_some()
                 || edit_query.is_some()
@@ -555,6 +565,12 @@ impl Capture {
                 Intent::OpenSavedLabels
             } else if !self.query_mode && !self.scroll_mode && key.vk == FOCUS {
                 Intent::ToggleFocus
+            } else if self.ordinary_targets
+                && !self.query_mode
+                && !self.scroll_mode
+                && key.vk == FOLLOW
+            {
+                Intent::ToggleClickFollow
             } else if let Some(button) = alternate_button {
                 Intent::ToggleClick(button)
             } else if let Some(direction) = turn_page {
@@ -617,6 +633,10 @@ enum Command {
     Verify(Verify),
     PrepareClick(Verify),
     Focus(Verify),
+    DiscoverOrdinary {
+        generation: u64,
+        until: Instant,
+    },
     DiscoverScroll {
         generation: u64,
         previous: Option<u64>,
@@ -743,6 +763,8 @@ struct Session {
     // Daemon's independently verified native hit; terminal Focus only.
     focus_native_hit: Option<usize>,
     click_positioned: bool,
+    click_follow: bool,
+    click_followups: u8,
     query: Option<QueryDraft>,
     unicode_entry: Option<UnicodeEntry>,
     submitted_query: Option<QueryDraft>,
@@ -1146,6 +1168,18 @@ impl Runtime {
                 }
                 while let Ok(command) = command_rx.recv_timeout(SESSION_BUDGET) {
                     match command {
+                        Command::DiscoverOrdinary { generation, until } => {
+                            let result = worker.discover(generation, until).map(|snapshot| {
+                                ScrollDiscovery {
+                                    snapshot,
+                                    resume: None,
+                                }
+                            });
+                            let failed = result.is_err();
+                            if reply_tx.send(Reply::Discovered(result)).is_err() || failed {
+                                break;
+                            }
+                        }
                         Command::DiscoverScroll {
                             generation,
                             previous,
@@ -1294,6 +1328,8 @@ impl Runtime {
             selected_action: None,
             focus_native_hit: None,
             click_positioned: false,
+            click_follow: false,
+            click_followups: 0,
             query: None,
             unicode_entry: None,
             submitted_query: None,
@@ -1398,6 +1434,10 @@ impl Runtime {
         } else {
             let text = if let Some(position) = page_position {
                 paged_status(position, show_focus_action)
+            } else if spatial_board && session.click_follow {
+                session
+                    .action
+                    .click_follow_banner(show_focus_action, snapshot.truncated())
             } else if spatial_board && layout_fallback {
                 let partial = if snapshot.truncated() {
                     " / partial"
@@ -1489,6 +1529,7 @@ impl Runtime {
         self.capture.search_paged = page_position.is_some();
         self.capture.scroll_targets = scroll_targets;
         self.capture.spatial_targets = spatial_targets;
+        self.capture.ordinary_targets = spatial_targets && !session.saved_board;
         self.capture.result_focused = result_focused;
         self.capture.ready = true;
         #[cfg(feature = "test-fixture-target")]
@@ -1513,7 +1554,22 @@ impl Runtime {
         {
             return Err("Saved labels move only; reopen standard hints for actions".into());
         }
+        if intent == Intent::ToggleClickFollow {
+            if session.saved_board
+                || session.scroll_mode
+                || session.query.is_some()
+                || session.submitted_query.is_some()
+                || !self.capture.ordinary_targets
+                || !self.controller.touch(scope, now)
+            {
+                return Err("Next-board mode is available only on ordinary hints".into());
+            }
+            session.click_follow =
+                !session.click_follow && session.click_followups < MAX_CLICK_FOLLOWUPS;
+            return self.redraw();
+        }
         if intent == Intent::OpenSavedLabels {
+            session.click_follow = false;
             if session.query.is_some() || session.scroll_mode || !self.controller.touch(scope, now)
             {
                 return Err("Saved labels unavailable for this window".into());
@@ -1541,6 +1597,7 @@ impl Runtime {
             return Ok(());
         }
         if intent == Intent::StartScroll {
+            session.click_follow = false;
             if session.query.is_some() {
                 return Err("Finish search before scrolling".into());
             }
@@ -1621,6 +1678,7 @@ impl Runtime {
             return Err("Choose scroll direction before selecting a region".into());
         }
         if intent == Intent::StartSearch {
+            session.click_follow = false;
             if !self.controller.touch(scope, now) {
                 return Err("Search generation expired".into());
             }
@@ -1875,7 +1933,8 @@ impl Runtime {
             | Intent::SubmitSearch
             | Intent::EraseWord
             | Intent::StartScroll
-            | Intent::ScrollDirection(_) => {
+            | Intent::ScrollDirection(_)
+            | Intent::ToggleClickFollow => {
                 return Err("Unexpected semantic query intent".into());
             }
         };
@@ -2415,12 +2474,21 @@ impl Runtime {
                 }
                 // Only the button armed in the acknowledged frame can
                 // dispatch, and only after the same post-hover verify.
-                match session
+                let action = session
                     .action
-                    .verified(session.selected_action.take(), session.click_positioned)?
-                {
+                    .verified(session.selected_action.take(), session.click_positioned)?;
+                match action {
                     Action::Click(button) => {
-                        out.click_verified_physical_button(point.0, point.1, button)?
+                        // A failed or uncertain delivery must never start a new
+                        // board. This call sends only the already verified click.
+                        out.click_verified_physical_button(point.0, point.1, button)?;
+                        if session.click_follow
+                            && !session.saved_board
+                            && session.submitted_query.is_none()
+                            && action.permits_click_followup(token.candidate)
+                        {
+                            return self.continue_after_click(clock);
+                        }
                     }
                     Action::Move => out.move_abs_physical(point.0, point.1)?,
                     Action::Focus => return Err("Native focus needs an independent receipt".into()),
@@ -2429,6 +2497,63 @@ impl Runtime {
                 Ok(())
             }
         }
+    }
+
+    fn continue_after_click(&mut self, clock: Instant) -> Result<(), String> {
+        let session = self.session.as_mut().ok_or("No semantic session")?;
+        let until = Instant::now() + IPC_BUDGET;
+        if until > session.expires
+            || session.click_followups >= MAX_CLICK_FOLLOWUPS
+            || !self.capture.active
+            || self.capture.cancelled
+            || !self.capture.queue.is_empty()
+            || self.watch.still_current(&session.local).is_err()
+        {
+            // The first click was delivered. Do not claim or recapture
+            // any destination desktop, focus, layout, or window.
+            self.stop();
+            return Ok(());
+        }
+        let request = self
+            .controller
+            .begin(
+                session.local.controller_scope(self.epoch),
+                millis(clock),
+                500,
+                10_000,
+            )
+            .map_err(|_| "Cannot begin a fresh ordinary semantic generation")?;
+        session.click_followups += 1;
+        session.click_follow = session.click_followups < MAX_CLICK_FOLLOWUPS;
+        session.click_positioned = false;
+        session.action = Action::Move;
+        session.selected_action = None;
+        session.request = request;
+        session.scope = None;
+        session.presentation = None;
+        session.focused_match = None;
+        session.verify_until = None;
+        session.discovery_until = until;
+        self.capture.ready = false;
+        self.capture.clear_results();
+        let frame = status_frame(&session.local.monitor_rects(), SemanticStatus::Scanning)?;
+        self.show(&frame)?;
+        let session = self.session.as_ref().ok_or("No semantic session")?;
+        self.watch.still_current(&session.local)?;
+        if !self.capture.active
+            || self.capture.cancelled
+            || !self.capture.queue.is_empty()
+            || Instant::now() >= until
+        {
+            return Err("Next semantic board interrupted".into());
+        }
+        session
+            .commands
+            .try_send(Command::DiscoverOrdinary {
+                generation: request.generation(),
+                until,
+            })
+            .map_err(|_| "Next semantic board unavailable".to_string())
     }
 
     fn pump_inner(
@@ -3230,6 +3355,40 @@ mod tests {
         capture.key(key(TAB, true, false), true, false, false);
         capture.key(key(ENTER, true, false), true, false, false);
         assert!(!capture.pending_matches_presentation(false));
+    }
+
+    #[test]
+    fn click_follow_toggle_is_owned_only_by_the_ready_ordinary_board() {
+        for (active, ready, ordinary, query, scroll, expected) in [
+            (false, true, true, false, false, None),
+            (true, false, false, false, false, None),
+            (true, true, false, false, false, None),
+            (true, true, true, true, false, None),
+            (true, true, true, false, true, None),
+            (
+                true,
+                true,
+                true,
+                false,
+                false,
+                Some(Intent::ToggleClickFollow),
+            ),
+        ] {
+            let mut capture = Capture::new(ACTIVATION);
+            capture.active = active;
+            capture.ready = ready;
+            capture.ordinary_targets = ordinary;
+            capture.query_mode = query;
+            capture.scroll_mode = scroll;
+            for down in [true, true, false] {
+                assert_eq!(
+                    capture.key(key(FOLLOW, down, false), true, false, false),
+                    expected.map(|_| true)
+                );
+            }
+            assert_eq!(capture.queue.pop_front(), expected);
+            assert!(capture.queue.is_empty() && capture.owners.is_empty());
+        }
     }
 
     #[test]
