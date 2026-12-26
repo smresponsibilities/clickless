@@ -11,10 +11,11 @@ on:
 # Forks, tags, protected branches and manual runs remain isolated.
 # Preserve active semantic certification runs; newer revisions queue instead.
 # Main and release pushes use run-id groups so each gate runs independently.
-# Preserve active parity certification as well: a superseded fmt runner
-# can remain in cancellation and indefinitely block later parity CI.
+# The exact owner draft #43 uses separate job queues below. Its new Windows
+# work must not sit behind another run's macOS jobs, and an active native job
+# must not lose its artifact when a new commit is pushed.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}-${{ (github.ref_type == 'tag' || github.ref_protected || (github.head_ref || github.ref_name) == 'main' || (github.head_ref || github.ref_name) == 'master' || startsWith(github.head_ref || github.ref_name, 'release') || (github.head_ref || github.ref_name) == 'feat/semantic-homerow-parity') && github.run_id || 'branch' }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}-${{ (github.ref_type == 'tag' || github.ref_protected || (github.head_ref || github.ref_name) == 'main' || (github.head_ref || github.ref_name) == 'master' || startsWith(github.head_ref || github.ref_name, 'release') || (github.head_ref || github.ref_name) == 'feat/semantic-homerow-parity' || (github.repository == 'smresponsibilities/clickless' && github.event_name == 'pull_request' && github.event.pull_request.number == 43 && github.event.pull_request.draft == true && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'feat/semantic-word-navigation')) && github.run_id || 'branch' }}
   cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' && github.ref_type != 'tag' && !github.ref_protected && (github.head_ref || github.ref_name) != 'main' && (github.head_ref || github.ref_name) != 'master' && !startsWith(github.head_ref || github.ref_name, 'release') && (github.head_ref || github.ref_name) != 'feat/semantic-element-hints' && (github.head_ref || github.ref_name) != 'feat/semantic-windows-mvp' && (github.head_ref || github.ref_name) != 'feat/semantic-homerow-parity' && !(github.repository == 'smresponsibilities/clickless' && github.event_name == 'pull_request' && github.event.pull_request.number == 43 && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'feat/semantic-word-navigation') }}
 
 env:
@@ -85,6 +86,9 @@ jobs:
   # Retain the independent Windows and Edge oracle, and separately test
   # the production worker without fixture-input authority.
   preflight-semantic:
+    concurrency:
+      group: ${{ (github.repository == 'smresponsibilities/clickless' && github.event_name == 'pull_request' && github.event.pull_request.number == 43 && github.event.pull_request.draft == true && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'feat/semantic-word-navigation') && 'clickless-ci-draft-43-native-win' || format('ci-native-{0}', github.run_id) }}
+      cancel-in-progress: false
     name: Preflight / Windows semantic runtime
     outputs:
       fixture_build_outcome: ${{ steps.semantic_fixture_build.outcome }}
@@ -246,6 +250,9 @@ jobs:
           if-no-files-found: warn
 
   build-test:
+    concurrency:
+      group: ${{ (github.repository == 'smresponsibilities/clickless' && github.event_name == 'pull_request' && github.event.pull_request.number == 43 && github.event.pull_request.draft == true && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'feat/semantic-word-navigation') && format('clickless-ci-draft-43-platform-{0}', matrix.os) || format('ci-matrix-{0}-{1}', github.run_id, matrix.os) }}
+      cancel-in-progress: false
     # Only the known same-repository draft can gather package diagnostics after
     # a real native preflight failure. This does not alter final certification.
     needs: [fmt, preflight-core, preflight-windows, preflight-semantic]
@@ -437,6 +444,14 @@ jobs:
             ${{ runner.temp }}/semantic-release-evidence/winget-production-launch-*
             ${{ runner.temp }}/semantic-release-evidence/winget-launch/installed-launch-progress.log
           if-no-files-found: error
+
+      - name: Verify Windows installer receipts before artifact publication
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.semantic_archive.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          python scripts/check_semantic_ci_gates.py --verify-artifact "$env:RUNNER_TEMP/semantic-release-evidence" --expected-source "$env:GITHUB_SHA"
+          if ($LASTEXITCODE -ne 0) { throw 'Exact checkout Windows installer evidence is incomplete' }
+          Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY 'Windows semantic release ZIP and local Scoop/WinGet receipts verified for this checkout. This does not certify mixed DPI, public package distribution, or another platform.'
 
       - name: Retain semantic release candidate and acceptance evidence
         id: semantic_evidence
@@ -762,6 +777,9 @@ jobs:
           if-no-files-found: error
 
   universal-macos:
+    concurrency:
+      group: ${{ (github.repository == 'smresponsibilities/clickless' && github.event_name == 'pull_request' && github.event.pull_request.number == 43 && github.event.pull_request.draft == true && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'feat/semantic-word-navigation') && 'clickless-ci-draft-43-universal-mac' || format('ci-universal-mac-{0}', github.run_id) }}
+      cancel-in-progress: false
     if: ${{ !cancelled() }}
     needs: [fmt, build-test]
     runs-on: macos-15-intel

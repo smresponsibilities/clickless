@@ -53,6 +53,7 @@ REQUIRED_STEPS = {
         "Audit release PE dependencies and verify archive checksum",
         "Install and uninstall audited candidate via isolated Scoop",
         "Install and uninstall audited candidate via local WinGet manifest",
+        "Verify Windows installer receipts before artifact publication",
         "Retain semantic release candidate and acceptance evidence",
         "Build and package Windows portable archive",
         "Audit Windows portable ZIP imports",
@@ -134,6 +135,34 @@ def fixture_isolation_errors(source: str) -> list[str]:
     return errors
 
 
+DRAFT_JOB_SCOPE = (
+    "github.repository == 'smresponsibilities/clickless' && github.event_name == 'pull_request' "
+    "&& github.event.pull_request.number == 43 && github.event.pull_request.draft == true "
+    "&& github.event.pull_request.head.repo.full_name == github.repository "
+    "&& github.head_ref == 'feat/semantic-word-navigation'"
+)
+DRAFT_JOB_GROUPS = {
+    "preflight-semantic": ("'clickless-ci-draft-43-native-win'", "format('ci-native-{0}', github.run_id)"),
+    "build-test": ("format('clickless-ci-draft-43-platform-{0}', matrix.os)",
+                   "format('ci-matrix-{0}-{1}', github.run_id, matrix.os)"),
+    "universal-macos": ("'clickless-ci-draft-43-universal-mac'", "format('ci-universal-mac-{0}', github.run_id)"),
+}
+
+
+def draft_job_queue_errors(source: str, jobs: dict[str, str]) -> list[str]:
+    errors = []
+    group = re.search(r"(?m)^  group: ([^\n]+)$", source)
+    if not group or f"|| ({DRAFT_JOB_SCOPE})) && github.run_id" not in group[1]:
+        errors.append("owner draft #43 Windows work can block on another run's macOS or unrelated jobs")
+    for job, (scoped, fallback) in DRAFT_JOB_GROUPS.items():
+        match = re.search(r"(?m)^    concurrency:\n      group: ([^\n]+)\n      cancel-in-progress: false$",
+                          jobs.get(job, ""))
+        expected = "${{ (" + DRAFT_JOB_SCOPE + ") && " + scoped + " || " + fallback + " }}"
+        if not match or match[1] != expected:
+            errors.append(f"unsafe or missing independent active job queue: {job}")
+    return errors
+
+
 def gate_errors(source: str, tier: str) -> list[str]:
     matches = list(re.finditer(r"(?m)^  ([a-z][\w-]+):\s*$", source))
     jobs = {
@@ -166,6 +195,7 @@ def gate_errors(source: str, tier: str) -> list[str]:
         "Audit release PE dependencies and verify archive checksum",
         "Install and uninstall audited candidate via isolated Scoop",
         "Install and uninstall audited candidate via local WinGet manifest",
+        "Verify Windows installer receipts before artifact publication",
         "Retain semantic release candidate and acceptance evidence",
         "Test",
     )
@@ -190,7 +220,13 @@ def gate_errors(source: str, tier: str) -> list[str]:
     )
     if tier == "parity" and (not cancel_line or draft_queue not in cancel_line[1]):
         errors.append("draft #43 must queue without canceling useful native acceptance evidence")
+    verifier = re.search(r"(?ms)^      - name: Verify Windows installer receipts before artifact publication\n"
+                         r"(.*?)(?=^      - |\Z)", matrix)
+    if (not verifier or '--expected-source "$env:GITHUB_SHA"' not in verifier[1]
+            or "throw 'Exact checkout Windows installer evidence is incomplete'" not in verifier[1]):
+        errors.append("Windows installer receipts need independent exact-checkout verification before upload")
     if tier == "parity":
+        errors.extend(draft_job_queue_errors(source, jobs))
         errors.extend(production_diagnostic_errors(preflight))
         errors.extend(fixture_isolation_errors(preflight))
         for gate in ("-ParityOnly", "native_nested_scroll_changes_only_selected_region", "--ignored"):
@@ -677,6 +713,16 @@ def main() -> None:
                                      "      - name: Removed WPF gate", 1)
             if not gate_errors(removed, args.tier):
                 raise ValueError("negative fixture failed to catch removed parity gate")
+            for old, replacement in (
+                ("github.event.pull_request.draft == true", "true"),
+                ("github.event.pull_request.head.repo.full_name == github.repository", "true"),
+                ("matrix.os)", "github.run_attempt)"),
+                ("      cancel-in-progress: false", "      cancel-in-progress: true"),
+            ):
+                job_guard = source.index("    concurrency:", source.index("  preflight-semantic:"))
+                mutated = source[:job_guard] + source[job_guard:].replace(old, replacement, 1)
+                if not any("independent active job queue" in err for err in gate_errors(mutated, args.tier)):
+                    raise ValueError(f"negative control failed to protect scoped job scheduling: {old}")
             for old, new in (
                 ("github.event.pull_request.draft == true", "true"),
                 ("github.event.pull_request.number == 43", "true"),
@@ -684,7 +730,7 @@ def main() -> None:
                 ("steps.semantic_cli_check.outcome == 'success'", "true"),
             ):
                 # Don't mutate a coincidentally identical guard in concurrency.
-                diagnostic_steps = source[source.index("  preflight-semantic:"):]
+                diagnostic_steps = source[source.index("      - name: Windows semantic build without fixture input"):]
                 if not production_diagnostic_errors(diagnostic_steps.replace(old, new, 1)):
                     raise ValueError(f"negative control failed to catch widened diagnostics: {old}")
             mutable = source.replace(
