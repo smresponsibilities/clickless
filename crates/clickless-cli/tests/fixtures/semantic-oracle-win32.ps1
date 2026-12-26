@@ -210,6 +210,10 @@ public static class SemanticOracle {
     public static bool VisibleOverlay(string title, uint expectedPid) {
         return FindOwnedWindow(title, expectedPid, true) != IntPtr.Zero;
     }
+    public static RECT VisibleOverlayBounds(string title, uint expectedPid) {
+        return OwnedBounds(FindOwnedWindow(title, expectedPid, true), expectedPid);
+    }
+
     public static bool OwnsWindow(string title, uint expectedPid) {
         return FindOwnedWindow(title, expectedPid, false) != IntPtr.Zero;
     }

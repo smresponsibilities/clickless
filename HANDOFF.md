@@ -90,3 +90,7 @@ A stable Windows layout that cannot supply the ordinary unmodified Latin labels 
 ## Direct non-Latin letters in Windows F7 (#43)
 
 An off-hook, non-mutating `ToUnicodeEx` fallback is used only for unmodified A–Z virtual-key slots that cannot be proven to represent Latin letters. It accepts one valid mapped character only after a strict, modifier-free round-trip through `VkKeyScanExW`; invalid, dead-key, multi-character, or unverified responses do not change the query. The exact existing activation, focus/layout, name privacy and native output rules remain. The WinForms Cyrillic-vs-Latin F7 test is authored and still requires isolated Windows execution; see [Homerow parity](docs/semantic-homerow-parity.md#type-direct-non-latin-letters-into-windows-name-search).
+
+## Readable non-ASCII Windows F7 draft (#43)
+
+For Latin accents, Cyrillic and Greek, the explicit query editor now uses a checked native grayscale glyph row inside the existing non-activating window. Other scripts, missing glyphs, non-grayscale or blank masks and text that does not fit keep the original code-point preview. This is presentation only: no provider names, actions, focus or target geometry are involved. The isolated WinForms native pixel oracle is authored and requires an actual Windows run; the pure mask tests independently check unchanged bytes outside the inset and refuse bad or transparent input.

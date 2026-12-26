@@ -1180,6 +1180,8 @@ label = "g"
             Until 'worker ready for Cyrillic F7 query' 3500 { (Worker-PreparedCount) -gt $workerBeforeSearch }
             $beforeCyrillicMetrics = @(Select-String -LiteralPath $readyLog -SimpleMatch $nameMetrics).Count
             $beforeCyrillicField = $field.Text
+            $localizedDraftPaint = 'semantic fixture: localized draft painted'
+            $beforeCyrillicPaint = @(Select-String -LiteralPath $readyLog -SimpleMatch $localizedDraftPaint).Count
             [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
             Until 'ordinary Cyrillic-layout hints before F7' 2000 { Has-Label }
             [SemanticOracle]::Key($form.Handle, 0x76, $nonce)
@@ -1187,6 +1189,53 @@ label = "g"
             foreach ($letter in $cyrillicWord.ToCharArray()) {
                 [SemanticOracle]::Key($form.Handle, ([SemanticFixtureHost]::PlainFixtureLetter($letter, $russian)), $nonce)
                 Pump 30
+            }
+            Until 'native Cyrillic draft glyph layer complete' 1500 {
+                @(Select-String -LiteralPath $readyLog -SimpleMatch $localizedDraftPaint).Count -eq ($beforeCyrillicPaint + 4)
+            }
+            # Read only the actual opaque query row of the isolated
+            # daemon's foreground-owned overlay, not a private desktop.
+            Assert-Foreground
+            $bounds = [SemanticOracle]::VisibleOverlayBounds($labelTitle, [uint32]$daemon.Id)
+            $queryWidth = $bounds.Right - $bounds.Left
+            if ($bounds.Bottom - $bounds.Top -ne 108 -or $queryWidth -lt 320 -or $queryWidth -gt 768) {
+                throw 'Native Unicode preview did not paint a bounded query-only frame'
+            }
+            $queryCrop = New-Object Drawing.Bitmap($queryWidth, 36)
+            $queryGraphics = [Drawing.Graphics]::FromImage($queryCrop)
+            try {
+                $queryDc = $queryGraphics.GetHdc()
+                try {
+                    [SemanticOracle]::Capture($queryDc, $bounds.Left, ($bounds.Top + 36), $queryWidth, 36)
+                } finally { $queryGraphics.ReleaseHdc($queryDc) }
+                Assert-Foreground
+                $afterCrop = [SemanticOracle]::VisibleOverlayBounds($labelTitle, [uint32]$daemon.Id)
+                if ($afterCrop.Left -ne $bounds.Left -or $afterCrop.Top -ne $bounds.Top -or
+                    $afterCrop.Right -ne $bounds.Right -or $afterCrop.Bottom -ne $bounds.Bottom) {
+                    throw 'Query capture failed the native overlay bounds witness'
+                }
+                $leftInk = $queryWidth
+                $rightInk = -1
+                for ($x = 4; $x -lt $queryWidth - 4; $x++) {
+                    for ($y = 4; $y -lt 32; $y++) {
+                        $pixel = $queryCrop.GetPixel($x,$y)
+                        if ($pixel.R -ge 185 -and $pixel.G -ge 185 -and $pixel.B -ge 185) {
+                            $leftInk = [Math]::Min($leftInk, $x)
+                            $rightInk = [Math]::Max($rightInk, $x)
+                        }
+                    }
+                }
+                # Four glyphs and a caret are much narrower than the
+                # code-point fallback of four Unicode code points.
+                $inkWidth = $rightInk - $leftInk + 1
+                if ($inkWidth -lt 22 -or $inkWidth -gt 110 -or
+                    [Math]::Abs(($leftInk + $rightInk) - $queryWidth) -gt 10) {
+                    throw 'Composited draft row was blank, off-center or still showing code point text'
+                }
+                $queryCrop.Save((Join-Path $Evidence 'parity-cyrillic-native-draft.png'), [Drawing.Imaging.ImageFormat]::Png)
+            } finally {
+                $queryGraphics.Dispose()
+                $queryCrop.Dispose()
             }
             $still = [SemanticOracle]::Cursor()
             if ($still.X -ne $nonLatinStart.X -or $still.Y -ne $nonLatinStart.Y -or
@@ -1335,6 +1384,7 @@ label = "g"
             no_latin_layout_tab_and_separate_enter_moved_to_exact_point_without_click = $true
             direct_cyrillic_search_matched_only_real_name_after_explicit_submit = $true
             direct_cyrillic_input_and_result_highlight_never_dispatched = $true
+            direct_cyrillic_draft_painted_bounded_native_glyphs = $true
             ranked_search_pages_showed_disjoint_results = $true
             ranked_keyboard_edges_crossed_both_directions_without_output = $true
             page_change_cleared_previously_armed_click = $true

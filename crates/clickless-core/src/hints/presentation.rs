@@ -2,7 +2,7 @@
 use super::geometry::{intersection, place_badge_with};
 use super::search::{MAX_TYPED_QUERY, QueryDraft, UnicodeEntry, is_query_character, swap_preview};
 use super::{Hint, MAX_TARGETS};
-use crate::backend::overlay::frame_bounds;
+use crate::backend::overlay::{LABEL_RGB, PANEL_RGB, RenderTarget, frame_bounds};
 use crate::grid::{OverlayCell, OverlayFrame, Rect};
 
 const MAX_PIXELS: i64 = 16_777_216;
@@ -15,11 +15,109 @@ pub struct SemanticFrame {
     frame: OverlayFrame,
     direct: Vec<u64>,
     overflow: Vec<String>,
+    native_query: Option<NativeQuery>,
+}
+
+/// Presentation-only text from the user's explicit F7 draft. It cannot
+/// produce labels or enter a provider, selection, or diagnostics.
+pub struct NativeQuery {
+    rect: Rect,
+    text: String,
+}
+
+impl std::fmt::Debug for NativeQuery {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.debug_struct("NativeQuery")
+            .field("rect", &self.rect)
+            .finish_non_exhaustive()
+    }
+}
+
+impl NativeQuery {
+    pub fn rect(&self) -> Rect {
+        self.rect
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Replace only an opaque, inset query row with a proved grayscale
+    /// coverage mask. Validate the entire mask before changing a pixel.
+    /// Reject ClearType color fringing, blank/missing text, stale geometry,
+    /// out-of-bounds bytes and forged sizes without losing the raster fallback.
+    pub fn apply_grayscale_mask(&self, target: &mut RenderTarget, pixels: &[u8]) -> bool {
+        let Some((left, top, width, height)) = self.pixel_geometry(target) else {
+            return false;
+        };
+        let grayscale = |px: &[u8; 4]| px[0] == px[1] && px[0] == px[2];
+        if pixels.len() != width * height * 4
+            || !pixels.as_chunks::<4>().0.iter().all(grayscale)
+            || !pixels.as_chunks::<4>().0.iter().any(|px| px[0] >= 128)
+        {
+            return false;
+        }
+        let blend = |lo: u8, hi: u8, coverage: u16| {
+            ((u16::from(lo) * (255 - coverage) + u16::from(hi) * coverage + 127) / 255) as u8
+        };
+        let stride = target.width as usize * 4;
+        let row_start = |row| (top + row) * stride + left * 4;
+        if (0..height).any(|row| {
+            let start = row_start(row);
+            target.pixels[start..start + width * 4]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[3] != 255)
+        }) {
+            return false;
+        }
+        for (row, mask) in pixels.chunks_exact(width * 4).enumerate() {
+            let start = row_start(row);
+            let dest = &mut target.pixels[start..start + width * 4];
+            for (to, from) in dest
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(mask.as_chunks::<4>().0)
+            {
+                let coverage = u16::from(from[0]); // The GDI alpha byte is unspecified.
+                to.copy_from_slice(&[
+                    blend(PANEL_RGB.2, LABEL_RGB.2, coverage),
+                    blend(PANEL_RGB.1, LABEL_RGB.1, coverage),
+                    blend(PANEL_RGB.0, LABEL_RGB.0, coverage),
+                    255,
+                ]);
+            }
+        }
+        true
+    }
+
+    fn pixel_geometry(&self, target: &RenderTarget) -> Option<(usize, usize, usize, usize)> {
+        let left = usize::try_from(self.rect.x.checked_sub(target.origin.0)?).ok()?;
+        let top = usize::try_from(self.rect.y.checked_sub(target.origin.1)?).ok()?;
+        let width = usize::try_from(self.rect.width).ok()?;
+        let height = usize::try_from(self.rect.height).ok()?;
+        let w = target.width as usize;
+        let h = target.height as usize;
+        (width > 0
+            && width <= 768
+            && height > 0
+            && height <= 36
+            && left.checked_add(width)? <= w
+            && top.checked_add(height)? <= h
+            && w.checked_mul(h)?.checked_mul(4)? == target.pixels.len())
+        .then_some((left, top, width, height))
+    }
 }
 
 impl SemanticFrame {
     pub fn frame(&self) -> &OverlayFrame {
         &self.frame
+    }
+
+    pub fn native_query(&self) -> Option<&NativeQuery> {
+        self.native_query.as_ref()
     }
 
     pub fn directly_visible(&self, target_id: u64) -> bool {
@@ -436,6 +534,7 @@ pub fn semantic_frame_with_status<'a>(
         frame,
         direct,
         overflow,
+        native_query: None,
     })
 }
 
@@ -603,7 +702,23 @@ pub fn search_edit_frame(
     } else {
         query_at_caret(draft)
     };
-    search_rows(monitors, title, Some((&preview, help)))
+    let mut frame = search_rows(monitors, title, Some((&preview, help)))?;
+    // A bounded left-to-right first version. Never substitute complex
+    // scripts or supplementary characters with unproven fallback glyphs.
+    // Their existing code-point preview remains available.
+    let allow_simple = |ch: char| {
+        ch.is_ascii()
+            || matches!(ch, '\u{00c0}'..='\u{024f}' | '\u{0300}'..='\u{052f}' | '\u{1e00}'..='\u{1eff}')
+    };
+    if !draft.as_str().is_ascii() && draft.as_str().chars().all(allow_simple) {
+        let (before, after) = draft.around_caret();
+        let row = frame.frame.cells[1].rect;
+        frame.native_query = Some(NativeQuery {
+            rect: Rect::new(row.x + 2, row.y + 1, row.width - 4, row.height - 2),
+            text: format!("{before}|{after}"),
+        });
+    }
+    Ok(frame)
 }
 
 /// Scalar entry has no badges: Enter can insert but not query/click.
@@ -661,7 +776,7 @@ pub fn status_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hints::{HintSession, Target};
+    use crate::hints::{HintSession, Target, search::QueryEdit};
 
     #[test]
     fn search_privacy_status_never_draws_eligible_buttons() {
@@ -938,6 +1053,85 @@ mod tests {
         assert_eq!(pending.frame().cells[0].label, "searching / esc");
         assert!(search_frame(&[monitor], "\u{202e}", SearchPanel::Edit).is_err());
         assert!(search_frame(&[monitor], &"x".repeat(25), SearchPanel::Edit).is_err());
+    }
+
+    #[test]
+    fn readable_non_ascii_preview_is_query_only_with_exact_grapheme_caret_and_safe_fallback() {
+        let monitor = Rect::new(-640, -108, 640, 108);
+        let mut draft = QueryDraft::default();
+        for ch in "те\u{0301}ст".chars() {
+            assert!(draft.insert(ch));
+        }
+        draft.edit(QueryEdit::Start);
+        draft.edit(QueryEdit::Right);
+        draft.edit(QueryEdit::Right);
+        let frame = search_edit_frame(&[monitor], &draft, SearchPanel::Edit).unwrap();
+        let native = frame.native_query().unwrap();
+        assert_eq!(native.text(), "те\u{0301}|ст");
+        assert_eq!(native.rect(), Rect::new(-638, -71, 636, 34));
+        assert!(frame.frame.cells[1].label.contains("u+0442"));
+        assert!(frame.direct.is_empty() && frame.overflow.is_empty());
+        assert!(!format!("{native:?}").contains("те"));
+        assert!(!frame.directly_visible(1));
+        assert!(frame.focused_target().is_none());
+
+        let pending = search_edit_frame(&[monitor], &draft, SearchPanel::Pending).unwrap();
+        assert!(pending.native_query().is_none());
+        for query in ["plain", "परीक्षा", "测试", "בדיקה"] {
+            let mut draft = QueryDraft::default();
+            for ch in query.chars().filter(|&ch| is_query_character(ch)) {
+                assert!(draft.insert(ch));
+            }
+            let frame = search_edit_frame(&[monitor], &draft, SearchPanel::Edit).unwrap();
+            assert!(frame.native_query().is_none());
+        }
+    }
+
+    #[test]
+    fn native_mask_changes_only_the_expected_opaque_row_and_rejects_invalid_masks() {
+        use crate::backend::overlay::{OverlayTheme, render_frame_with_theme};
+        let monitor = Rect::new(-320, -108, 320, 108);
+        let mut draft = QueryDraft::default();
+        assert!(draft.insert('т'));
+        let frame = search_edit_frame(&[monitor], &draft, SearchPanel::Edit).unwrap();
+        let native = frame.native_query().unwrap();
+        let theme = OverlayTheme {
+            panel_alpha: 255,
+            ..OverlayTheme::default()
+        };
+        let orig = render_frame_with_theme(frame.frame(), &theme).unwrap();
+        let mut target = orig.clone();
+        let rect = native.rect();
+        let mut mask = vec![0; (rect.width * rect.height * 4) as usize];
+        assert!(!native.apply_grayscale_mask(&mut target, &mask));
+        assert_eq!(target, orig);
+        mask[..4].copy_from_slice(&[255, 127, 255, 0]);
+        assert!(!native.apply_grayscale_mask(&mut target, &mask));
+        assert_eq!(target, orig);
+        mask[..4].copy_from_slice(&[255, 255, 255, 0]);
+        assert!(!native.apply_grayscale_mask(&mut target, &mask[4..]));
+        assert_eq!(target, orig);
+        let alpha = (37 * target.width as usize + 2) * 4 + 3;
+        target.pixels[alpha] = 0;
+        let forged = target.clone();
+        assert!(!native.apply_grayscale_mask(&mut target, &mask));
+        assert_eq!(target, forged);
+        target = orig.clone();
+        assert!(native.apply_grayscale_mask(&mut target, &mask));
+        assert_eq!(target.pixel(rect.x, rect.y), Some([255, 246, 240, 255]));
+        assert_eq!(target.pixel(rect.x + 1, rect.y), Some([38, 28, 24, 255]));
+        for y in monitor.y..monitor.y + monitor.height {
+            for x in monitor.x..monitor.x + monitor.width {
+                if !rect.contains(x, y) {
+                    assert_eq!(target.pixel(x, y), orig.pixel(x, y));
+                }
+            }
+        }
+        let mut mismatched = orig;
+        mismatched.origin.0 += 4;
+        let unchanged = mismatched.clone();
+        assert!(!native.apply_grayscale_mask(&mut mismatched, &mask));
+        assert_eq!(mismatched, unchanged);
     }
 
     #[test]

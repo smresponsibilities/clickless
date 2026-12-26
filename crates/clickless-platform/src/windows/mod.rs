@@ -8,6 +8,8 @@ pub mod home_window;
 pub mod lifecycle;
 #[cfg(windows)]
 pub mod overlay;
+#[cfg(all(windows, feature = "semantic-hints"))]
+mod overlay_query;
 pub mod practice;
 #[cfg(windows)]
 pub mod practice_dialog;
