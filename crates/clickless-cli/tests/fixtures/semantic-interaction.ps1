@@ -202,23 +202,31 @@ function Get-FocusedButton {
         return 'neither'
     } finally { $image.Dispose() }
 }
-function Get-VisibleSearchPage($controls) {
-    if (-not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) { return }
-    $image = Capture-Fixture
-    try {
-        for ($entry = 0; $entry -lt $controls.Count; $entry++) {
-            if (Test-BadgePanel $image $controls[$entry]) { $entry }
-        }
-    } finally { $image.Dispose() }
-}
-function Get-VisibleSearchFocus($controls, $indices) {
-    if (-not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) { return }
-    $image = Capture-Fixture
-    try {
-        $focused = @($indices | Where-Object { Test-FocusedBadge $image $controls[$_] })
-        if ($focused.Count -gt 1) { throw 'Search painted more than one focus badge' }
-        if ($focused.Count -eq 1) { return $focused[0] }
-    } finally { $image.Dispose() }
+function Get-RankedSearchPaint($controls) {
+    $visible = [Collections.Generic.List[int]]::new()
+    $focused = -1
+    if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) {
+        $image = Capture-Fixture
+        try {
+            for ($entry = 0; $entry -lt $controls.Count; $entry++) {
+                $left = $controls[$entry].Left
+                $top = $controls[$entry].Top
+                $paint = [SemanticOracle]::RankedBadgePaint(
+                    $image.GetPixel($left + 3, $top + 3).ToArgb(),
+                    $image.GetPixel($left + 57, $top + 3).ToArgb(),
+                    $image.GetPixel($left + 3, $top + 30).ToArgb(),
+                    $image.GetPixel($left + 7, $top + 7).ToArgb())
+                if ($paint -eq 0) { continue }
+                $visible.Add($entry)
+                if ($paint -eq 2) {
+                    if ($focused -ge 0) { throw 'Search painted more than one focus badge' }
+                    $focused = $entry
+                }
+            }
+        } finally { $image.Dispose() }
+    }
+    # Correlate both witnesses from the same frame, never a second repaint.
+    return [pscustomobject]@{ visible = $visible.ToArray(); focused = $focused }
 }
 function Test-DoubleGlyph($bitmap, $control, [string]$code) {
     $glyphs = @{
@@ -1435,38 +1443,41 @@ label = "g"
         Pump 100
         [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
         Until 'all 14 new WinForms controls have physical labels' 2500 {
-            @(Get-VisibleSearchPage $paging).Count -eq 14
+            (Get-RankedSearchPaint $paging).visible.Count -eq 14
         }
         foreach ($vk in @(0x76, 0x50, 0x41, 0x47, 0x49, 0x4e, 0x47, 0x0d)) {
             [SemanticOracle]::Key($form.Handle, [byte]$vk, $nonce)
             Pump 85
         }
         Until 'first bounded page of 12 ranked labels' 2500 {
-            @(Get-VisibleSearchPage $paging).Count -eq 12
+            (Get-RankedSearchPaint $paging).visible.Count -eq 12
         }
-        $firstPage = @(Get-VisibleSearchPage $paging)
+        $firstPage = (Get-RankedSearchPaint $paging).visible
         [SemanticOracle]::Key($form.Handle, 0x22, $nonce)
         Until 'last page has exactly the two omitted results' 1500 {
-            $next = @(Get-VisibleSearchPage $paging)
+            $next = (Get-RankedSearchPaint $paging).visible
             $next.Count -eq 2 -and @($next | Where-Object { $firstPage -contains $_ }).Count -eq 0
         }
-        $lastPage = @(Get-VisibleSearchPage $paging)
+        $lastPage = (Get-RankedSearchPaint $paging).visible
         $script:initialEdge = $null
         [SemanticOracle]::Key($form.Handle, 0x09, $nonce)
         Until 'first result on the last page is independently highlighted' 1500 {
-            $script:initialEdge = Get-VisibleSearchFocus $paging $lastPage
-            $null -ne $script:initialEdge
+            $paint = Get-RankedSearchPaint $paging
+            if (($paint.visible -join ',') -ne ($lastPage -join ',') -or
+                $paint.focused -ne $lastPage[0]) { return $false }
+            $script:initialEdge = $paint.focused
+            return $true
         }
         [SemanticOracle]::ShiftTab($form.Handle, $nonce)
-        Until 'reverse tab crosses back to a visible result on the first page' 1500 {
-            ((@(Get-VisibleSearchPage $paging) -join ',') -eq ($firstPage -join ',')) -and
-                ($null -ne (Get-VisibleSearchFocus $paging $firstPage))
+        Until 'reverse tab highlights the last visible result on the first page' 1500 {
+            $paint = Get-RankedSearchPaint $paging
+            (($paint.visible -join ',') -eq ($firstPage -join ',')) -and $paint.focused -eq $firstPage[-1]
         }
         Save-Fixture 'parity-ranked-edge-backward.png'
         [SemanticOracle]::Key($form.Handle, 0x28, $nonce)
         Until 'Down crosses forward to the same first visible last-page result' 1500 {
-            ((@(Get-VisibleSearchPage $paging) -join ',') -eq ($lastPage -join ',')) -and
-                ((Get-VisibleSearchFocus $paging $lastPage) -eq $script:initialEdge)
+            $paint = Get-RankedSearchPaint $paging
+            (($paint.visible -join ',') -eq ($lastPage -join ',')) -and $paint.focused -eq $script:initialEdge
         }
         Save-Fixture 'parity-ranked-edge-forward.png'
         $afterEdge = [SemanticOracle]::Cursor()
@@ -1476,7 +1487,8 @@ label = "g"
         }
         [SemanticOracle]::Key($form.Handle, 0x24, $nonce)
         Until 'Home restores precisely the first set without choosing' 1500 {
-            (@(Get-VisibleSearchPage $paging) -join ',') -eq ($firstPage -join ',')
+            $paint = Get-RankedSearchPaint $paging
+            (($paint.visible -join ',') -eq ($firstPage -join ',')) -and $paint.focused -eq -1
         }
         # Arm Click explicitly on page one; End must discard that mode and
         # focus. A later page-two Tab/Enter uses the new Move state only.
@@ -1484,7 +1496,8 @@ label = "g"
         Pump 100
         [SemanticOracle]::Key($form.Handle, 0x23, $nonce)
         Until 'End restores the last set with no stale focus' 1500 {
-            (@(Get-VisibleSearchPage $paging) -join ',') -eq ($lastPage -join ',')
+            $paint = Get-RankedSearchPaint $paging
+            (($paint.visible -join ',') -eq ($lastPage -join ',')) -and $paint.focused -eq -1
         }
         $beforePagedAction = [SemanticOracle]::Cursor()
         if ($beforePagedAction.X -ne $pageStartPoint.X -or $beforePagedAction.Y -ne $pageStartPoint.Y -or
@@ -1494,13 +1507,11 @@ label = "g"
         [SemanticOracle]::Key($form.Handle, 0x09, $nonce)
         $script:pagedFocus = $null
         Until 'Tab paints the newly chosen target on the last page' 1500 {
-            $image = Capture-Fixture
-            try {
-                $focus = @($lastPage | Where-Object { Test-FocusedBadge $image $paging[$_] })
-                if ($focus.Count -ne 1) { return $false }
-                $script:pagedFocus = $paging[$focus[0]]
-                return $true
-            } finally { $image.Dispose() }
+            $paint = Get-RankedSearchPaint $paging
+            if (($paint.visible -join ',') -ne ($lastPage -join ',') -or
+                $paint.focused -ne $lastPage[0]) { return $false }
+            $script:pagedFocus = $paging[$paint.focused]
+            return $true
         }
         $pageDestination = Get-IndependentPoint $script:pagedFocus
         [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
@@ -1511,6 +1522,15 @@ label = "g"
         if ($form.ClickCount -ne $pageStartClicks) {
             throw 'A Click armed on the previous page escaped onto the new target'
         }
+        [ordered]@{
+            first_page_count = $firstPage.Count
+            last_page_count = $lastPage.Count
+            reverse_highlighted_exact_first_page_edge = $true
+            forward_highlighted_exact_last_page_edge = $true
+            page_jump_cleared_previous_focus = $true
+            navigation_no_pointer_or_click = $true
+            final_enter_verified_pointer_only = $true
+        } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'ranked-page-navigation-result.json')
         @{
             focus_armed_without_output = $true
             exact_focus_without_move_or_click = $true

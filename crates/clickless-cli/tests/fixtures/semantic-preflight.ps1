@@ -48,6 +48,7 @@ try {
 } finally { [IO.File]::Delete($knownFile) }
 . (Join-Path $PSScriptRoot 'semantic-oracle-win32.ps1')
 Test-SemanticPaintedBadgeDecoder
+Test-SemanticRankedBadgePaint
 . (Join-Path $PSScriptRoot 'semantic-scroll-receipt.ps1')
 Test-SemanticScrollReceipt
 . (Join-Path $PSScriptRoot 'semantic-alias-package.ps1')

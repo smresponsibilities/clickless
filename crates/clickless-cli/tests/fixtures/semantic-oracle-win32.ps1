@@ -231,6 +231,24 @@ public static class SemanticOracle {
         if (!GetCursorPos(out p)) throw new InvalidOperationException("GetCursorPos failed");
         return p;
     }
+    private static bool RgbNear(int rgb, int expected) {
+        return Math.Abs(((rgb >> 16) & 255) - ((expected >> 16) & 255)) <= 3 &&
+               Math.Abs(((rgb >> 8) & 255) - ((expected >> 8) & 255)) <= 3 &&
+               Math.Abs((rgb & 255) - (expected & 255)) <= 3;
+    }
+
+    // Three separated interior-border samples plus a quiet interior pixel.
+    // The active badge has a different whole-panel color on the white
+    // WinForms fixture. Never count a single amber pixel as a result.
+    public static int RankedBadgePaint(int topLeft, int topRight, int lowerLeft, int interior) {
+        const int panel = 0x181c26, border = 0xffc440, activated = 0xffe5ac;
+        if (RgbNear(topLeft, panel) && RgbNear(topRight, panel) &&
+            RgbNear(lowerLeft, panel) && RgbNear(interior, panel)) return 1;
+        if (RgbNear(topLeft, border) && RgbNear(topRight, border) &&
+            RgbNear(lowerLeft, border) && RgbNear(interior, activated)) return 2;
+        return 0;
+    }
+
     // Independent binary pixel oracle for already painted 64 x 36 badges.
     // Letters and glyph rows are fixtures, not read from Clickless, IPC,
     // target IDs, clipboard or provider attributes.
@@ -366,4 +384,17 @@ function Test-SemanticPaintedBadgeDecoder {
         }
     }
     Write-Host 'Semantic badge pixel preflight passed (three real shapes, four negative controls)'
+}
+
+# This uses only color values, so it also runs before a desktop is opened.
+function Test-SemanticRankedBadgePaint {
+    if ([SemanticOracle]::RankedBadgePaint(0x181c26,0x181c26,0x181c26,0x181c26) -ne 1 -or
+        [SemanticOracle]::RankedBadgePaint(0xffc440,0xffc440,0xffc440,0xffe5ac) -ne 2 -or
+        [SemanticOracle]::RankedBadgePaint(0xffffff,0xffffff,0xffffff,0xffffff) -ne 0 -or
+        [SemanticOracle]::RankedBadgePaint(0xffc440,0xffffff,0xffffff,0xffe5ac) -ne 0 -or
+        [SemanticOracle]::RankedBadgePaint(0xffc440,0xffc440,0xffc440,0xffffff) -ne 0 -or
+        [SemanticOracle]::RankedBadgePaint(0x181c26,0x181c26,0x181c26,0xffffff) -ne 0) {
+        throw 'Ranked page pixel oracle did not distinguish ordinary, focused and absent badges'
+    }
+    Write-Host 'Ranked page oracle passed (two positive and four negative controls)'
 }

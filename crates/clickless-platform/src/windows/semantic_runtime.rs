@@ -308,6 +308,18 @@ impl Capture {
         )
     }
 
+    // New key ownership must not outlive the foreground that painted
+    // the board. The regular key path still drains prior captured
+    // releases/repeats, but cannot claim new keys in the replacement app.
+    fn key_scope_allows(
+        &self,
+        key: HookKey,
+        origin: Option<(usize, u64)>,
+        current: Option<(usize, u64)>,
+    ) -> bool {
+        key.injected || !key.down || !self.active || (origin.is_some() && origin == current)
+    }
+
     // Enter on a still-presented selection belongs to the board, even
     // when a layout change means we can only discard it. Do not turn that
     // confirmation into a default-button press in the underlying app.
@@ -941,21 +953,34 @@ impl Runtime {
             down,
             injected,
         };
-        let stale_layout_scope = if allowed && down && was_active {
-            self.session
-                .as_ref()
-                .filter(|session| !session.local.input_layout_current())
-                .map(|session| session.local.activation_stamp())
+        // A foreground change can beat the next full scope/layout poll.
+        // Use only the cheap original HWND + event stamp in the hook.
+        let (origin, current) = if allowed && down && was_active && !hook_key.injected {
+            (
+                self.session
+                    .as_ref()
+                    .map(|session| session.local.activation_stamp())
+                    .or(self.activation_stamp),
+                self.watch.activation_stamp().ok(),
+            )
         } else {
-            None
+            (None, None)
         };
-        if let Some(origin) = stale_layout_scope
-            && hook_key.vk == ENTER
+        let allowed = allowed && self.capture.key_scope_allows(hook_key, origin, current);
+        let layout_changed = allowed
+            && down
+            && was_active
             && !hook_key.injected
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|session| !session.local.input_layout_current());
+        if layout_changed
+            && hook_key.vk == ENTER
             && self.capture.discard_stale_confirmation(
                 hook_key,
                 modifiers,
-                self.watch.activation_stamp().ok() == Some(origin),
+                self.watch.activation_stamp().ok() == origin,
             )
         {
             #[cfg(feature = "test-fixture-target")]
@@ -964,7 +989,7 @@ impl Runtime {
             }
             return Some(true);
         }
-        let allowed = allowed && stale_layout_scope.is_none();
+        let allowed = allowed && !layout_changed;
         let outcome = if self.status_lease.is_some() {
             self.capture.key_during_status(hook_key, allowed, modifiers)
         } else {
@@ -2704,6 +2729,55 @@ mod tests {
             discovery_until: now + IPC_BUDGET,
             session_until: now + SESSION_BUDGET,
         }
+    }
+
+    #[test]
+    fn changed_foreground_allows_new_app_keys_but_drains_captured_release() {
+        for current in [Some((57, 17)), Some((42, 19)), None] {
+            let mut capture = Capture::new(ACTIVATION);
+            let origin = Some((42, 17));
+            capture.active = true;
+            capture.ready = true;
+            capture.search_results = true;
+            capture.result_focused = true;
+            let tab = key(TAB, true, false);
+            assert!(capture.owners.down(tab.id, Owner::Captured).fresh);
+            let enter = key(ENTER, true, false);
+            let allowed = capture.key_scope_allows(enter, origin, current);
+            assert!(!allowed);
+            assert_eq!(
+                capture.key(key(ENTER, true, false), false, false, false),
+                None
+            );
+            assert!(!capture.active && capture.cancelled && capture.queue.is_empty());
+            assert_eq!(
+                capture.key(key(TAB, true, false), false, false, false),
+                Some(true)
+            );
+            assert_eq!(
+                capture.key(key(TAB, false, false), false, false, false),
+                Some(true)
+            );
+            assert_eq!(
+                capture.key(key(ENTER, false, false), false, false, false),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn current_key_scope_requires_a_witness_even_before_first_presentation() {
+        let mut capture = Capture::new(ACTIVATION);
+        capture.active = true;
+        let typed = key(0x41, true, false);
+        let origin = Some((42, 17));
+        assert!(capture.key_scope_allows(typed, origin, origin));
+        assert!(!capture.key_scope_allows(typed, None, None));
+        assert!(!capture.key_scope_allows(typed, origin, Some((42, 18))));
+        assert!(capture.key_scope_allows(key(0x41, false, false), origin, None));
+        assert!(capture.key_scope_allows(key(0x41, true, true), origin, None));
+        capture.cancel();
+        assert!(capture.key_scope_allows(typed, None, None));
     }
 
     #[test]
