@@ -79,19 +79,23 @@ function Badge-Painted([int]$x, [int]$y, [int[]]$rows, [string]$screenshot = '')
         $bitmap.Dispose()
     }
 }
-function Inner-Focused {
+function Inner-Focused([string]$screenshot = '') {
     Assert-Foreground
     if (-not (Overlay-Visible)) { return $false }
-    $bitmap = New-Object Drawing.Bitmap(1, 1)
+    $bitmap = New-Object Drawing.Bitmap(64, 36)
     $graphics = [Drawing.Graphics]::FromImage($bitmap)
     try {
         $dc = $graphics.GetHdc()
-        try { [SemanticOracle]::Capture($dc, ($before[0]+2), ($before[1]+2), 1, 1) }
+        try { [SemanticOracle]::Capture($dc, $before[0], $before[1], 64, 36) }
         finally { $graphics.ReleaseHdc($dc) }
         Assert-Foreground
-        $pixel = $bitmap.GetPixel(0, 0)
-        return ($pixel.R -ge 252 -and [Math]::Abs([int]$pixel.G - 196) -le 3 -and
-                [Math]::Abs([int]$pixel.B - 64) -le 3)
+        $pixel = $bitmap.GetPixel(2, 2)
+        $active = ($pixel.R -ge 252 -and [Math]::Abs([int]$pixel.G - 196) -le 3 -and
+                  [Math]::Abs([int]$pixel.B - 64) -le 3)
+        if ($active -and $screenshot.Length -gt 0) {
+            $bitmap.Save((Join-Path $Evidence $screenshot), [Drawing.Imaging.ImageFormat]::Png)
+        }
+        return $active
     } finally {
         $graphics.Dispose()
         $bitmap.Dispose()
@@ -205,27 +209,33 @@ try {
         $now = @(Read-Numbers 'scroll-oracle' 8)
         $now.Count -eq 8 -and $now[4] -gt 0 -and
             (Has-Marker 'semantic fixture: new scroll labels presented step=1') -and
-            (Badge-Painted $before[0] $before[1] $d 'scroll-chain-step1.png')
+            ((Inner-Focused 'scroll-chain-step1.png') -or (Badge-Painted $before[0] $before[1] $d 'scroll-chain-step1.png'))
     }
     $first = @(Read-Numbers 'scroll-oracle' 8)
     Start-Sleep -Milliseconds 250
     Assert-Offsets $first[4]
-    # A successful scroll invalidates the preceding paint and focus.
-    # A new direction by itself still cannot target the previous region.
+    # A newly highlighted inner badge is optional: if native re-identification
+    # did not fit the deadline, a bare Enter cannot act and the user must
+    # explicitly refocus. In neither path may the preceding key or F5 scroll.
+    $reidentified = Inner-Focused
     Send-Key 0x74
     Start-Sleep -Milliseconds 125
-    if (Inner-Focused) { throw 'Inner region carried focus across native discovery' }
-    Send-Key 0x0d
-    Start-Sleep -Milliseconds 125
     Assert-Offsets $first[4]
-    Focus-InnerByTab
+    if ($reidentified) {
+        if (-not (Inner-Focused)) { throw 'Direction changed a freshly verified scroll highlight' }
+    } else {
+        Send-Key 0x0d
+        Start-Sleep -Milliseconds 125
+        Assert-Offsets $first[4]
+        Focus-InnerByTab
+    }
     Assert-Offsets $first[4]
     Send-Key 0x0d
     Wait-For 'explicit second effect and another fresh badge' 2000 {
         $now = @(Read-Numbers 'scroll-oracle' 8)
         $now.Count -eq 8 -and $now[4] -gt $first[4] -and
             (Has-Marker 'semantic fixture: new scroll labels presented step=2') -and
-            (Badge-Painted $before[0] $before[1] $d 'scroll-chain-step2.png')
+            ((Inner-Focused 'scroll-chain-step2.png') -or (Badge-Painted $before[0] $before[1] $d 'scroll-chain-step2.png'))
     }
     $second = @(Read-Numbers 'scroll-oracle' 8)
     if ([Math]::Abs(2 * ($second[4] - $first[4]) - $before[7]) -gt 3) {
@@ -247,7 +257,9 @@ try {
         keyboard_forward_and_reverse_focus_without_output = $true
         region_edge_and_unavailable_axis_confirmed_no_dispatch = $true
         fresh_direction_and_selection_recovered_without_reactivation = $true
-        enter_before_direction_and_after_rediscovery_had_no_effect = $true
+        enter_before_direction_had_no_effect = $true
+        fresh_inner_continuation_observed = $reidentified
+        when_continuation_unavailable_manual_refocus_required = (-not $reidentified)
         two_separate_enters_verified_on_fresh_painted_inner_badges = $true
         escape_closed_chain = $true
         unchanged_cursor_and_zero_clicks = $true

@@ -17,7 +17,9 @@ use clickless_core::hints::presentation::{
     SearchPanel, SemanticFrame, SemanticStatus, search_edit_frame, search_frame,
     semantic_frame_with_status, status_frame, unicode_entry_frame,
 };
-use clickless_core::hints::scroll::{ScrollBlock, ScrollDirection, ScrollReceipt};
+use clickless_core::hints::scroll::{
+    ScrollBlock, ScrollDirection, ScrollDiscovery, ScrollReceipt, ScrollResumeAnchor,
+};
 use clickless_core::hints::search::{
     PageTurn, QueryDraft, QueryEdit, SearchAnswer, SearchPage, SearchStep, UnicodeEntry,
     attest_swap,
@@ -81,6 +83,7 @@ fn scroll_followup_deadline(now: Instant, session_end: Instant, attempted: u8) -
 struct ScrollChain {
     direction: Option<ScrollDirection>,
     blocked: Option<ScrollBlock>,
+    resume_anchor: Option<ScrollResumeAnchor>,
     attempts: u8,
     #[cfg(feature = "test-fixture-target")]
     applied: u8,
@@ -95,6 +98,7 @@ impl ScrollChain {
     fn clear_choice(&mut self) {
         self.direction = None;
         self.blocked = None;
+        self.resume_anchor = None;
     }
 
     // Only after the matching one-shot token has been consumed, never on a
@@ -102,6 +106,7 @@ impl ScrollChain {
     fn record(&mut self, blocked: Option<ScrollBlock>) {
         self.attempts = self.attempts.saturating_add(1);
         self.blocked = blocked;
+        self.resume_anchor = None;
         if blocked.is_some() {
             self.direction = None;
         }
@@ -559,6 +564,7 @@ enum Command {
     Focus(Verify),
     DiscoverScroll {
         generation: u64,
+        previous: Option<u64>,
         until: Instant,
     },
     Scroll {
@@ -578,7 +584,7 @@ enum Command {
 }
 
 enum Reply {
-    Discovered(Result<DiscoverySnapshot, String>),
+    Discovered(Result<ScrollDiscovery, String>),
     Verified(Result<SelectionToken, String>),
     ClickPrepared(Result<SelectionToken, String>),
     Searched(Result<SearchAnswer, String>),
@@ -1080,13 +1086,23 @@ impl Runtime {
                         return;
                     }
                 };
-                if reply_tx.send(Reply::Discovered(Ok(snapshot))).is_err() {
+                if reply_tx
+                    .send(Reply::Discovered(Ok(ScrollDiscovery {
+                        snapshot,
+                        resume: None,
+                    })))
+                    .is_err()
+                {
                     return;
                 }
                 while let Ok(command) = command_rx.recv_timeout(SESSION_BUDGET) {
                     match command {
-                        Command::DiscoverScroll { generation, until } => {
-                            let result = worker.discover_scroll(generation, until);
+                        Command::DiscoverScroll {
+                            generation,
+                            previous,
+                            until,
+                        } => {
+                            let result = worker.discover_scroll_board(generation, previous, until);
                             let failed = result.is_err();
                             if reply_tx.send(Reply::Discovered(result)).is_err() || failed {
                                 break;
@@ -1102,9 +1118,9 @@ impl Runtime {
                             if reply_tx.send(Reply::Scrolled(result)).is_err() || failed {
                                 break;
                             }
-                            // Retain the authenticated channel, not the
-                            // consumed native generation. Its only next
-                            // action can follow an explicit fresh scan.
+                            // The authenticated channel is still scoped.
+                            // An applied action may leave a read-only focus
+                            // witness, never a reusable native selection.
                         }
                         Command::SavedLabels { generation, until } => {
                             let result = worker.saved_labels(generation, until);
@@ -1249,10 +1265,14 @@ impl Runtime {
     }
 
     fn redraw(&mut self) -> Result<(), String> {
-        self.redraw_with_edge_focus(None)
+        self.redraw_with_focus(None, None)
     }
 
-    fn redraw_with_edge_focus(&mut self, backward_edge: Option<bool>) -> Result<(), String> {
+    fn redraw_with_focus(
+        &mut self,
+        backward_edge: Option<bool>,
+        scroll_offer: Option<u64>,
+    ) -> Result<(), String> {
         #[cfg(feature = "test-fixture-target")]
         let layout_started = Instant::now();
         let snapshot = self
@@ -1281,6 +1301,28 @@ impl Runtime {
                 }
             )
         };
+        let scroll_banner = |focused| {
+            let direction = session.scroll.direction.map(ScrollDirection::name);
+            let help = match (direction, focused) {
+                (Some(_), true) => "enter scrolls / tab",
+                (Some(_), false) => "tab or label",
+                (None, true) => "choose direction / tab",
+                (None, false) => "tab / arrows pgup pgdn / f4 f5",
+            };
+            let suffix = if snapshot.truncated() {
+                " / partial"
+            } else {
+                ""
+            };
+            if let Some(blocked) = session.scroll.blocked {
+                format!("{} / choose direction{suffix}", blocked.caption())
+            } else {
+                direction.map_or_else(
+                    || format!("{help}{suffix}"),
+                    |direction| format!("{direction} / {help}{suffix}"),
+                )
+            }
+        };
         let mut frame = if session.saved_board {
             semantic_frame_with_status(
                 self.controller.visible(),
@@ -1289,26 +1331,7 @@ impl Runtime {
                 Some("saved labels / move only / esc"),
             )?
         } else if session.scroll_mode {
-            let direction = session.scroll.direction.map(ScrollDirection::name);
-            let help = match (direction, session.focused_match) {
-                (Some(_), Some(_)) => "enter scrolls / tab",
-                (Some(_), None) => "tab or label",
-                (None, Some(_)) => "choose direction / tab",
-                (None, None) => "tab / arrows pgup pgdn / f4 f5",
-            };
-            let suffix = if snapshot.truncated() {
-                " / partial"
-            } else {
-                ""
-            };
-            let status = if let Some(blocked) = session.scroll.blocked {
-                format!("{} / choose direction{suffix}", blocked.caption())
-            } else {
-                direction.map_or_else(
-                    || format!("{help}{suffix}"),
-                    |direction| format!("{direction} / {help}{suffix}"),
-                )
-            };
+            let status = scroll_banner(session.focused_match.is_some() || scroll_offer.is_some());
             semantic_frame_with_status(
                 self.controller.visible(),
                 &monitors,
@@ -1334,8 +1357,21 @@ impl Runtime {
         };
         let wanted_focus = match backward_edge {
             Some(backward) => frame.step_ranked(&session.ranked_matches, backward),
-            None => session.focused_match,
+            None => session
+                .focused_match
+                .or_else(|| scroll_offer.filter(|&id| frame.directly_visible(id))),
         };
+        if scroll_offer.is_some() && wanted_focus.is_none() {
+            // An overflowed region cannot inherit focus. Paint the same
+            // new snapshot unarmed, with no Enter hint.
+            let status = scroll_banner(false);
+            frame = semantic_frame_with_status(
+                self.controller.visible(),
+                &monitors,
+                snapshot.truncated(),
+                Some(&status),
+            )?;
+        }
         if backward_edge.is_some() && wanted_focus.is_none() {
             // No focus means the crowd cannot advertise Enter. Its existing
             // paging/navigation keys still let the user reach another page.
@@ -1457,6 +1493,7 @@ impl Runtime {
                 .commands
                 .try_send(Command::DiscoverScroll {
                     generation: request.generation(),
+                    previous: None,
                     until,
                 })
                 .map_err(|_| "Semantic scroll discovery unavailable".to_string())?;
@@ -1710,7 +1747,7 @@ impl Runtime {
                 session.selected_action = None;
                 session.focused_match = None;
                 self.capture.clear_results();
-                return self.redraw_with_edge_focus(edge_focus);
+                return self.redraw_with_focus(edge_focus, None);
             }
             Intent::ActivateResult => {
                 let focused = session
@@ -2014,7 +2051,7 @@ impl Runtime {
                         &DiscoverCounts::default(),
                     );
                 }
-                let snapshot = result?;
+                let ScrollDiscovery { snapshot, resume } = result?;
                 let scope = self.watch.correlate(
                     &session.local,
                     &snapshot,
@@ -2052,6 +2089,20 @@ impl Runtime {
                 }
                 let partial =
                     snapshot.truncated() || candidates.len() != snapshot.candidates().len();
+                let anchor = session.scroll.resume_anchor.take();
+                let offer = if let Some(resume) = resume {
+                    if !session.scroll_mode
+                        || partial
+                        || session.scroll.direction.is_none()
+                        || session.scroll.blocked.is_some()
+                        || !anchor.is_some_and(|anchor| anchor.accepts(&snapshot, resume))
+                    {
+                        return Err("Unexpected native scroll continuity".into());
+                    }
+                    Some(resume.target_id)
+                } else {
+                    None
+                };
                 let snapshot = DiscoverySnapshot::new(
                     snapshot.worker_epoch(),
                     snapshot.generation(),
@@ -2079,7 +2130,7 @@ impl Runtime {
                     .scroll_mode
                     .then_some(session.scroll.blocked)
                     .flatten();
-                self.redraw()?;
+                self.redraw_with_focus(None, offer)?;
                 #[cfg(feature = "test-fixture-target")]
                 if let Some(trace) = &trace {
                     trace.mark(DiscoverPhase::Painted, &DiscoverCounts::default());
@@ -2119,6 +2170,9 @@ impl Runtime {
                 session.focused_match = None;
                 self.capture.clear_results();
                 session.scroll.record(observed.blocked);
+                if observed.blocked.is_none() {
+                    session.scroll.resume_anchor = Some(ScrollResumeAnchor::from_token(requested));
+                }
                 let now = Instant::now();
                 let Some(until) =
                     scroll_followup_deadline(now, session.expires, session.scroll.attempts)
@@ -2154,6 +2208,7 @@ impl Runtime {
                     .commands
                     .try_send(Command::DiscoverScroll {
                         generation: request.generation(),
+                        previous: session.scroll.resume_anchor.map(|anchor| anchor.generation),
                         until,
                     })
                     .map_err(|_| "Semantic scroll discovery unavailable".to_string())?;

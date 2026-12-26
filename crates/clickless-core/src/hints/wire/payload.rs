@@ -2,7 +2,7 @@
 //! Counts and exact lengths are validated before allocating vectors.
 use super::{FrameError, MAX_PAYLOAD};
 use crate::grid::Rect;
-use crate::hints::scroll::{ScrollBlock, ScrollReceipt};
+use crate::hints::scroll::{ScrollBlock, ScrollDiscovery, ScrollReceipt, ScrollResume};
 use crate::hints::search::{MAX_TYPED_QUERY, SearchAnswer};
 use crate::hints::snapshot::{
     Candidate, CoordinateSpace, DiscoverySnapshot, MAX_MONITORS, Monitor, PointOrigin,
@@ -267,6 +267,43 @@ pub fn decode_snapshot(payload: &[u8]) -> Result<DiscoverySnapshot, FrameError> 
     .map_err(|_| FrameError::BadIdentity)
 }
 
+/// Original read-only snapshots have no suffix. Only the scroll follow-up
+/// command may return the predecessor and target ID of a new visual offer.
+pub fn encode_scroll_discovery(reply: &ScrollDiscovery) -> Result<Vec<u8>, FrameError> {
+    let mut bytes = encode_snapshot(&reply.snapshot);
+    if let Some(resume) = reply.resume {
+        if resume.candidate(&reply.snapshot).is_none() {
+            return Err(FrameError::BadIdentity);
+        }
+        bytes.extend_from_slice(&resume.previous_generation.to_le_bytes());
+        bytes.extend_from_slice(&resume.target_id.to_le_bytes());
+    }
+    Ok(bytes)
+}
+
+pub fn decode_scroll_discovery(bytes: &[u8]) -> Result<ScrollDiscovery, FrameError> {
+    if let Ok(snapshot) = decode_snapshot(bytes) {
+        return Ok(ScrollDiscovery {
+            snapshot,
+            resume: None,
+        });
+    }
+    let base_len = bytes.len().checked_sub(16).ok_or(FrameError::WrongLength)?;
+    let (base, suffix) = bytes.split_at(base_len);
+    let snapshot = decode_snapshot(base)?;
+    let resume = ScrollResume {
+        previous_generation: u64::from_le_bytes(suffix[..8].try_into().unwrap()),
+        target_id: u64::from_le_bytes(suffix[8..].try_into().unwrap()),
+    };
+    if resume.candidate(&snapshot).is_none() {
+        return Err(FrameError::BadIdentity);
+    }
+    Ok(ScrollDiscovery {
+        snapshot,
+        resume: Some(resume),
+    })
+}
+
 pub fn encode_token(token: SelectionToken) -> Vec<u8> {
     let mut out = Vec::with_capacity(TOKEN_BYTES);
     out.extend_from_slice(&token.worker_epoch.to_le_bytes());
@@ -437,6 +474,88 @@ mod tests {
         };
         assert_eq!(decode_token(&encode_token(token)).unwrap(), token);
         assert!(!bytes.windows(13).any(|part| part == b"FakeSecret#99"));
+    }
+
+    #[test]
+    fn scroll_discovery_only_accepts_a_new_matching_scroll_candidate() {
+        let sample = snapshot(1);
+        let fresh_scroll = |partial| {
+            DiscoverySnapshot::new(
+                sample.worker_epoch(),
+                5,
+                sample.window(),
+                sample.coordinate_space(),
+                sample.monitors().to_vec(),
+                vec![Candidate {
+                    target: Target {
+                        id: 41,
+                        bounds: Rect::new(0, 0, 32, 32),
+                    },
+                    point: (10, 10),
+                    point_origin: PointOrigin::InferredCenter,
+                    role: SemanticRole::Other,
+                    is_password: false,
+                }],
+            )
+            .unwrap()
+            .with_truncated(partial)
+        };
+        let resume = ScrollResume {
+            previous_generation: 4,
+            target_id: 41,
+        };
+        let old = encode_snapshot(&fresh_scroll(false));
+        assert!(decode_scroll_discovery(&old).unwrap().resume.is_none());
+        let wire = encode_scroll_discovery(&ScrollDiscovery {
+            snapshot: fresh_scroll(false),
+            resume: Some(resume),
+        })
+        .unwrap();
+        assert_eq!(wire.len(), old.len() + 16);
+        assert!(decode_snapshot(&wire).is_err());
+        let decoded = decode_scroll_discovery(&wire).unwrap();
+        assert_eq!(decoded.resume, Some(resume));
+        assert_eq!(decoded.snapshot, fresh_scroll(false));
+        assert!(
+            encode_scroll_discovery(&ScrollDiscovery {
+                snapshot: fresh_scroll(true),
+                resume: Some(resume),
+            })
+            .is_err()
+        );
+        for outcome in [
+            ScrollResume {
+                previous_generation: 0,
+                ..resume
+            },
+            ScrollResume {
+                previous_generation: 5,
+                ..resume
+            },
+            ScrollResume {
+                previous_generation: u64::MAX,
+                ..resume
+            },
+            ScrollResume {
+                target_id: 0,
+                ..resume
+            },
+            ScrollResume {
+                target_id: 42,
+                ..resume
+            },
+        ] {
+            let mut bytes = old.clone();
+            bytes.extend_from_slice(&outcome.previous_generation.to_le_bytes());
+            bytes.extend_from_slice(&outcome.target_id.to_le_bytes());
+            assert!(decode_scroll_discovery(&bytes).is_err());
+        }
+        for cut in old.len() + 1..wire.len() {
+            assert!(decode_scroll_discovery(&wire[..cut]).is_err());
+        }
+        let mut extra = wire;
+        extra.push(0xcb);
+        assert!(decode_scroll_discovery(&extra).is_err());
     }
 
     #[test]

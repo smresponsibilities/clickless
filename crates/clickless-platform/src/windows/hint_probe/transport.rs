@@ -7,13 +7,14 @@ mod pipe;
 use clickless_core::hints::alias_book::{
     AliasPreview, AliasPreviewReport, MAX_RULES, ResolvedLabels,
 };
-use clickless_core::hints::scroll::ScrollReceipt;
+use clickless_core::hints::scroll::{ScrollDiscovery, ScrollReceipt};
 use clickless_core::hints::search::SearchAnswer;
 use clickless_core::hints::snapshot::{DiscoverySnapshot, SelectionToken};
 use clickless_core::hints::wire::payload::{
-    SelectionSource, decode_scroll_receipt, decode_search_answer, decode_snapshot, decode_token,
-    decode_verification, encode_scroll_receipt, encode_search_answer, encode_snapshot,
-    encode_token, encode_verification,
+    SelectionSource, decode_scroll_discovery, decode_scroll_receipt, decode_search_answer,
+    decode_snapshot, decode_token, decode_verification, encode_scroll_discovery,
+    encode_scroll_receipt, encode_search_answer, encode_snapshot, encode_token,
+    encode_verification,
 };
 use clickless_core::hints::wire::{HEADER_LEN, Header, Kind};
 use std::time::{Duration, Instant};
@@ -143,25 +144,36 @@ pub fn worker_entry() -> Option<Result<(), String>> {
                     Ok(Vec::new())
                 }
                 Kind::Discover | Kind::DiscoverScroll => (|| {
-                    let generation = u64::from_le_bytes(
-                        payload
-                            .as_slice()
-                            .try_into()
-                            .map_err(|_| "Invalid discovery request")?,
-                    );
+                    let (generation, suffix) = payload
+                        .split_at_checked(8)
+                        .ok_or("Invalid discovery request")?;
+                    let generation = u64::from_le_bytes(generation.try_into().unwrap());
                     if generation == 0 {
                         return Err("Invalid discovery generation".into());
                     }
+                    let previous = if suffix.is_empty() {
+                        None
+                    } else if request.kind == Kind::DiscoverScroll && suffix.len() == 8 {
+                        let previous = u64::from_le_bytes(suffix.try_into().unwrap());
+                        if previous == 0 || previous.checked_add(1) != Some(generation) {
+                            return Err("Invalid discovery generation".into());
+                        }
+                        Some(previous)
+                    } else {
+                        return Err("Invalid discovery request".into());
+                    };
                     if provider.is_none() {
                         provider = Some(open_provider(fixture)?);
                     }
                     let session = provider.as_mut().ok_or("Provider unavailable")?;
-                    let (snapshot, _) = if request.kind == Kind::DiscoverScroll {
-                        session.discover_scroll(request.epoch, generation)?
+                    if request.kind == Kind::DiscoverScroll {
+                        let reply = session.discover_scroll(request.epoch, generation, previous)?;
+                        encode_scroll_discovery(&reply)
+                            .map_err(|_| "Invalid scroll snapshot".into())
                     } else {
-                        session.discover(request.epoch, generation)?
-                    };
-                    Ok(encode_snapshot(&snapshot))
+                        let (snapshot, _) = session.discover(request.epoch, generation)?;
+                        Ok(encode_snapshot(&snapshot))
+                    }
                 })(),
                 Kind::PreviewSavedLabels => (|| {
                     let generation = u64::from_le_bytes(
@@ -444,19 +456,37 @@ impl Worker {
         generation: u64,
         until: Instant,
     ) -> Result<DiscoverySnapshot, String> {
+        Ok(self
+            .discover_scroll_board(generation, None, until)?
+            .snapshot)
+    }
+
+    pub(crate) fn discover_scroll_board(
+        &mut self,
+        generation: u64,
+        previous: Option<u64>,
+        until: Instant,
+    ) -> Result<ScrollDiscovery, String> {
         let epoch = self.epoch;
-        self.transact(
-            Kind::DiscoverScroll,
-            &generation.to_le_bytes(),
-            until,
-            |bytes| {
-                let snapshot = decode_snapshot(bytes).map_err(|_| "Invalid scroll snapshot")?;
-                if snapshot.worker_epoch() != epoch || snapshot.generation() != generation {
-                    return Err("Stale scroll discovery reply".into());
-                }
-                Ok(snapshot)
-            },
-        )
+        let mut payload = generation.to_le_bytes().to_vec();
+        if let Some(id) = previous {
+            if id == 0 || id.checked_add(1) != Some(generation) {
+                return Err("Invalid discovery generation".into());
+            }
+            payload.extend_from_slice(&id.to_le_bytes());
+        }
+        self.transact(Kind::DiscoverScroll, &payload, until, |bytes| {
+            let reply = decode_scroll_discovery(bytes).map_err(|_| "Invalid scroll snapshot")?;
+            if reply.snapshot.worker_epoch() != epoch
+                || reply.snapshot.generation() != generation
+                || reply
+                    .resume
+                    .is_some_and(|offer| Some(offer.previous_generation) != previous)
+            {
+                return Err("Stale scroll discovery reply".into());
+            }
+            Ok(reply)
+        })
     }
 
     pub fn scroll(

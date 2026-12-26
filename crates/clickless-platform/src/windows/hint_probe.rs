@@ -33,7 +33,9 @@ use clickless_core::hints::alias_book::{
     AliasPreview, AliasPreviewReport, AliasRouteStatus, ResolvedLabels,
 };
 use clickless_core::hints::geometry::{provisional_center, reported_point_bounds, visible_bounds};
-use clickless_core::hints::scroll::{ScrollDirection, ScrollReceipt};
+use clickless_core::hints::scroll::{
+    ScrollDirection, ScrollDiscovery, ScrollReceipt, ScrollResume, ScrollResumeAnchor,
+};
 use clickless_core::hints::search::{MAX_NAME_BYTES, SearchAnswer};
 use clickless_core::hints::search_witness::{NAME_CHANGED, SearchWitnesses};
 use clickless_core::hints::snapshot::{
@@ -496,6 +498,18 @@ struct RetainedCandidate {
     runtime_id: Vec<i32>,
 }
 
+// Short-lived, local evidence of an applied one-shot scroll. Carries no
+// selection token, can never act, and is spent on the next discovery only.
+struct ScrollWitness {
+    anchor: ScrollResumeAnchor,
+    element: IUIAutomationElement,
+    runtime_id: Vec<i32>,
+    native_role: ::windows::Win32::UI::Accessibility::UIA_CONTROLTYPE_ID,
+    live_rect: Rect,
+    window_bounds: Rect,
+    displays: Vec<super::display::Display>,
+}
+
 struct RetainedGeneration {
     epoch: u64,
     generation: u64,
@@ -523,6 +537,7 @@ enum VerifyMode {
 /// apartment. No method can inject pointer or keyboard input.
 pub struct ProbeSession {
     retained: Option<RetainedGeneration>,
+    last_scroll: Option<ScrollWitness>,
     fixture: Option<(HWND, WindowIdentity)>,
     automation: IUIAutomation2,
     watch: foreground::Watch,
@@ -572,6 +587,7 @@ impl ProbeSession {
         }
         Ok(Self {
             retained: None,
+            last_scroll: None,
             fixture,
             automation,
             watch,
@@ -621,6 +637,7 @@ impl ProbeSession {
 
     pub fn cancel(&mut self) {
         self.retained = None;
+        self.last_scroll = None;
     }
 
     pub fn discover(
@@ -628,6 +645,7 @@ impl ProbeSession {
         epoch: u64,
         generation: u64,
     ) -> Result<(DiscoverySnapshot, usize), String> {
+        self.last_scroll = None;
         self.discover_mode(epoch, generation, false)
     }
 
@@ -635,8 +653,78 @@ impl ProbeSession {
         &mut self,
         epoch: u64,
         generation: u64,
-    ) -> Result<(DiscoverySnapshot, usize), String> {
-        self.discover_mode(epoch, generation, true)
+        previous: Option<u64>,
+    ) -> Result<ScrollDiscovery, String> {
+        let witness = self.last_scroll.take();
+        let started = Instant::now();
+        let (snapshot, _) = self.discover_mode(epoch, generation, true)?;
+        let Some((witness, fresh)) = witness.as_ref().zip(self.retained.as_ref()) else {
+            return Ok(ScrollDiscovery {
+                snapshot,
+                resume: None,
+            });
+        };
+        let support = witness.anchor;
+        let revision = fresh.snapshot_window.revision;
+        let mut resume = None;
+        // Do not spend the tail of the existing 500 ms supervisor budget
+        // on optional continuity; the old element may require a COM call.
+        if previous == Some(support.generation)
+            && !snapshot.truncated()
+            && support.worker_epoch == epoch
+            && support.window == snapshot.window()
+            && support.generation.checked_add(1) == Some(generation)
+            && witness.window_bounds == fresh.window_bounds
+            && witness.displays == fresh.displays
+            && started.elapsed() < Duration::from_millis(100)
+        {
+            let mut matched = fresh
+                .candidates
+                .values()
+                .filter(|candidate| candidate.runtime_id == witness.runtime_id);
+            if let (Some(candidate), None) = (matched.next(), matched.next()) {
+                let offered = ScrollResume {
+                    previous_generation: support.generation,
+                    target_id: candidate.candidate.target.id,
+                };
+                if support.accepts(&snapshot, offered)
+                    && unsafe { candidate.element.CachedControlType() }.ok()
+                        == Some(witness.native_role)
+                {
+                    self.guard(fresh.window, started, revision)?;
+                    // A stale retained provider object is not a witness,
+                    // even if a newly found element recycled its RuntimeId.
+                    let old_live = unsafe { witness.element.CurrentBoundingRectangle() }
+                        .ok()
+                        .map(|rect| {
+                            Rect::new(
+                                i64::from(rect.left),
+                                i64::from(rect.top),
+                                i64::from(rect.right) - i64::from(rect.left),
+                                i64::from(rect.bottom) - i64::from(rect.top),
+                            )
+                        });
+                    if old_live == Some(witness.live_rect)
+                        && started.elapsed() < Duration::from_millis(100)
+                        && unsafe {
+                            self.automation
+                                .CompareElements(&witness.element, &candidate.element)
+                        }
+                        .is_ok_and(|same| same.as_bool())
+                    {
+                        resume = Some(offered);
+                    }
+                    self.guard(fresh.window, started, revision)?;
+                    if WindowIdentity::capture(fresh.window)? != fresh.identity
+                        || window_bounds(fresh.window)? != fresh.window_bounds
+                        || super::display::displays() != fresh.displays
+                    {
+                        return Err("Native window or display identity changed".into());
+                    }
+                }
+            }
+        }
+        Ok(ScrollDiscovery { snapshot, resume })
     }
 
     fn discover_mode(
@@ -1299,6 +1387,7 @@ impl ProbeSession {
     ) -> Result<ScrollReceipt, String> {
         use windows_sys::Win32::System::SystemInformation::GetTickCount64;
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        self.last_scroll = None;
         if self.fixture.is_some() {
             return Err("Read-only fixture scope cannot scroll".into());
         }
@@ -1482,6 +1571,15 @@ impl ProbeSession {
             unsafe { pattern.Scroll(horizontal, vertical) }
                 .map_err(|_| "Native scroll delivery uncertain")?;
         }
+        self.last_scroll = Some(ScrollWitness {
+            anchor: ScrollResumeAnchor::from_token(token),
+            element: element.clone(),
+            runtime_id: retained.runtime_id.clone(),
+            native_role: role,
+            live_rect: bounds,
+            window_bounds: generation.window_bounds,
+            displays: generation.displays,
+        });
         Ok(ScrollReceipt {
             token,
             blocked: None,

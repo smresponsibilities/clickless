@@ -48,6 +48,72 @@ pub struct ScrollReceipt {
     pub blocked: Option<ScrollBlock>,
 }
 
+/// A proposed visual continuation, not a selection or action token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScrollResume {
+    pub previous_generation: u64,
+    pub target_id: u64,
+}
+
+impl ScrollResume {
+    pub fn candidate(
+        self,
+        snapshot: &super::snapshot::DiscoverySnapshot,
+    ) -> Option<&super::snapshot::Candidate> {
+        use super::snapshot::{PointOrigin, SemanticRole};
+        if self.previous_generation == 0
+            || self.previous_generation.checked_add(1) != Some(snapshot.generation())
+            || self.target_id == 0
+            || snapshot.truncated()
+        {
+            return None;
+        }
+        snapshot.candidates().iter().find(|row| {
+            row.target.id == self.target_id
+                && row.role == SemanticRole::Other
+                && row.point_origin == PointOrigin::InferredCenter
+                && !row.is_password
+        })
+    }
+}
+
+pub struct ScrollDiscovery {
+    pub snapshot: super::snapshot::DiscoverySnapshot,
+    pub resume: Option<ScrollResume>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScrollResumeAnchor {
+    pub worker_epoch: u64,
+    pub generation: u64,
+    pub window: super::snapshot::WindowIdentity,
+    pub region: crate::grid::Rect,
+}
+
+impl ScrollResumeAnchor {
+    pub fn from_token(token: super::snapshot::SelectionToken) -> Self {
+        Self {
+            worker_epoch: token.worker_epoch,
+            generation: token.generation,
+            window: token.window,
+            region: token.candidate.target.bounds,
+        }
+    }
+
+    pub fn accepts(
+        self,
+        snapshot: &super::snapshot::DiscoverySnapshot,
+        resume: ScrollResume,
+    ) -> bool {
+        self.worker_epoch == snapshot.worker_epoch()
+            && self.window == snapshot.window()
+            && self.generation == resume.previous_generation
+            && resume
+                .candidate(snapshot)
+                .is_some_and(|candidate| candidate.target.bounds == self.region)
+    }
+}
+
 impl ScrollDirection {
     pub fn decode(value: u8) -> Option<Self> {
         match value {
@@ -207,6 +273,114 @@ mod tests {
         for invalid in [-1.0, 101.0, f64::INFINITY, f64::NAN] {
             assert_eq!(HalfPageDown.half_page_destination(invalid, 30.0), None);
         }
+    }
+
+    #[test]
+    fn scroll_continuation_needs_new_scope_correlated_candidate_and_exact_geometry() {
+        use crate::grid::Rect;
+        use crate::hints::{
+            Target,
+            snapshot::{
+                Candidate, CoordinateSpace, DiscoverySnapshot, Monitor, PointOrigin, SemanticRole,
+                WindowIdentity,
+            },
+        };
+        let rect = Rect::new(8, 30, 40, 40);
+        let window = WindowIdentity {
+            token: 1,
+            process_id: 4,
+            process_creation: 2,
+            revision: 3,
+        };
+        let anchor = ScrollResumeAnchor {
+            worker_epoch: 7,
+            generation: 9,
+            window,
+            region: rect,
+        };
+        let offer = ScrollResume {
+            previous_generation: 9,
+            target_id: 99,
+        };
+        let snapshot =
+            |epoch, generation, window, bounds: Rect, role, point_origin, candidate_id| {
+                DiscoverySnapshot::new(
+                    epoch,
+                    generation,
+                    window,
+                    CoordinateSpace::WindowsPhysicalPixels,
+                    vec![Monitor {
+                        bounds: Rect::new(0, 0, 180, 160),
+                        scale_percent: 100,
+                    }],
+                    vec![Candidate {
+                        target: Target {
+                            id: candidate_id,
+                            bounds,
+                        },
+                        point: (bounds.x + 2, bounds.y + 2),
+                        point_origin,
+                        role,
+                        is_password: false,
+                    }],
+                )
+                .unwrap()
+            };
+        let scroller = |epoch, generation, window, bounds, candidate_id| {
+            snapshot(
+                epoch,
+                generation,
+                window,
+                bounds,
+                SemanticRole::Other,
+                PointOrigin::InferredCenter,
+                candidate_id,
+            )
+        };
+        let fresh = scroller(7, 10, window, rect, 99);
+        assert!(anchor.accepts(&fresh, offer));
+        assert!(!anchor.accepts(
+            &fresh,
+            ScrollResume {
+                previous_generation: 8,
+                ..offer
+            }
+        ));
+        assert!(!anchor.accepts(
+            &scroller(7, 10, window, rect, 99).with_truncated(true),
+            offer
+        ));
+        assert!(!anchor.accepts(&scroller(7, 9, window, rect, 99), offer));
+        assert!(!anchor.accepts(&scroller(7, 11, window, rect, 99), offer));
+        assert!(!anchor.accepts(&scroller(8, 10, window, rect, 99), offer));
+        assert!(!anchor.accepts(
+            &scroller(
+                7,
+                10,
+                WindowIdentity {
+                    revision: 4,
+                    ..window
+                },
+                rect,
+                99
+            ),
+            offer
+        ));
+        assert!(!anchor.accepts(
+            &scroller(7, 10, window, Rect::new(9, 30, 40, 40), 99),
+            offer
+        ));
+        assert!(!anchor.accepts(&scroller(7, 10, window, rect, 3), offer));
+        let non_scroll = snapshot(
+            7,
+            10,
+            window,
+            rect,
+            SemanticRole::Button,
+            PointOrigin::ProviderPoint,
+            99,
+        );
+        assert!(!anchor.accepts(&non_scroll, offer));
     }
 
     #[test]
