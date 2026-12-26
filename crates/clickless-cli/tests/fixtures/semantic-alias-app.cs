@@ -3,6 +3,7 @@ using System;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Interop;
 
 internal static class SemanticAliasApp
 {
@@ -19,12 +20,29 @@ internal static class SemanticAliasApp
         var panel = new Canvas();
         AutomationProperties.SetAutomationId(panel, "ClicklessAliasPanel");
         window.Content = panel;
-        AddButton(window, panel, "Primary fixture", "ClicklessAliasTarget", 110, 40);
-        AddButton(window, panel, "Decoy fixture", "ClicklessAliasDecoy", 110, 130);
+        var primary = AddButton(window, panel, "Primary fixture", "ClicklessAliasTarget", 110, 40);
+        var decoy = AddButton(window, panel, "Decoy fixture", "ClicklessAliasDecoy", 110, 130);
+        window.SourceInitialized += delegate {
+            HwndSource.FromHwnd(new WindowInteropHelper(window).Handle).AddHook(
+                delegate(IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam, ref bool handled) {
+                    const int changeFixtureRoute = 0x8053;
+                    if (message != changeFixtureRoute || lParam != IntPtr.Zero) return IntPtr.Zero;
+                    long variant = wParam.ToInt64();
+                    if (variant < 0 || variant > 2) return IntPtr.Zero;
+                    // Change only the IDs of the existing controls. The HWND,
+                    // focus, names, button instances, and geometry stay intact.
+                    AutomationProperties.SetAutomationId(primary,
+                        variant == 2 ? "ClicklessAliasRenamed" : "ClicklessAliasTarget");
+                    AutomationProperties.SetAutomationId(decoy,
+                        variant == 1 ? "ClicklessAliasTarget" : "ClicklessAliasDecoy");
+                    handled = true;
+                    return new IntPtr(0x43A);
+                });
+        };
         app.Run(window);
     }
 
-    private static void AddButton(Window window, Canvas panel, string title, string id, int x, int y)
+    private static Button AddButton(Window window, Canvas panel, string title, string id, int x, int y)
     {
         var button = new Button { Content = title, Width = 205, Height = 66 };
         AutomationProperties.SetAutomationId(button, id);
@@ -33,5 +51,6 @@ internal static class SemanticAliasApp
         Canvas.SetLeft(button, x);
         Canvas.SetTop(button, y);
         panel.Children.Add(button);
+        return button;
     }
 }

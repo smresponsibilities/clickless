@@ -20,6 +20,24 @@ public static class SemanticAliasPackage
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
     private static extern int GetPackageFullName(IntPtr process, ref uint count, StringBuilder fullName);
 
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint owner);
+    [DllImport("user32.dll", SetLastError=true)]
+    private static extern IntPtr SendMessageTimeout(
+        IntPtr hwnd, uint message, UIntPtr wParam, IntPtr lParam, uint flags, uint timeout, out UIntPtr result);
+
+    public static void ChangeFixtureRoute(IntPtr hwnd, uint pid, uint variant)
+    {
+        uint owner;
+        if (pid == 0 || variant > 2 || hwnd == IntPtr.Zero || GetForegroundWindow() != hwnd ||
+            GetWindowThreadProcessId(hwnd, out owner) == 0 || owner != pid)
+            throw new InvalidOperationException("Not the foreground synthetic packaged fixture");
+        UIntPtr ack;
+        if (SendMessageTimeout(hwnd, 0x8053, new UIntPtr(variant), IntPtr.Zero, 2, 1000, out ack) == IntPtr.Zero ||
+            ack.ToUInt64() != 0x43A)
+            throw new InvalidOperationException("Packaged provider did not acknowledge the fixture-only mutation");
+    }
+
     public static bool OwnsPackageIdentity(IntPtr process, string appId, string fullName)
     {
         uint appLength = 256, nameLength = 256;

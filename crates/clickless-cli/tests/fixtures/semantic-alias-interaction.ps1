@@ -28,6 +28,8 @@ $config = Join-Path $directory 'config.toml'
 $packageFile = Join-Path $directory 'fixture.msix'
 $receipt = [ordered]@{ commit = $ExpectedSha; stage = 'build'; outcome = 'fail'; native_package = $false; native_process_package_identity = $false; first_session = $false;
     relaunched_new_process = $false; second_session = $false; stale_edit_rejected = $false; fresh_edit_used = $false;
+    duplicate_sibling_live_rejected = $false; duplicate_sibling_not_offered = $false;
+    missing_route_live_rejected = $false; missing_route_not_offered = $false; fresh_route_recovered = $false;
     wrong_build_rejected = $false; zero_mouse_buttons = $false; cleanup = $false }
 $id = [guid]::NewGuid().ToString('N').Substring(0,12).ToUpperInvariant()
 $name = "Clickless.AliasFixture.X$id"
@@ -229,6 +231,102 @@ function Open-Saved([string]$label) {
     }
     Assert-NoMove
 }
+# Separate managed UIA witness. Identify the two fixed synthetic controls
+# by known fixture names, never by the IDs that we are about to mutate.
+function Read-AliasFixtureSiblings {
+    Assert-AliasForeground
+    $root = [System.Windows.Automation.AutomationElement]::FromHandle($window)
+    $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+    if ($root.Current.ProcessId -ne $target.Id -or $root.Current.AutomationId -cne 'ClicklessAliasWindow') {
+        throw 'Wrong root while independently observing alias siblings'
+    }
+    $pair = @(
+        foreach ($fixtureName in @('Primary fixture','Decoy fixture')) {
+            $condition = New-Object System.Windows.Automation.PropertyCondition(
+                [System.Windows.Automation.AutomationElement]::NameProperty, $fixtureName)
+            $found = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition)
+            if ($found.Count -ne 1) { throw 'Synthetic alias button name is no longer unique' }
+            $element = $found[0]
+            $current = $element.Current
+            $parent = $walker.GetParent($element)
+            $runtimeId = ($element.GetRuntimeId() -join ',')
+            if ($current.ProcessId -ne $target.Id -or
+                $current.ControlType -ne [System.Windows.Automation.ControlType]::Button -or
+                $current.IsOffscreen -or -not $current.IsEnabled -or
+                $current.BoundingRectangle.IsEmpty -or -not $parent -or -not $runtimeId) {
+                throw 'Synthetic alias sibling is not an eligible owned visible native button'
+            }
+            [pscustomobject]@{ Id=$current.AutomationId; RuntimeId=$runtimeId;
+                Rect=$current.BoundingRectangle; Parent=$parent }
+        }
+    )
+    if (-not $pair[0].Parent.Equals($pair[1].Parent) -or $pair[0].RuntimeId -ceq $pair[1].RuntimeId -or
+        $pair[0].Rect.IntersectsWith($pair[1].Rect)) { throw 'Alias controls are not distinct visible siblings' }
+    return $pair
+}
+function Test-AliasFixtureMutation($original, [string]$primaryId, [string]$decoyId) {
+    $observed = @(Read-AliasFixtureSiblings)
+    for ($i=0; $i -lt 2; $i++) {
+        if ($observed[$i].RuntimeId -cne $original[$i].RuntimeId -or
+            -not $observed[$i].Rect.Equals($original[$i].Rect) -or
+            -not $observed[$i].Parent.Equals($original[$i].Parent)) {
+            throw 'Mutation unexpectedly replaced or moved a control'
+        }
+    }
+    $observed[0].Id -ceq $primaryId -and $observed[1].Id -ceq $decoyId
+}
+function Prepared-AliasWorkers {
+    @(Select-String -LiteralPath $log -SimpleMatch 'semantic fixture: worker prepared').Count
+}
+function Assert-AliasMutationFailsClosed([uint32]$variant, [string]$kind, [string]$primaryId, [string]$decoyId) {
+    $original = @(Read-AliasFixtureSiblings)
+    if ($original[0].Id -cne 'ClicklessAliasTarget' -or $original[1].Id -cne 'ClicklessAliasDecoy') {
+        throw 'Alias mutation started from the wrong independent route'
+    }
+    $ruleBefore = (Get-FileHash -LiteralPath $aliasFile -Algorithm SHA256).Hash
+    Open-Saved 'h'
+    [SemanticAliasPackage]::ChangeFixtureRoute($window, [uint32]$target.Id, $variant)
+    Wait-ForAlias "native $kind on the same painted scope" 1200 {
+        Test-AliasFixtureMutation $original $primaryId $decoyId
+    }
+    if (-not (Test-PaintedAlias 'h')) { throw 'Alias was not still painted after the controlled mutation' }
+    Assert-NoMove
+    $stale = 'semantic session cancelled: Stale native selection'
+    $before = @(Select-String -LiteralPath $log -SimpleMatch $stale).Count
+    $prepared = Prepared-AliasWorkers
+    Send-AliasKey 0x48
+    # Allow the passive two-second unavailable notice to expire without
+    # changing the product's much shorter native action budget.
+    Wait-ForAlias "pre-mutation label rejected on $kind" 3000 {
+        Assert-NoMove
+        -not (Alias-OverlayVisible) -and @(Select-String -LiteralPath $log -SimpleMatch $stale).Count -gt $before
+    }
+    Assert-NoMove
+    Wait-ForAlias "worker recovered after $kind selection" 4500 { (Prepared-AliasWorkers) -gt $prepared }
+    Open-Baseline
+    $unavailable = 'semantic session cancelled: Provider unavailable'
+    $before = @(Select-String -LiteralPath $log -SimpleMatch $unavailable).Count
+    $savedBefore = Saved-AliasReplies
+    $prepared = Prepared-AliasWorkers
+    Send-AliasKey 0x7a
+    Wait-ForAlias "fresh snapshot cannot offer $kind route" 3000 {
+        Assert-NoMove
+        -not (Alias-OverlayVisible) -and
+            @(Select-String -LiteralPath $log -SimpleMatch $unavailable).Count -gt $before
+    }
+    if ((Saved-AliasReplies) -ne $savedBefore -or
+        (Get-FileHash -LiteralPath $aliasFile -Algorithm SHA256).Hash -cne $ruleBefore) {
+        throw 'Mutated route received a successful saved-label reply or changed the saved rule'
+    }
+    Assert-NoMove
+    Wait-ForAlias "worker recovered after $kind opening refusal" 4500 { (Prepared-AliasWorkers) -gt $prepared }
+    [SemanticAliasPackage]::ChangeFixtureRoute($window, [uint32]$target.Id, 0)
+    Wait-ForAlias "native original route restored after $kind" 1200 {
+        Test-AliasFixtureMutation $original 'ClicklessAliasTarget' 'ClicklessAliasDecoy'
+    }
+    Assert-NoMove
+}
+
 function Use-Saved([string]$label) {
     $before = @(Select-String -LiteralPath $log -SimpleMatch 'semantic fixture: worker prepared').Count
     Send-AliasKey ([byte][char]($label.ToUpperInvariant()))
@@ -325,6 +423,16 @@ try {
     Open-Saved 'h'
     Use-Saved 'h'
     $receipt.fresh_edit_used = $true
+
+    Assert-AliasMutationFailsClosed 1 'duplicated sibling ID' 'ClicklessAliasTarget' 'ClicklessAliasTarget'
+    $receipt.duplicate_sibling_live_rejected = $true
+    $receipt.duplicate_sibling_not_offered = $true
+    Assert-AliasMutationFailsClosed 2 'removed route ID' 'ClicklessAliasRenamed' 'ClicklessAliasDecoy'
+    $receipt.missing_route_live_rejected = $true
+    $receipt.missing_route_not_offered = $true
+    Open-Saved 'h'
+    Use-Saved 'h'
+    $receipt.fresh_route_recovered = $true
 
     $wrongBuild = $package.PackageFullName.Replace('_1.0.0.0_', '_1.0.1.0_')
     if ($wrongBuild -ceq $package.PackageFullName) { throw 'Could not form wrong-build control' }
