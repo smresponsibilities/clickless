@@ -213,3 +213,18 @@ The isolated WPF fixture now asks to scroll up at the top and left in a vertical
 The worker checks the last applied scroll's region against only the immediately following complete scan. Window, process lifetime, foreground revision, monitor layout, cached role, native identity and region bounds must agree. The former live UIA object must still answer for its old bounds. This chain does not make RuntimeId persistent; see [Microsoft's RuntimeId](https://learn.microsoft.com/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomationelement-getruntimeid) and [CompareElements](https://learn.microsoft.com/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomation-compareelements) contracts.
 
 If either optional check would start after 100 ms of the existing discovery budget, the worker drops the offer. If the badge is clipped/overflowed or no longer a safe match, nothing is preselected. A blocked or uncertain scroll never carries a region forward. The daemon checks the predecessor and new badge independently, and requires another explicit key after a successful paint and fresh action verification. The WPF fixture records whether it saw actual continuation or manual refocus rather than treating them as the same result. Native receipt has not yet run on this revision.
+
+### Exclude an app from Windows accessible-name search
+
+Create `%LOCALAPPDATA%\clickless\semantic-search-privacy.toml`:
+
+```toml
+version = 1
+exclude = ["KeePass.exe", "Private Workspace.exe"]
+```
+
+Use the executable name from Task Manager's **Details** tab, not a window title or path. Matching is exact and case-insensitive; this first version accepts up to 32 ASCII executable basenames (letters, numbers, space, dot, underscore, hyphen, ending in `.exe`). All applications sharing one basename are excluded, not just a particular installation. No file or an explicit `exclude = []` preserves ordinary behavior. Invalid, unavailable or oversized settings disable name search rather than silently dropping the exclusions. An exclusion does not disable ordinary name-free labels, F6 or F11.
+
+The Windows worker checks the file before collecting any F7 names and before re-reading a selected result, including after hover on Click. With a nonempty exclusion list it resolves the foreground process's executable with a creation-time witness; unknown names or identities fail closed, and foreign/unknown embedded UIA providers are omitted. If it observes changed rules, it discards the pending result. Changes apply to the next query or verification without restart. This is not a hard boundary against an app deliberately masquerading by renaming its executable, and an update cannot retroactively cancel an already in-flight name RPC. It is a local text setting, not yet exposed in Settings; neither paths, configured names nor query text enter diagnostics. Sources: [QueryFullProcessImageNameW](https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-queryfullprocessimagenamew), [GetProcessTimes](https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes), [UIA property access](https://learn.microsoft.com/windows/win32/winauto/uiauto-propertiesforclients).
+
+The isolated WinForms fixture derives the actual foreground process name independently, verifies excluded search produces no actionable badges or collection receipt while ordinary hints still paint, removes exclusion for a positive query, then adds it before Click to verify no pointer move or mouse-button events. Local parser and Windows build evidence are not a native execution receipt.

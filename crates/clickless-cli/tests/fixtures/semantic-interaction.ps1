@@ -503,6 +503,62 @@ try {
         function Worker-PreparedCount {
             @(Select-String -LiteralPath $readyLog -SimpleMatch 'semantic fixture: worker prepared').Count
         }
+        # Real WinForms HWND and OS process image are independent of a
+        # control's provider title/name. The config is this fixture's private
+        # LOCALAPPDATA, never the operator's real profile.
+        $privacyFile = Join-Path $isolatedLocal 'clickless\semantic-search-privacy.toml'
+        $fixtureProcessName = [IO.Path]::GetFileName([Diagnostics.Process]::GetCurrentProcess().MainModule.FileName)
+        if ($fixtureProcessName -notmatch '^[A-Za-z0-9][A-Za-z0-9_. -]*\.exe$') {
+            throw 'Cannot attest native name-search fixture process basename'
+        }
+        $denyThisProcess = "version = 1" + [Environment]::NewLine + 'exclude = ["' + $fixtureProcessName.ToUpperInvariant() + '"]'
+        $nameMetrics = 'semantic search provider metrics:'
+        $blockedStatus = 'semantic session cancelled: Semantic name search excluded for this application'
+        $readyBeforeDeniedSearch = Worker-PreparedCount
+        $metricsBeforeDeniedSearch = @(Select-String -LiteralPath $readyLog -SimpleMatch $nameMetrics).Count
+        [IO.File]::WriteAllText($privacyFile, $denyThisProcess)
+        [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+        Until 'ordinary name-free badges in an excluded app' 2000 { Has-Label }
+        foreach ($vk in @(0x76, 0x54, 0x45, 0x53, 0x54, 0x0d)) {
+            Assert-Foreground
+            [SemanticOracle]::Key($form.Handle, [byte]$vk, $nonce)
+            Pump 70
+        }
+        Until 'native privacy exclusion before name-search provider collection' 2000 {
+            @(Select-String -LiteralPath $readyLog -SimpleMatch $blockedStatus).Count -eq 1
+        }
+        if ((@(Select-String -LiteralPath $readyLog -SimpleMatch $nameMetrics).Count -ne $metricsBeforeDeniedSearch) -or (Has-Label)) {
+            throw 'Excluded app exposed a search result or finished a name collection'
+        }
+        Assert-Cursor $start.X $start.Y
+        Remove-Item -LiteralPath $privacyFile
+        Until 'worker ready after excluded query' 3500 { (Worker-PreparedCount) -gt $readyBeforeDeniedSearch }
+
+        # A previously fetched result must not allow re-reading its name or
+        # positioning the pointer when this app is excluded after the query.
+        $readyBeforePolicyEdit = Worker-PreparedCount
+        [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+        Until 'ordinary badge before the editable privacy control' 2000 { Has-Label }
+        foreach ($vk in @(0x76, 0x54, 0x45, 0x53, 0x54, 0x0d)) {
+            Assert-Foreground
+            [SemanticOracle]::Key($form.Handle, [byte]$vk, $nonce)
+            Pump 70
+        }
+        Until 'fresh query matches after removing exclusion' 2000 { (Has-Label) -and (@(Select-String -LiteralPath $readyLog -SimpleMatch $nameMetrics).Count -eq ($metricsBeforeDeniedSearch + 1)) }
+        [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
+        Pump 100
+        [IO.File]::WriteAllText($privacyFile, $denyThisProcess)
+        [SemanticOracle]::Key($form.Handle, 0x41, $nonce)
+        Until 'policy edit refuses the previously fetched click before hover' 2000 {
+            @(Select-String -LiteralPath $readyLog -SimpleMatch $blockedStatus).Count -eq 2
+        }
+        Assert-Cursor $start.X $start.Y
+        if ($button.MouseDownCount -ne 0 -or $button.MouseUpCount -ne 0 -or $other.ClickCount -ne 0) {
+            throw 'Stale name-search result emitted mouse-button input'
+        }
+        Remove-Item -LiteralPath $privacyFile
+        Until 'worker ready after changed-policy selection rejection' 3500 { (Worker-PreparedCount) -gt $readyBeforePolicyEdit }
+
         # A fresh modal session provides the timing budget for both the
         # negative transition and the independent provider read.
         [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
@@ -1170,6 +1226,9 @@ label = "g"
             ranked_focus_cycled_with_no_cursor_or_click = $true
             reverse_tab_cycled_without_output = $true
             query_editor_cleared_result_focus = $true
+            excluded_app_refused_query_with_no_actionable_search_results = $true
+            freshly_allowed_query_recovered_an_exact_badge = $true
+            changed_privacy_policy_refused_previous_click_before_hover = $true
             same_runtime_id_and_point_rename_rejected_before_any_output = $true
             fresh_query_after_rename_recovered_exact_click = $true
             focused_enter_clicked_once_after_explicit_arming = $true

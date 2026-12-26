@@ -260,16 +260,22 @@ const REASONS: &[&str] = &[
     "Native focus did not resolve to selected control",
 ];
 
+use clickless_core::hints::search_policy::{POLICY_UNAVAILABLE, SEARCH_BLOCKED};
 use clickless_core::hints::search_witness::NAME_CHANGED;
 const SEARCH_CHANGED: [u8; 2] = [255, 1];
+const SEARCH_EXCLUDED: [u8; 2] = [255, 2];
+const SEARCH_POLICY_UNAVAILABLE: [u8; 2] = [255, 3];
 
 // Code zero is the unknown failure; 255 has no standalone meaning. Prevent wraparound
 // at compile time if another worker failure is added.
 const _: () = assert!(REASONS.len() < u8::MAX as usize);
 
 pub(super) fn encode(reason: &str) -> Vec<u8> {
-    if reason == NAME_CHANGED {
-        return SEARCH_CHANGED.to_vec();
+    match reason {
+        NAME_CHANGED => return SEARCH_CHANGED.to_vec(),
+        SEARCH_BLOCKED => return SEARCH_EXCLUDED.to_vec(),
+        POLICY_UNAVAILABLE => return SEARCH_POLICY_UNAVAILABLE.to_vec(),
+        _ => {}
     }
     let code = REASONS.iter().position(|value| *value == reason);
     vec![code.map_or(0, |index| (index + 1) as u8)]
@@ -278,6 +284,8 @@ pub(super) fn encode(reason: &str) -> Vec<u8> {
 pub(super) fn decode(bytes: &[u8]) -> &'static str {
     match bytes {
         [255, 1] => NAME_CHANGED,
+        [255, 2] => SEARCH_BLOCKED,
+        [255, 3] => POLICY_UNAVAILABLE,
         [0] => "Worker rejected request (unknown provider failure)",
         [code] => REASONS
             .get(usize::from(*code) - 1)
@@ -303,7 +311,11 @@ mod tests {
         assert_eq!(decode(&[1, 2]), "Invalid worker failure payload");
         assert_eq!(encode(NAME_CHANGED), SEARCH_CHANGED);
         assert_eq!(decode(&SEARCH_CHANGED), NAME_CHANGED);
-        assert_eq!(decode(&[255, 2]), "Invalid worker failure payload");
+        assert_eq!(encode(SEARCH_BLOCKED), SEARCH_EXCLUDED);
+        assert_eq!(decode(&SEARCH_EXCLUDED), SEARCH_BLOCKED);
+        assert_eq!(encode(POLICY_UNAVAILABLE), SEARCH_POLICY_UNAVAILABLE);
+        assert_eq!(decode(&SEARCH_POLICY_UNAVAILABLE), POLICY_UNAVAILABLE);
+        assert_eq!(decode(&[255, 4]), "Invalid worker failure payload");
         assert_eq!(decode(&[255, 1, 0]), "Invalid worker failure payload");
     }
 }

@@ -24,8 +24,9 @@ use ::windows::Win32::UI::Accessibility::{
     UIA_GroupControlTypeId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId,
     UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
     UIA_IsScrollPatternAvailablePropertyId, UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId,
-    UIA_RadioButtonControlTypeId, UIA_RuntimeIdPropertyId, UIA_ScrollPatternId,
-    UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TreeItemControlTypeId,
+    UIA_ProcessIdPropertyId, UIA_RadioButtonControlTypeId, UIA_RuntimeIdPropertyId,
+    UIA_ScrollPatternId, UIA_TabItemControlTypeId, UIA_TextControlTypeId,
+    UIA_TreeItemControlTypeId,
 };
 use ::windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use clickless_core::grid::Rect;
@@ -37,6 +38,7 @@ use clickless_core::hints::scroll::{
     ScrollDirection, ScrollDiscovery, ScrollReceipt, ScrollResume, ScrollResumeAnchor,
 };
 use clickless_core::hints::search::{MAX_NAME_BYTES, SearchAnswer};
+use clickless_core::hints::search_policy::{POLICY_UNAVAILABLE, SearchPolicy};
 use clickless_core::hints::search_witness::{NAME_CHANGED, SearchWitnesses};
 use clickless_core::hints::snapshot::{
     Candidate, CoordinateSpace, DiscoverySnapshot, Monitor, PointOrigin, SelectionToken,
@@ -54,7 +56,9 @@ mod integrity;
 mod keyboard_layout;
 mod occlusion;
 mod point_budget;
+mod profile_file;
 mod saved_labels;
+mod search_policy;
 pub mod transport;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, RECT};
@@ -524,6 +528,7 @@ struct RetainedGeneration {
     saved_labels: Option<saved_labels::ActiveLabels>,
     click_prepared: Option<(SelectionToken, SelectionSource)>,
     search_witnesses: SearchWitnesses,
+    search_policy: Option<SearchPolicy>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1118,6 +1123,7 @@ impl ProbeSession {
             saved_labels: None,
             click_prepared: None,
             search_witnesses: SearchWitnesses::default(),
+            search_policy: None,
         });
         Ok((snapshot, visited))
     }
@@ -1227,6 +1233,7 @@ impl ProbeSession {
         // Invalidate any previous results before starting a new query, even
         // when collection stops early or produces only a text-only suggestion.
         generation.search_witnesses = SearchWitnesses::default();
+        generation.search_policy = None;
         if generation.scroll_mode
             || generation.click_prepared.is_some()
             || generation.saved_labels.is_some()
@@ -1244,6 +1251,14 @@ impl ProbeSession {
         let revision = generation.snapshot_window.revision;
         self.check_fixture_scope(window)?;
         integrity::check_window(window.0).map_err(|error| error.to_string())?;
+        self.guard(window, started, revision)?;
+        if WindowIdentity::capture(window)? != generation.identity {
+            return Err("Native window or display identity changed".into());
+        }
+        // The first name (including an eventual typo witness) is forbidden
+        // until this independent worker has accepted the live app policy.
+        let policy = search_policy::authorize(generation.identity)?;
+        self.guard(window, started, revision)?;
         // Fresh single-element batch for non-sensitive eligibility only.
         // Names and values are never cached, including on default discovery.
         let cache = unsafe { self.automation.CreateCacheRequest() }
@@ -1260,6 +1275,11 @@ impl ProbeSession {
             ] {
                 cache
                     .AddProperty(property)
+                    .map_err(|_| "Cannot configure UIA cached property")?;
+            }
+            if policy.needs_identity() {
+                cache
+                    .AddProperty(UIA_ProcessIdPropertyId)
                     .map_err(|_| "Cannot configure UIA cached property")?;
             }
         }
@@ -1319,6 +1339,22 @@ impl ProbeSession {
             if !eligible {
                 continue;
             }
+            // With exclusions configured, an embedded foreign provider
+            // cannot inherit the foreground process' authorization.
+            if policy.needs_identity() {
+                // Reuse the same freshly read cache rather than add an
+                // eager provider RPC per element. Never retry a contradictory
+                // cached PID as though it were just missing.
+                let process_id = cached
+                    .as_ref()
+                    .and_then(|fresh| unsafe { fresh.CachedProcessId() }.ok())
+                    .or_else(|| unsafe { element.CurrentProcessId() }.ok());
+                if process_id.and_then(|pid| u32::try_from(pid).ok())
+                    != Some(generation.identity.pid)
+                {
+                    continue;
+                }
+            }
             if let Some(name) = with_unprotected_search_name(
                 current,
                 || {
@@ -1347,6 +1383,12 @@ impl ProbeSession {
         {
             return Err("Native window or display identity changed".into());
         }
+        // Refuse to present results when an edit was observed in flight.
+        // A concurrent edit is not a transaction with provider reads.
+        if search_policy::load()? != policy {
+            return Err(POLICY_UNAVAILABLE.into());
+        }
+        self.guard(window, started, revision)?;
         #[cfg(feature = "test-fixture-target")]
         if std::env::var_os("CLICKLESS_SEMANTIC_TEST_INPUT").is_some() {
             crate::gui_error::log_event(&format!(
@@ -1362,11 +1404,12 @@ impl ProbeSession {
             rank_or_offer(&entries, query, permit_offer).map_err(|_| "Invalid semantic search")?;
         if let SearchAnswer::Matches(ids) = &answer {
             let matched: HashSet<_> = ids.iter().copied().collect();
-            let witnesses = &mut self
+            let generation = self
                 .retained
                 .as_mut()
-                .ok_or("No active discovery generation")?
-                .search_witnesses;
+                .ok_or("No active discovery generation")?;
+            generation.search_policy = Some(policy);
+            let witnesses = &mut generation.search_witnesses;
             for (candidate, name) in names {
                 if matched.contains(&candidate.target.id) {
                     witnesses.record(candidate.target.id, &name);
@@ -1725,6 +1768,17 @@ impl ProbeSession {
         // perform the final geometry/point/hit checks. Click repeats it
         // after hover. Default labels and aliases stay name-free here.
         if from_search {
+            let policy = search_policy::authorize(generation.identity)?;
+            if generation.search_policy.as_ref() != Some(&policy) {
+                return Err(POLICY_UNAVAILABLE.into());
+            }
+            self.guard(window, started, revision)?;
+            if policy.needs_identity()
+                && !unsafe { element.CurrentProcessId() }
+                    .is_ok_and(|pid| u32::try_from(pid).ok() == Some(generation.identity.pid))
+            {
+                return Err(NAME_CHANGED.into());
+            }
             if live_runtime_id(element).as_ref() != Some(&retained.runtime_id) {
                 return Err(NAME_CHANGED.into());
             }
@@ -1735,6 +1789,9 @@ impl ProbeSession {
                 || live_search_name(element),
             )?;
             self.guard(window, started, revision)?;
+            if search_policy::load()? != policy {
+                return Err(POLICY_UNAVAILABLE.into());
+            }
             if !generation
                 .search_witnesses
                 .matches(id, live_name.as_deref())

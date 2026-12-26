@@ -634,6 +634,8 @@ pub enum SemanticStatus {
     Empty,
     Unavailable,
     SearchChanged,
+    SearchExcluded,
+    SearchPolicyUnavailable,
 }
 
 /// Status-only frames contain no selectable target.
@@ -647,6 +649,10 @@ pub fn status_frame(
         SemanticStatus::Empty => "no targets / esc",
         SemanticStatus::Unavailable => "unavailable / esc",
         SemanticStatus::SearchChanged => "result changed / reopen hints",
+        SemanticStatus::SearchExcluded => "name search excluded / labels still work",
+        SemanticStatus::SearchPolicyUnavailable => {
+            "name search unavailable / check privacy settings"
+        }
     }
     .into();
     Ok(frame)
@@ -656,6 +662,26 @@ pub fn status_frame(
 mod tests {
     use super::*;
     use crate::hints::{HintSession, Target};
+
+    #[test]
+    fn search_privacy_status_never_draws_eligible_buttons() {
+        for (status, expected) in [
+            (
+                SemanticStatus::SearchExcluded,
+                "name search excluded / labels still work",
+            ),
+            (
+                SemanticStatus::SearchPolicyUnavailable,
+                "name search unavailable / check privacy settings",
+            ),
+        ] {
+            let frame = status_frame(&[Rect::new(-320, 0, 320, 400)], status).unwrap();
+            assert!(frame.direct.is_empty());
+            assert!(frame.overflow.is_empty());
+            assert_eq!(frame.step_spatial(false), None);
+            assert_eq!(frame.frame.cells[0].label, expected);
+        }
+    }
 
     #[test]
     fn scroll_tab_orders_painted_cells_and_never_visits_overflow() {

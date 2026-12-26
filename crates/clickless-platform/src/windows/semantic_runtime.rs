@@ -43,6 +43,7 @@ fn activation_vk(hotkey: SemanticHotkey) -> u32 {
         SemanticHotkey::F9 => 0x78,
     }
 }
+use clickless_core::hints::search_policy::{POLICY_UNAVAILABLE, SEARCH_BLOCKED};
 use clickless_core::hints::search_witness::NAME_CHANGED;
 use clickless_core::hints::wire::payload::SelectionSource;
 
@@ -2459,10 +2460,11 @@ impl Runtime {
             self.stop();
             crate::gui_error::log_event(&format!("semantic session cancelled: {error}"));
             if allowed {
-                let status = if error == NAME_CHANGED {
-                    SemanticStatus::SearchChanged
-                } else {
-                    SemanticStatus::Unavailable
+                let status = match error.as_str() {
+                    NAME_CHANGED => SemanticStatus::SearchChanged,
+                    SEARCH_BLOCKED => SemanticStatus::SearchExcluded,
+                    POLICY_UNAVAILABLE => SemanticStatus::SearchPolicyUnavailable,
+                    _ => SemanticStatus::Unavailable,
                 };
                 let _ = self.status(status);
             }

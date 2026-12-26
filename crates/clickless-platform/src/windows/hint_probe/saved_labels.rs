@@ -13,17 +13,10 @@ use clickless_core::hints::alias_book::{
     AliasBook, AliasPreview, AliasRouteRow, AliasRouteStatus, AppScope, MAX_ALIAS_FILE_BYTES,
     ResolvedLabels,
 };
-use std::fs::{self, OpenOptions};
-use std::io::Read;
-use std::os::windows::ffi::OsStrExt;
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Component, Path, PathBuf, Prefix};
+use std::path::{Path, PathBuf};
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
 use windows_sys::Win32::Security::{
     EqualSid, GetTokenInformation, IsValidSid, TOKEN_QUERY, TOKEN_USER, TokenUser,
-};
-use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, GetDriveTypeW,
 };
 use windows_sys::Win32::Storage::Packaging::Appx::{
     GetApplicationUserModelId, GetPackageFamilyName, GetPackageFullName,
@@ -130,57 +123,13 @@ fn attested_scope(identity: WindowIdentity) -> Option<AppScope> {
 }
 
 fn local_path() -> Option<PathBuf> {
-    let base = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
-    let mut components = base.components();
-    let Component::Prefix(prefix) = components.next()? else {
-        return None;
-    };
-    let Prefix::Disk(drive) = prefix.kind() else {
-        return None;
-    };
-    if !matches!(components.next(), Some(Component::RootDir))
-        || !components.all(|part| matches!(part, Component::Normal(_)))
-    {
-        return None;
-    }
-    let drive = format!("{}:\\", char::from(drive));
-    let drive: Vec<_> = std::ffi::OsStr::new(&drive)
-        .encode_wide()
-        .chain([0])
-        .collect();
-    // DRIVE_FIXED. No network share, redirected store, removable disk or
-    // special device endpoints are accepted by this optional reader.
-    if unsafe { GetDriveTypeW(drive.as_ptr()) } != 3 {
-        return None;
-    }
-    Some(base.join("clickless").join("semantic-aliases.toml"))
+    super::profile_file::path("semantic-aliases.toml")
 }
 
 fn read_rules(path: &Path) -> Option<Vec<u8>> {
-    for parent in path.ancestors().skip(1).filter(|part| part.has_root()) {
-        let meta = fs::symlink_metadata(parent).ok()?;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_dir() {
-            return None;
-        }
-    }
-    let handle = OpenOptions::new()
-        .read(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
-        .ok()?;
-    let meta = handle.metadata().ok()?;
-    if !meta.is_file()
-        || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        || meta.len() > MAX_ALIAS_FILE_BYTES as u64
-    {
-        return None;
-    }
-    let mut content = Vec::new();
-    handle
-        .take(MAX_ALIAS_FILE_BYTES as u64 + 1)
-        .read_to_end(&mut content)
-        .ok()?;
-    (content.len() <= MAX_ALIAS_FILE_BYTES).then_some(content)
+    super::profile_file::read(path, MAX_ALIAS_FILE_BYTES)
+        .ok()
+        .flatten()
 }
 
 enum RouteLookup {
