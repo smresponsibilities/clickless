@@ -70,6 +70,27 @@ function Until([string]$description, [int]$milliseconds, [scriptblock]$predicate
     } while ($watch.ElapsedMilliseconds -lt $milliseconds)
     throw "Timed out: $description"
 }
+function Invoke-WithForeignForeground([scriptblock]$observe) {
+    Assert-Foreground
+    $interrupt = New-Object Windows.Forms.Form
+    $interrupt.Text = 'Synthetic foreground interruption'
+    $interrupt.ShowInTaskbar = $false
+    try {
+        $interrupt.Show()
+        $interrupt.Activate()
+        [void][SemanticOracle]::SetForegroundWindow($interrupt.Handle)
+        Until 'independently observed different foreground HWND' 1500 {
+            [SemanticOracle]::GetForegroundWindow() -eq $interrupt.Handle
+        }
+        & $observe $interrupt.Handle
+    } finally { $interrupt.Close(); $interrupt.Dispose() }
+    $form.Activate()
+    [void][SemanticOracle]::SetForegroundWindow($form.Handle)
+    Until 'known fixture foreground returned' 1500 { [SemanticOracle]::GetForegroundWindow() -eq $form.Handle }
+}
+function Foreground-CancellationCount {
+    @(Select-String -LiteralPath $readyLog -Pattern '^semantic session cancelled: (Foreground scope changed|Foreground window unavailable|Daemon scope changed)$').Count
+}
 function Focus-DeliveryCount {
     @(Select-String -LiteralPath $readyLog -Pattern '^semantic fixture: (exact focus receipt accepted|terminal native-child focus delivery observed)$').Count
 }
@@ -1051,6 +1072,9 @@ label = "g"
             worker_receipt_accepted = $false
             terminal_delivery_observed = $false
             deliveries = 0
+            foreign_scope_cancelled = $false
+            foreign_overlay_remained_hidden = $false
+            retired_label_no_output_on_return = $false
         }
         $startFocus = $form.PointToScreen((New-Object Drawing.Point(30, 35)))
         if (-not [SemanticOracle]::SetCursorPos($startFocus.X, $startFocus.Y)) { throw 'Cannot reset focus cursor' }
@@ -1122,21 +1146,24 @@ label = "g"
         try { $oldFocusLabel = Read-SemanticPaintedBadge $image $field.Left $field.Top }
         finally { $image.Dispose() }
         if (-not $oldFocusLabel) { throw 'No exact painted field in focus-loss control' }
-        $interrupt = New-Object Windows.Forms.Form
-        $interrupt.Text = 'Synthetic interruption of armed Focus'
-        $interrupt.ShowInTaskbar = $false
-        try {
-            $interrupt.Show()
-            $interrupt.Activate()
-            [void][SemanticOracle]::SetForegroundWindow($interrupt.Handle)
-            Until 'real foreign foreground for the armed focus check' 1500 { [SemanticOracle]::GetForegroundWindow() -eq $interrupt.Handle }
-            Until 'armed focus session closed on foreign foreground' 1500 {
-                -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+        $script:nativeFocus.stage = 'armed-foreground-loss'
+        $initialScopeCancellations = Foreground-CancellationCount
+        Invoke-WithForeignForeground {
+            param($foreignWindow)
+            Until 'armed focus cancelled while different window remained foreground' 900 {
+                [SemanticOracle]::GetForegroundWindow() -eq $foreignWindow -and
+                    (Foreground-CancellationCount) -gt $initialScopeCancellations
             }
-        } finally { $interrupt.Close(); $interrupt.Dispose() }
-        $form.Activate()
-        [void][SemanticOracle]::SetForegroundWindow($form.Handle)
-        Until 'known fixture foreground returned' 1500 { [SemanticOracle]::GetForegroundWindow() -eq $form.Handle }
+            $script:nativeFocus.foreign_scope_cancelled = $true
+            # Catch a notice incorrectly painted after a successful hide; a
+            # status that merely expires after two seconds cannot pass.
+            Pump 150
+            if ([SemanticOracle]::GetForegroundWindow() -ne $foreignWindow -or
+                [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) {
+                throw 'The retired mode or its notice remained visible outside its original foreground'
+            }
+            $script:nativeFocus.foreign_overlay_remained_hidden = $true
+        }
         $oldFocusLabel.ToUpperInvariant().ToCharArray() | ForEach-Object {
             [SemanticOracle]::Key($form.Handle, [byte]$_, $nonce)
         }
@@ -1148,6 +1175,9 @@ label = "g"
             throw 'Retired focus label regained authority after an actual foreground transition'
         }
         Assert-ButtonReceipts 1 1
+        $script:nativeFocus.retired_label_no_output_on_return = $true
+        $script:nativeFocus.stage = 'focus-retired-after-foreground-loss'
+        Save-NativeFocusEvidence
         Until 'fresh worker after real focus loss' 3500 { (Worker-PreparedCount) -gt $preparedBeforeInterruption }
         $originalLayout = $form.KeyboardLayout
         $fixturePointer = [SemanticOracle]::Cursor()
@@ -1848,9 +1878,25 @@ label = "g"
     Until 'simulated hide error reached cancellation path' 1500 {
         Fault-Logged 'semantic session cancelled: semantic fault: simulated selection hide failure'
     }
-    Until 'hide-failure status expires' 3500 {
-        -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+    Until 'passive hide-failure notice is visible in its original foreground' 900 {
+        Assert-Foreground
+        [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
     }
+    Invoke-WithForeignForeground {
+        param($foreignWindow)
+        Until 'already-visible passive notice dismissed on foreground loss' 650 {
+            [SemanticOracle]::GetForegroundWindow() -eq $foreignWindow -and
+                -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+        }
+    }
+    if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) {
+        throw 'An expired foreground generation recovered its passive notice'
+    }
+    [ordered]@{
+        same_foreground_fallback_visible = $true
+        native_foreground_change_hid_passive_notice = $true
+        original_foreground_did_not_revive_notice = $true
+    } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'passive-status-scope-result.json')
     Assert-Cursor $start.X $start.Y
     if (Test-Path -LiteralPath $faultFile) { throw 'One-shot fixture fault was not consumed' }
 

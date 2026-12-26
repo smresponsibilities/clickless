@@ -796,6 +796,20 @@ impl Session {
     }
 }
 
+// Passive notices are scoped to the foreground generation that produced
+// them. They never retain the session or authorize input.
+#[derive(Clone, Copy)]
+struct StatusLease {
+    origin: (usize, u64),
+    until: Instant,
+}
+
+impl StatusLease {
+    fn permits(self, current: Option<(usize, u64)>, now: Instant) -> bool {
+        now < self.until && current == Some(self.origin)
+    }
+}
+
 pub(super) struct Runtime {
     capture: Capture,
     controller: Controller,
@@ -806,7 +820,7 @@ pub(super) struct Runtime {
     warm: Option<WarmWorker>,
     warm_retry_at: Instant,
     epoch: u64,
-    status_until: Option<Instant>,
+    status_lease: Option<StatusLease>,
     activation_stamp: Option<(usize, u64)>,
     #[cfg(feature = "test-fixture-target")]
     fixture_input: Option<(usize, usize)>,
@@ -849,7 +863,7 @@ impl Runtime {
             warm: None,
             warm_retry_at: Instant::now(),
             epoch: 0,
-            status_until: None,
+            status_lease: None,
             activation_stamp: None,
             #[cfg(feature = "test-fixture-target")]
             fixture_input,
@@ -904,7 +918,7 @@ impl Runtime {
             down,
             injected,
         };
-        let outcome = if self.status_until.is_some() {
+        let outcome = if self.status_lease.is_some() {
             self.capture.key_during_status(hook_key, allowed, modifiers)
         } else {
             self.capture.key_with_modifiers(
@@ -1031,7 +1045,7 @@ impl Runtime {
         self.capture.cancelled = false;
         self.controller.cancel();
         self.activation_stamp = None;
-        self.status_until = None;
+        self.status_lease = None;
         self.retire();
         if let Some(warm) = self.warm.take() {
             self.retired = Some(warm.thread);
@@ -1039,12 +1053,24 @@ impl Runtime {
         let _ = self.hide();
     }
 
-    fn status(&mut self, status: SemanticStatus) -> Result<(), String> {
+    fn status(&mut self, status: SemanticStatus, origin: (usize, u64)) -> Result<(), String> {
+        let lease = StatusLease {
+            origin,
+            until: Instant::now() + Duration::from_secs(2),
+        };
         let frame = status_frame(&crate::display::monitor_rects(), status)?;
+        if !lease.permits(self.watch.activation_stamp().ok(), Instant::now()) {
+            return Ok(());
+        }
         self.show(&frame)?;
+        // If rendering raced a foreground change, remove the notice
+        // immediately; never roll the lease forward to the new window.
+        if !lease.permits(self.watch.activation_stamp().ok(), Instant::now()) {
+            return self.hide();
+        }
         self.capture.cancel();
         self.capture.cancelled = false;
-        self.status_until = Some(Instant::now() + Duration::from_secs(2));
+        self.status_lease = Some(lease);
         Ok(())
     }
 
@@ -2142,8 +2168,9 @@ impl Runtime {
                     return Err("Semantic discovery expired before presentation".into());
                 }
                 if candidates.is_empty() {
+                    let origin = session.local.activation_stamp();
                     self.stop();
-                    return self.status(SemanticStatus::Empty);
+                    return self.status(SemanticStatus::Empty, origin);
                 }
                 let partial =
                     snapshot.truncated() || candidates.len() != snapshot.candidates().len();
@@ -2414,7 +2441,7 @@ impl Runtime {
         self.reap();
         if !allowed {
             self.capture.cancel();
-            if self.warm.is_some() || self.capture.cancelled {
+            if self.warm.is_some() || self.capture.cancelled || self.status_lease.is_some() {
                 self.stop();
             }
             return Ok(());
@@ -2445,11 +2472,11 @@ impl Runtime {
             self.stop();
             return Ok(());
         }
-        if self.session.is_none() && self.status_until.is_none() && !self.capture.active {
+        if self.session.is_none() && self.status_lease.is_none() && !self.capture.active {
             self.warm_worker()?;
         }
-        if let Some(until) = self.status_until {
-            if Instant::now() >= until {
+        if let Some(lease) = self.status_lease {
+            if !lease.permits(self.watch.activation_stamp().ok(), Instant::now()) {
                 self.stop();
             }
             return Ok(());
@@ -2549,17 +2576,22 @@ impl Runtime {
     pub(super) fn pump(&mut self, clock: Instant, allowed: bool, out: &mut impl OutputBackend) {
         #[cfg(feature = "test-fixture-target")]
         self.report_hook_samples();
+        let notice_origin = self
+            .session
+            .as_ref()
+            .map(|session| session.local.activation_stamp())
+            .or(self.activation_stamp);
         if let Err(error) = self.pump_inner(clock, allowed, out) {
             self.stop();
             crate::gui_error::log_event(&format!("semantic session cancelled: {error}"));
-            if allowed {
+            if allowed && let Some(origin) = notice_origin {
                 let status = match error.as_str() {
                     NAME_CHANGED => SemanticStatus::SearchChanged,
                     SEARCH_BLOCKED => SemanticStatus::SearchExcluded,
                     POLICY_UNAVAILABLE => SemanticStatus::SearchPolicyUnavailable,
                     _ => SemanticStatus::Unavailable,
                 };
-                let _ = self.status(status);
+                let _ = self.status(status, origin);
             }
         }
     }
@@ -2618,6 +2650,21 @@ mod tests {
             discovery_until: now + IPC_BUDGET,
             session_until: now + SESSION_BUDGET,
         }
+    }
+
+    #[test]
+    fn passive_status_requires_the_original_foreground_generation() {
+        let now = Instant::now();
+        let until = now + Duration::from_secs(2);
+        let lease = StatusLease {
+            origin: (42, 17),
+            until,
+        };
+        assert!(lease.permits(Some((42, 17)), now));
+        assert!(!lease.permits(Some((57, 17)), now)); // Different HWND, even before its event.
+        assert!(!lease.permits(Some((42, 19)), now)); // Away and back to the same HWND.
+        assert!(!lease.permits(None, now)); // Foreground or event stream unavailable.
+        assert!(!lease.permits(Some((42, 17)), until));
     }
 
     #[test]
