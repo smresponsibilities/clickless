@@ -231,58 +231,89 @@ function Open-Saved([string]$label) {
     }
     Assert-NoMove
 }
-# Separate managed UIA witness. Identify the two fixed synthetic controls
-# by known fixture names, never by the IDs that we are about to mutate.
-function Read-AliasFixtureSiblings {
+# Learn the intended direct siblings only from the quiet, unmodified app
+# by the same independently attested root/route as the original pointer
+# oracle. After the test mutates the route, enumerate the parent's live
+# control-view children and correlate the *same* two controls by RuntimeId.
+# Accessible names can be missing or repeated on WPF peers and never select
+# the controls. RuntimeIds stay in this fixture's memory, never in receipts.
+function Read-AliasFixtureChildren($parent) {
+    Assert-AliasForeground
+    if (-not $parent -or $parent.Current.ProcessId -ne $target.Id) { throw 'Wrong native alias parent owner' }
+    $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+    $child = $walker.GetFirstChild($parent)
+    for ($count=0; $child; $count++) {
+        if ($count -ge 32) { throw 'Unexpected number of synthetic control-view siblings' }
+        $current = $child.Current
+        [pscustomobject]@{ Id=$current.AutomationId; RuntimeId=($child.GetRuntimeId() -join ',');
+            Rect=$current.BoundingRectangle; Parent=$walker.GetParent($child); Owner=$current.ProcessId;
+            IsButton=($current.ControlType -eq [System.Windows.Automation.ControlType]::Button);
+            Eligible=($current.IsEnabled -and -not $current.IsOffscreen -and -not $current.BoundingRectangle.IsEmpty) }
+        $child = $walker.GetNextSibling($child)
+    }
+    Assert-AliasForeground
+}
+function Assert-AliasFixtureButton($row, $parent) {
+    if (-not $row.RuntimeId -or $row.Owner -ne $target.Id -or
+        -not $row.IsButton -or -not $row.Eligible -or
+        -not $row.Parent -or -not $row.Parent.Equals($parent)) {
+        throw 'Synthetic alias control is not an eligible owned direct child'
+    }
+}
+function Capture-AliasFixtureTopology {
     Assert-AliasForeground
     $root = [System.Windows.Automation.AutomationElement]::FromHandle($window)
-    $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
     if ($root.Current.ProcessId -ne $target.Id -or $root.Current.AutomationId -cne 'ClicklessAliasWindow') {
         throw 'Wrong root while independently observing alias siblings'
     }
-    $pair = @(
-        foreach ($fixtureName in @('Primary fixture','Decoy fixture')) {
-            $condition = New-Object System.Windows.Automation.PropertyCondition(
-                [System.Windows.Automation.AutomationElement]::NameProperty, $fixtureName)
-            $found = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition)
-            if ($found.Count -ne 1) { throw 'Synthetic alias button name is no longer unique' }
-            $element = $found[0]
-            $current = $element.Current
-            $parent = $walker.GetParent($element)
-            $runtimeId = ($element.GetRuntimeId() -join ',')
-            if ($current.ProcessId -ne $target.Id -or
-                $current.ControlType -ne [System.Windows.Automation.ControlType]::Button -or
-                $current.IsOffscreen -or -not $current.IsEnabled -or
-                $current.BoundingRectangle.IsEmpty -or -not $parent -or -not $runtimeId) {
-                throw 'Synthetic alias sibling is not an eligible owned visible native button'
-            }
-            [pscustomobject]@{ Id=$current.AutomationId; RuntimeId=$runtimeId;
-                Rect=$current.BoundingRectangle; Parent=$parent }
-        }
-    )
-    if (-not $pair[0].Parent.Equals($pair[1].Parent) -or $pair[0].RuntimeId -ceq $pair[1].RuntimeId -or
-        $pair[0].Rect.IntersectsWith($pair[1].Rect)) { throw 'Alias controls are not distinct visible siblings' }
-    return $pair
+    $targetId = 'ClicklessAliasTarget'
+    $decoyId = 'ClicklessAliasDecoy'
+    $condition = New-Object System.Windows.Automation.PropertyCondition(
+        [System.Windows.Automation.AutomationElement]::AutomationIdProperty, $targetId)
+    $primary = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition)
+    if (-not $primary) { throw 'Quiet synthetic alias route is missing before mutation' }
+    $parent = [System.Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($primary)
+    $rows = @(Read-AliasFixtureChildren $parent)
+    $primaryRows = @($rows | Where-Object Id -CEQ $targetId)
+    $decoyRows = @($rows | Where-Object Id -CEQ $decoyId)
+    if ($primaryRows.Count -ne 1 -or $decoyRows.Count -ne 1) {
+        throw "Quiet fixture needs exactly one primary and decoy sibling (observed $($primaryRows.Count)/$($decoyRows.Count))"
+    }
+    $pair = @($primaryRows[0],$decoyRows[0])
+    foreach ($row in $pair) { Assert-AliasFixtureButton $row $parent }
+    $quietPoint = [System.Windows.Point]::new([double]$independent.X,[double]$independent.Y)
+    if ($pair[0].RuntimeId -cne ($primary.GetRuntimeId() -join ',') -or
+        $pair[0].RuntimeId -ceq $pair[1].RuntimeId -or
+        $pair[0].Rect.IntersectsWith($pair[1].Rect) -or -not $pair[0].Rect.Contains($quietPoint)) {
+        throw 'Quiet controls do not match the exact independent point and two distinct live identities'
+    }
+    [pscustomobject]@{ Parent=$parent; Pair=$pair }
 }
 function Test-AliasFixtureMutation($original, [string]$primaryId, [string]$decoyId) {
-    $observed = @(Read-AliasFixtureSiblings)
+    $rows = @(Read-AliasFixtureChildren $original.Parent)
+    $ids = @($primaryId, $decoyId)
+    $observedIdTuple = $true
     for ($i=0; $i -lt 2; $i++) {
-        if ($observed[$i].RuntimeId -cne $original[$i].RuntimeId -or
-            -not $observed[$i].Rect.Equals($original[$i].Rect) -or
-            -not $observed[$i].Parent.Equals($original[$i].Parent)) {
-            throw 'Mutation unexpectedly replaced or moved a control'
-        }
+        $prior = $original.Pair[$i]
+        $found = @($rows | Where-Object RuntimeId -CEQ $prior.RuntimeId)
+        if ($found.Count -ne 1) { throw "Mutation replaced or duplicated the runtime witness for sibling $i" }
+        $row = $found[0]
+        Assert-AliasFixtureButton $row $original.Parent
+        if (-not $row.Rect.Equals($prior.Rect)) { throw "Mutation moved the native rectangle for sibling $i" }
+        if ($row.Id -cne $ids[$i]) { $observedIdTuple = $false }
     }
-    $observed[0].Id -ceq $primaryId -and $observed[1].Id -ceq $decoyId
+    # Corroborate the ambiguity/absence against the *whole* sibling set;
+    # finding the original two rows alone must not hide another matching ID.
+    $expectedMatches = @($ids | Where-Object { $_ -ceq 'ClicklessAliasTarget' }).Count
+    $actualMatches = @($rows | Where-Object Id -CEQ 'ClicklessAliasTarget').Count
+    $observedIdTuple -and $actualMatches -eq $expectedMatches
 }
 function Prepared-AliasWorkers {
     @(Select-String -LiteralPath $log -SimpleMatch 'semantic fixture: worker prepared').Count
 }
 function Assert-AliasMutationFailsClosed([uint32]$variant, [string]$kind, [string]$primaryId, [string]$decoyId) {
-    $original = @(Read-AliasFixtureSiblings)
-    if ($original[0].Id -cne 'ClicklessAliasTarget' -or $original[1].Id -cne 'ClicklessAliasDecoy') {
-        throw 'Alias mutation started from the wrong independent route'
-    }
+    $receipt.stage = "capture exact original native topology before $kind"
+    $original = Capture-AliasFixtureTopology
     $ruleBefore = (Get-FileHash -LiteralPath $aliasFile -Algorithm SHA256).Hash
     Open-Saved 'h'
     [SemanticAliasPackage]::ChangeFixtureRoute($window, [uint32]$target.Id, $variant)
