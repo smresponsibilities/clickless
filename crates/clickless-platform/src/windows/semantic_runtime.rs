@@ -10,6 +10,7 @@ use super::overlay::WindowsOverlay;
 use clickless_core::backend::{Button, OutputBackend};
 use clickless_core::config::SemanticHotkey;
 use clickless_core::hints::Outcome;
+use clickless_core::hints::action::SemanticAction as Action;
 use clickless_core::hints::alias_book::ResolvedLabels;
 use clickless_core::hints::key_ownership::{KeyOwnership, Owner, PhysicalKeyId};
 use clickless_core::hints::lifecycle::{Controller, Request, Scope};
@@ -719,76 +720,6 @@ fn take_fixture_fault() -> Result<Option<FixtureFault>, String> {
         "hold-layout-retirement" => Ok(Some(FixtureFault::HoldLayoutRetirement)),
         "hide-failure" => Ok(Some(FixtureFault::HideFailure)),
         _ => Err("Unknown fixture fault".into()),
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Action {
-    Move,
-    Click(Button),
-    Focus,
-}
-
-impl Action {
-    fn toggle(self, button: Button) -> Self {
-        let requested = Self::Click(button);
-        if self == requested {
-            Self::Move
-        } else {
-            requested
-        }
-    }
-
-    fn toggle_focus(self) -> Self {
-        if self == Self::Focus {
-            Self::Move
-        } else {
-            Self::Focus
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Focus => "focus",
-            Self::Move => "move",
-            Self::Click(Button::Left) => "left click",
-            Self::Click(Button::Right) => "right click",
-            Self::Click(Button::Middle) => "middle click",
-        }
-    }
-
-    fn banner(self, filtered: bool, focused: bool, partial: bool) -> String {
-        let qualifier = if partial { " / partial" } else { "" };
-        let help = match (self, filtered, focused) {
-            (_, _, true) => " / enter acts / shift-tab / f7",
-            (Self::Move, true, false) => " / tab / enter left / f10 focus",
-            (Self::Move, false, false) if partial => " / tab / enter / f4 f5 / f10 focus",
-            (Self::Move, false, false) => " / tab / enter left / f4 f5 / f10 focus / f7",
-            (Self::Focus, true, false) => " / tab or label / f10 move",
-            (Self::Focus, false, false) => " / tab or label / f10 move / f7",
-            (Self::Click(Button::Left), true, false) => " / tab or label / enter move",
-            (Self::Click(Button::Right), true, false) => " / tab or label / f4 move",
-            (Self::Click(Button::Middle), true, false) => " / tab or label / f5 move",
-            (Self::Click(Button::Left), false, false) => " / tab or label / enter move / f7",
-            (Self::Click(Button::Right), false, false) => " / tab or label / f4 move / f7",
-            (Self::Click(Button::Middle), false, false) => " / tab or label / f5 move / f7",
-        };
-        format!("{}{qualifier}{help}", self.label())
-    }
-
-    fn verified(self, selected: Option<Self>, post_hover: bool) -> Result<Self, &'static str> {
-        if self != Self::Focus
-            && selected == Some(self)
-            && post_hover == matches!(self, Self::Click(_))
-        {
-            Ok(self)
-        } else {
-            Err("Semantic action did not match its verified phase")
-        }
-    }
-
-    fn accepts_focus_receipt(self, selected: Option<Self>, post_hover: bool) -> bool {
-        self == Self::Focus && selected == Some(Self::Focus) && !post_hover
     }
 }
 
@@ -3592,53 +3523,6 @@ mod tests {
         assert_eq!(Action::Move.toggle_focus(), Action::Focus);
         assert_eq!(Action::Focus.toggle_focus(), Action::Move);
         assert_eq!(Action::Click(Button::Left).toggle_focus(), Action::Focus);
-    }
-
-    #[test]
-    fn only_the_armed_post_hover_button_may_dispatch_and_each_badge_banner_fits() {
-        let actions = [
-            Action::Move,
-            Action::Focus,
-            Action::Click(Button::Left),
-            Action::Click(Button::Right),
-            Action::Click(Button::Middle),
-        ];
-        for action in actions {
-            for choice in [Button::Left, Button::Right, Button::Middle] {
-                let requested = Action::Click(choice);
-                assert_eq!(
-                    action.toggle(choice),
-                    if action == requested {
-                        Action::Move
-                    } else {
-                        requested
-                    }
-                );
-            }
-            for selected in [None].into_iter().chain(actions.into_iter().map(Some)) {
-                for hovered in [false, true] {
-                    let correct = action != Action::Focus
-                        && selected == Some(action)
-                        && hovered == matches!(action, Action::Click(_));
-                    assert_eq!(
-                        action.accepts_focus_receipt(selected, hovered),
-                        action == Action::Focus && selected == Some(Action::Focus) && !hovered
-                    );
-                    assert_eq!(
-                        action.verified(selected, hovered).ok(),
-                        correct.then_some(action)
-                    );
-                }
-            }
-            for (filtered, focused) in [(false, false), (false, true), (true, false), (true, true)]
-            {
-                for partial in [false, true] {
-                    let banner = action.banner(filtered, focused, partial);
-                    assert!(banner.starts_with(action.label()));
-                    assert!(banner.len() * 6 + 4 <= 320, "{banner}");
-                }
-            }
-        }
     }
 
     #[test]
