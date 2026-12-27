@@ -89,7 +89,27 @@ function Get-SemanticDiscoverTrace($daemonLines, $providerLines, [uint64]$afterG
     }
 }
 
+# Keep the bounded acceptance wire document independent of the larger,
+# optional-to-the-oracle provider diagnostics. Preserve every trace separately.
+function Write-SemanticDiscoverReceipt($receipt, [object[]]$attempts, [string]$path, [string]$diagnosticsPath) {
+    $encoding = New-Object Text.UTF8Encoding($false)
+    $receipt.attempts = @($attempts | Select-Object sample, oracle_stage, activation_to_visible_ms, selection_to_move_ms)
+    $wire = ConvertTo-Json -InputObject $receipt -Depth 9 -Compress
+    if ($encoding.GetByteCount($wire) -gt 262144) { throw 'Discover acceptance receipt exceeded its unchanged 256 KiB cap' }
+    [IO.File]::WriteAllText($path, $wire, $encoding)
+    $diagnostics = @{
+        discover_trace_version = $receipt.discover_trace_version
+        commit = $receipt.commit
+        executable_sha256 = $receipt.executable_sha256
+        attempts = @($attempts | Select-Object sample, trace)
+    }
+    $raw = ConvertTo-Json -InputObject $diagnostics -Depth 9 -Compress
+    if ($encoding.GetByteCount($raw) -gt 2097152) { throw 'Discover diagnostics exceeded the 2 MiB artifact cap' }
+    [IO.File]::WriteAllText($diagnosticsPath, $raw, $encoding)
+}
+
 function Test-SemanticDiscoverEvidence {
+    Test-SemanticDiscoverWireBudget
     $trace = Get-SemanticDiscoverTrace @(
         '41 dispatch 3 0 0 0 0 0 0 0', '41 reply 310000 0 0 0 0 0 0 0', '41 painted 331000 0 0 0 0 0 0 0'
     ) @(
@@ -159,4 +179,44 @@ function Test-SemanticDiscoverEvidence {
         if (-not $refused) { throw 'Overlong trace was not rejected' }
     } finally { [IO.File]::Delete($partial) }
     Write-Host 'Ten semantic Discover receipt regression scenarios passed'
+}
+
+
+function Test-SemanticDiscoverWireBudget {
+    $lab = Join-Path ([IO.Path]::GetTempPath()) ('clickless-discover-wire-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $lab | Out-Null
+    try {
+        $receipt = @{ commit = ('a' * 40); executable_sha256 = ('b' * 64); discover_trace_version = 1 }
+        $traceRow = @{
+            generation = 42; phase = 'live-point'; elapsed_us = 450000
+            visited = 51; point_calls = 50; point_rpc_us = 310000; child_calls = 1
+            child_rpc_us = 12000; root_rpc_us = 28000; root_cache_us = 23000
+        }
+        $attempts = @(1..20 | ForEach-Object {
+            [pscustomobject]@{
+                sample = $_; oracle_stage = 'passed'
+                activation_to_visible_ms = 400.0; selection_to_move_ms = 38.0
+                trace = @{ coverage = 'complete'; generation = $_; provider_checkpoints = (@($traceRow) * 55) }
+            }
+        })
+        # Reproduce the overflow even with UTF-8 before proving the split.
+        $old = @{ attempts = $attempts } | ConvertTo-Json -Depth 9
+        if ([Text.Encoding]::UTF8.GetByteCount($old) -le 262144) { throw 'Oversized native-style fixture no longer reproduces the old budget failure' }
+        $path = Join-Path $lab 'benchmark.json'
+        $trace = Join-Path $lab 'diagnostics.json'
+        Write-SemanticDiscoverReceipt $receipt $attempts $path $trace
+        $wireBytes = [IO.File]::ReadAllBytes($path)
+        if ($wireBytes.Length -gt 262144 -or $wireBytes[0] -ne 123) { throw 'Discover wire encoding or cap changed' }
+        $wire = [IO.File]::ReadAllText($path) | ConvertFrom-Json
+        $diagnostics = [IO.File]::ReadAllText($trace) | ConvertFrom-Json
+        if ($wire.attempts.Count -ne 20 -or $wire.attempts[-1].sample -ne 20 -or
+            $wire.attempts[-1].oracle_stage -cne 'passed' -or $wire.attempts[-1].activation_to_visible_ms -ne 400.0 -or
+            $wire.attempts[-1].selection_to_move_ms -ne 38.0 -or $null -ne $wire.attempts[-1].PSObject.Properties['trace'] -or
+            $diagnostics.commit -cne $wire.commit -or $diagnostics.executable_sha256 -cne $wire.executable_sha256 -or
+            $diagnostics.discover_trace_version -ne 1 -or $diagnostics.attempts.Count -ne 20 -or
+            $diagnostics.attempts[-1].sample -ne 20 -or $diagnostics.attempts[-1].trace.provider_checkpoints.Count -ne 55) {
+            throw 'Compact witness or independent full-trace artifact lost evidence'
+        }
+        Write-Host "Discover wire budget: old pretty JSON $([Text.Encoding]::UTF8.GetByteCount($old)) bytes; new receipt $($wireBytes.Length) bytes; 1,100 diagnostics retained"
+    } finally { Remove-Item -LiteralPath $lab -Recurse -Force }
 }

@@ -101,6 +101,12 @@ def self_test():
         "attempts": [dict(row, oracle_stage="passed") for row in samples],
     }
     assert check_receipt(read_receipt(io.BytesIO(json.dumps(good).encode("utf-16"))), sha, binary) == 369
+    try:
+        read_receipt(io.BytesIO(b" " * (MAX_BYTES + 1)))
+    except ValueError as exc:
+        assert "exceeds its byte cap" in str(exc), str(exc)
+    else:
+        raise AssertionError("accepted an oversized Discover witness")
     for bad, expected in (
         (lambda d: d.update(executable_sha256="c" * 64), "bind"),
         (lambda d: d.update(runner="Linux"), "on Windows"),
@@ -137,7 +143,7 @@ def self_test():
             pass
         else:
             raise AssertionError("accepted a missing, mismatched or failed cold readiness witness")
-    print("Discover receipts: exact cold and warm fixtures accepted; 16 invalid reports rejected")
+    print("Discover receipts: exact cold and warm fixtures accepted; 17 invalid reports rejected")
 
 
 def main():

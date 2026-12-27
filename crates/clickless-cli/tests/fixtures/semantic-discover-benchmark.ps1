@@ -133,6 +133,7 @@ function Invoke-SemanticDiscoverBenchmark {
     $attempts = @()
     $lastGeneration = [uint64]0
     $benchmarkPath = Join-Path $Evidence 'benchmark-50-controls.json'
+    $diagnosticsPath = Join-Path $Evidence 'benchmark-50-discover-diagnostics.json'
     $traceFolder = Split-Path $readyLog -Parent
     $marker = Join-Path $traceFolder 'discover-benchmark.enabled'
     $daemonTrace = Join-Path $traceFolder 'discover-daemon.v1'
@@ -200,7 +201,7 @@ function Invoke-SemanticDiscoverBenchmark {
     } finally {
         Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
         $activationStats = Measure-Percentiles @($samples | ForEach-Object { $_.activation_to_visible_ms })
-        @{
+        $receipt = @{
             schema_version = 1
             runner = $env:RUNNER_OS
             architecture = $env:RUNNER_ARCH
@@ -216,8 +217,8 @@ function Invoke-SemanticDiscoverBenchmark {
             meets_500ms_p95_goal = ($samples.Count -eq 20 -and $activationStats.p95_ms -lt 500)
             samples = $samples
             discover_trace_version = 1
-            attempts = $attempts
-        } | ConvertTo-Json -Depth 9 | Set-Content -LiteralPath $benchmarkPath
+        }
+        Write-SemanticDiscoverReceipt $receipt $attempts $benchmarkPath $diagnosticsPath
         # Full bounded details are in the uploaded artifact, not the console.
         $lastAttempt = if ($attempts.Count -gt 0) { $attempts[-1] } else { $null }
         Write-Host "Semantic benchmark completed $($samples.Count)/20; last stage=$($lastAttempt.oracle_stage); last trace=$($lastAttempt.trace.coverage)"
