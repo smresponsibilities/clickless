@@ -299,7 +299,7 @@ jobs:
           if ($hash -cne $env:DISCOVER_FIXTURE_SHA256) { throw 'Wrong native Discover fixture binary' }
           $evidence = "$env:RUNNER_TEMP\semantic-discover-evidence"
           & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-interaction.ps1" -Executable $binary -Evidence $evidence -DiscoverOnly -ExpectedSha "$env:GITHUB_SHA"
-          python scripts/check_semantic_discover_benchmark.py "$evidence\benchmark-50-controls.json" --expected-sha "$env:GITHUB_SHA" --expected-binary $hash
+          python scripts/check_semantic_discover_benchmark.py "$evidence\benchmark-50-controls.json" --cold-readiness "$evidence\discover-cold-readiness.json" --expected-sha "$env:GITHUB_SHA" --expected-binary $hash
           if ($LASTEXITCODE -ne 0) { throw 'Native 50-control Discover gate failed' }
       - name: Retain complete or first-failure Discover evidence
         if: ${{ !cancelled() && steps.discover_fixture.outcome == 'success' }}

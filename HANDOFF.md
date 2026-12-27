@@ -39,7 +39,9 @@ Red: [Windows job 160750069999](https://github.com/smresponsibilities/clickless/
 
 The same WinForms geometry, badge-pixel test, exact move, zero clicks, and 500 ms native deadline now run in their own Windows job from the release-profile fixture. The independent receipt reader requires 20 complete samples and activation p95 below 500 ms. The failed trial, partial samples, and stage remain in the artifact; no sample is retried. The broader hook/lifecycle job retains its other assertions. No product point, time, geometry, or input guard changed.
 
-Native-open: observe the new exact-run job, then diagnose any remaining measured provider bottleneck. Mixed DPI remains separate: the same earlier runner reported fewer than two usable monitors; no virtual display or substituted DPI is used.
+[The first isolated release-profile run](https://github.com/smresponsibilities/clickless/actions/runs/52058381867/job/160965618023) failed before any completed sample. Its generation-1 provider spent 136.550 ms resolving the cold root and 166.206 ms on child collection before the first live point. It returned only 32 live point calls by the 447.458 ms checkpoint and reached the unchanged deadline before any complete frame. The isolated job had accidentally timed the first cold provider activation as a warm trial. It now separately proves a real, visible singleton activation and an exact move before the same WinForms provider's 20 dense trials (regular worker retirement and reauthentication remain unchanged). This restores the documented warm measurement, not a claim that the previous warm tail is fixed.
+
+Native-open: observe the exact-run cold and warm receipts; diagnose any remaining measured provider bottleneck. Mixed DPI remains separate: the same earlier runner reported fewer than two usable monitors; no virtual display or substituted DPI is used.
 
 ## Native mixed-DPI acceptance lane (#43)
 

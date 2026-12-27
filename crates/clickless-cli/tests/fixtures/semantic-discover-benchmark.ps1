@@ -1,5 +1,78 @@
 # Dedicated exact-binary Windows performance journey. Loaded only by the fixture.
+# The original timing contract is warm. Exercise one complete cold native
+# operation on the same isolated singleton before adding the 49 dense controls.
+# A failed cold activation is a failure, not a discarded benchmark sample.
+function Invoke-SemanticDiscoverColdReadiness {
+    $dir = Split-Path $readyLog -Parent
+    $marker = Join-Path $dir 'discover-benchmark.enabled'
+    $daemonTrace = Join-Path $dir 'discover-daemon.v1'
+    $providerTrace = Join-Path $dir 'discover-provider.v1'
+    $proof = [ordered]@{
+        schema_version = 1
+        commit = $ExpectedSha
+        executable_sha256 = $executableHash
+        fixture_controls = 1
+        oracle_stage = 'verify-initial-foreground'
+        activation_to_visible_ms = $null
+        selection_to_move_ms = $null
+        click_count = $null
+        trace = @{ coverage = 'unavailable' }
+    }
+    try {
+        Assert-Foreground
+        Assert-Cursor $start.X $start.Y
+        if ($start.X -eq $reported.X -and $start.Y -eq $reported.Y) { throw 'Cold move must change the cursor' }
+        [IO.File]::WriteAllText($marker, '')
+        $proof.oracle_stage = 'await-single-badge'
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+        Until 'single actual cold badge before the warm Discover benchmark' 2000 { Has-Label }
+        $proof.activation_to_visible_ms = [Math]::Round($watch.Elapsed.TotalMilliseconds, 3)
+        Assert-Cursor $start.X $start.Y
+        $proof.oracle_stage = 'await-single-exact-move'
+        $watch.Restart()
+        [SemanticOracle]::Key($form.Handle, 0x41, $nonce)
+        Until 'cold badge moves to the independent native point and closes' 1500 {
+            Assert-Foreground
+            $position = [SemanticOracle]::Cursor()
+            $position.X -eq $reported.X -and $position.Y -eq $reported.Y -and
+                -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+        }
+        $proof.selection_to_move_ms = [Math]::Round($watch.Elapsed.TotalMilliseconds, 3)
+        $proof.oracle_stage = 'verify-cold-output'
+        Assert-Foreground
+        Assert-Cursor $reported.X $reported.Y
+        Assert-NoFixtureMouseOutput
+        $proof.oracle_stage = 'passed'
+    } finally {
+        $proof.click_count = $form.ClickCount
+        Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
+        try {
+            $proof.trace = Get-SemanticDiscoverTrace @(Read-SemanticDiscoverRows $daemonTrace) `
+                @(Read-SemanticDiscoverRows $providerTrace) 0
+        } catch {
+            Write-Warning 'Cold Discover trace unavailable; primary oracle unchanged'
+        }
+        $proof | ConvertTo-Json -Depth 9 | Set-Content -LiteralPath (Join-Path $Evidence 'discover-cold-readiness.json')
+        # The independent warm aggregation must never see the cold dispatch.
+        if ($proof.oracle_stage -eq 'passed') {
+            foreach ($tracePath in @($daemonTrace, $providerTrace)) {
+                if (Test-Path -LiteralPath $tracePath) { Remove-Item -LiteralPath $tracePath -Force }
+            }
+        }
+    }
+}
+
+function Assert-NoFixtureMouseOutput {
+    if ($form.ClickCount -ne 0 -or $button.MouseDownCount -ne 0 -or $button.MouseUpCount -ne 0 -or
+        $button.RightDownCount -ne 0 -or $button.RightUpCount -ne 0 -or
+        $button.MiddleDownCount -ne 0 -or $button.MiddleUpCount -ne 0) {
+        throw 'Discover fixture recorded unexpected mouse-button output'
+    }
+}
+
 function Invoke-SemanticDiscoverBenchmark {
+    Invoke-SemanticDiscoverColdReadiness
     # Measure actual visible 50-control presentation and exact verified
     # pointer movement. Every sample is a separate activation, never a retry.
     $workArea = [Windows.Forms.Screen]::FromHandle($form.Handle).WorkingArea
@@ -95,7 +168,7 @@ function Invoke-SemanticDiscoverBenchmark {
                 $stage = 'verify-move-and-overlay'
                 Assert-Foreground
                 Assert-Cursor $reported.X $reported.Y
-                if ($form.ClickCount -ne 0) { throw 'Dense Discover fixture moved and clicked' }
+                Assert-NoFixtureMouseOutput
                 if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) { throw 'Benchmark overlay did not hide' }
                 $samples += [pscustomobject]@{
                     sample = $sample

@@ -224,7 +224,7 @@ def gate_errors(source: str, tier: str) -> list[str]:
         "runs-on: windows-latest", "cargo build --release --locked", "Get-FileHash",
         "semantic-discover-bin", "steps.discover_fixture.outputs.sha256",
         "-DiscoverOnly -ExpectedSha", "check_semantic_discover_benchmark.py",
-        "--expected-binary $hash", "windows-semantic-discover",
+        "--expected-binary $hash", "--cold-readiness", "windows-semantic-discover",
     )) or "continue-on-error:" in native_discover:
         errors.append("native Discover must build, launch and gate the exact optimized Windows fixture")
     if '--expected-source "$GITHUB_SHA"' not in certification:
@@ -727,6 +727,7 @@ def main() -> None:
             raise ValueError("negative fixture failed to catch non-checkout SHA")
         for old, new in (
             ("-DiscoverOnly -ExpectedSha", "-ParityOnly -ExpectedSha"),
+            ("--cold-readiness", "--optional-cold-readiness"),
             ("cargo build --release --locked -p clickless --bin clickless",
              "cargo build --locked -p clickless --bin clickless"),
             ("preflight-semantic, preflight-discover, build-test", "preflight-semantic, build-test"),

@@ -26,13 +26,32 @@ def read_receipt(stream):
     return json.loads(raw.decode(encoding), object_pairs_hook=strict_object)
 
 
-def check_receipt(doc, expected_sha, expected_binary):
+def valid_duration(value):
+    return type(value) in (int, float) and 0 < value <= 5_000
+
+
+def check_identity(doc, expected_sha, expected_binary):
     if not HEX40.fullmatch(expected_sha) or not HEX64.fullmatch(expected_binary):
         raise ValueError("expected checkout and executable hashes must be lowercase hex")
     if not isinstance(doc, dict):
         raise ValueError("Discover receipt is not an object")
     if doc.get("commit") != expected_sha or doc.get("executable_sha256") != expected_binary:
         raise ValueError("Discover receipt does not bind the actual checkout and executable")
+
+
+def check_cold_readiness(doc, expected_sha, expected_binary):
+    check_identity(doc, expected_sha, expected_binary)
+    if (type(doc.get("schema_version")) is not int or doc["schema_version"] != 1
+            or type(doc.get("fixture_controls")) is not int or doc["fixture_controls"] != 1
+            or doc.get("oracle_stage") != "passed" or type(doc.get("click_count")) is not int
+            or doc["click_count"] != 0
+            or any(not valid_duration(doc.get(key))
+                   for key in ("activation_to_visible_ms", "selection_to_move_ms"))):
+        raise ValueError("missing successful single-control cold Discover and exact-move readiness")
+
+
+def check_receipt(doc, expected_sha, expected_binary):
+    check_identity(doc, expected_sha, expected_binary)
     for key, value in {
         "schema_version": 1, "fixture_controls": CONTROL_COUNT, "attempts_planned": SAMPLE_COUNT,
         "polling_interval_ms": 20, "click_count": 0,
@@ -57,7 +76,7 @@ def check_receipt(doc, expected_sha, expected_binary):
             raise ValueError(f"Discover sample {index} did not paint all badges and move exactly")
         for key in ("activation_to_visible_ms", "selection_to_move_ms"):
             value, observed = sample.get(key), attempt.get(key)
-            if (type(value) not in (int, float) or not 0 < value <= 5_000
+            if (not valid_duration(value)
                     or type(observed) not in (int, float) or observed != value):
                 raise ValueError(f"invalid native {key} pair for sample {index}")
         times.append(sample["activation_to_visible_ms"])
@@ -103,12 +122,28 @@ def self_test():
             assert expected in str(exc), str(exc)
         else:
             raise AssertionError(f"accepted invalid receipt ({expected})")
-    print("Discover receipt: exact 20-sample fixture accepted; ten invalid reports rejected")
+    ready = {
+        "schema_version": 1, "commit": sha, "executable_sha256": binary,
+        "fixture_controls": 1, "oracle_stage": "passed", "click_count": 0,
+        "activation_to_visible_ms": 287.66, "selection_to_move_ms": 44.14,
+    }
+    check_cold_readiness(read_receipt(io.BytesIO(json.dumps(ready).encode("utf-16"))), sha, binary)
+    for changes in ({}, {"click_count": 1}, {"oracle_stage": "await-single-badge"},
+                    {"selection_to_move_ms": None}, {"executable_sha256": "c" * 64},
+                    {"fixture_controls": 50}):
+        try:
+            check_cold_readiness(ready | changes if changes else {}, sha, binary)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("accepted a missing, mismatched or failed cold readiness witness")
+    print("Discover receipts: exact cold and warm fixtures accepted; 16 invalid reports rejected")
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("receipt", type=Path, nargs="?")
+    parser.add_argument("--cold-readiness", type=Path)
     parser.add_argument("--expected-sha")
     parser.add_argument("--expected-binary")
     parser.add_argument("--self-test", action="store_true")
@@ -116,8 +151,10 @@ def main():
     if args.self_test:
         self_test()
         return
-    if not args.receipt or not args.expected_sha or not args.expected_binary:
-        parser.error("receipt, --expected-sha and --expected-binary are required")
+    if not args.receipt or not args.cold_readiness or not args.expected_sha or not args.expected_binary:
+        parser.error("receipt, --cold-readiness, --expected-sha and --expected-binary are required")
+    with args.cold_readiness.open("rb") as stream:
+        check_cold_readiness(read_receipt(stream), args.expected_sha, args.expected_binary)
     with args.receipt.open("rb") as stream:
         p95 = check_receipt(read_receipt(stream), args.expected_sha, args.expected_binary)
     print(f"PASS: {SAMPLE_COUNT}/{SAMPLE_COUNT} all {CONTROL_COUNT} badges and verified moves; "
