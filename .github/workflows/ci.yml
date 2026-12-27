@@ -69,6 +69,8 @@ jobs:
         run: python scripts/test_retain_cargo_test.py
       - name: Check required semantic CI gates
         run: python scripts/check_semantic_ci_gates.py --tier parity --self-test
+      - name: Exercise the native Discover receipt contract
+        run: python scripts/check_semantic_discover_benchmark.py --self-test
 
   preflight-windows:
     name: Preflight / Windows fixture
@@ -256,6 +258,56 @@ jobs:
           name: windows-semantic-interaction
           path: ${{ runner.temp }}/semantic-evidence
           if-no-files-found: warn
+
+  preflight-discover:
+    name: Windows / native 50-control Discover timing
+    concurrency:
+      group: ${{ (github.repository == 'smresponsibilities/clickless' && github.event_name == 'pull_request' && github.event.pull_request.number == 43 && github.event.pull_request.draft == true && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'feat/semantic-word-navigation') && 'clickless-ci-draft-43-native-discover' || format('ci-discover-{0}', github.run_id) }}
+      cancel-in-progress: false
+    needs: [fmt, preflight-core, preflight-windows]
+    runs-on: windows-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build optimized Discover fixture
+        id: discover_fixture
+        shell: powershell
+        run: |
+          cargo build --release --locked -p clickless --bin clickless --no-default-features --features semantic-hints,test-fixture-target
+          if ($LASTEXITCODE -ne 0) { throw 'Optimized Discover fixture build failed' }
+          $source = "$env:GITHUB_WORKSPACE\target\release\clickless.exe"
+          $dir = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\semantic-discover-bin" -ErrorAction Stop
+          $binary = Join-Path $dir.FullName 'clickless.exe'
+          $hash = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant()
+          Copy-Item -LiteralPath $source -Destination $binary -ErrorAction Stop
+          if ((Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant() -cne $hash) {
+            throw 'Staged Discover fixture differs from the built binary'
+          }
+          [IO.File]::AppendAllText($env:GITHUB_OUTPUT, "sha256=$hash`n", [Text.UTF8Encoding]::new($false))
+      - name: Run native Discover and enforce the exact timing receipt
+        shell: powershell
+        env:
+          DISCOVER_FIXTURE_SHA256: ${{ steps.discover_fixture.outputs.sha256 }}
+        run: |
+          $binary = "$env:RUNNER_TEMP\semantic-discover-bin\clickless.exe"
+          $hash = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -cne $env:DISCOVER_FIXTURE_SHA256) { throw 'Wrong native Discover fixture binary' }
+          $evidence = "$env:RUNNER_TEMP\semantic-discover-evidence"
+          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-interaction.ps1" -Executable $binary -Evidence $evidence -DiscoverOnly -ExpectedSha "$env:GITHUB_SHA"
+          python scripts/check_semantic_discover_benchmark.py "$evidence\benchmark-50-controls.json" --expected-sha "$env:GITHUB_SHA" --expected-binary $hash
+          if ($LASTEXITCODE -ne 0) { throw 'Native 50-control Discover gate failed' }
+      - name: Retain complete or first-failure Discover evidence
+        if: ${{ !cancelled() && steps.discover_fixture.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-semantic-discover
+          path: ${{ runner.temp }}/semantic-discover-evidence
+          if-no-files-found: error
 
   build-test:
     concurrency:
@@ -855,7 +907,7 @@ jobs:
   certify-semantic-gates:
     name: Exact-head semantic CI and release acceptance
     if: always()
-    needs: [fmt, preflight-core, preflight-windows, preflight-semantic, build-test, universal-macos, security-audit]
+    needs: [fmt, preflight-core, preflight-windows, preflight-semantic, preflight-discover, build-test, universal-macos, security-audit]
     runs-on: ubuntu-latest
     permissions:
       contents: read

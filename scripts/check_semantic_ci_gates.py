@@ -20,7 +20,7 @@ import zlib
 WORKFLOW = Path(".github/workflows/ci.yml")
 BASE_JOBS = {
     "fmt", "preflight-core", "preflight-windows", "preflight-semantic",
-    "build-test", "universal-macos", "security-audit", "certify-semantic-gates",
+    "build-test", "universal-macos", "security-audit", "certify-semantic-gates", "preflight-discover",
 }
 REQUIRED_STEPS = {
     "preflight-core": [
@@ -28,6 +28,7 @@ REQUIRED_STEPS = {
         "Run targeted semantic core tests",
         "Run core settings regressions",
         "Check required semantic CI gates",
+        "Exercise the native Discover receipt contract",
     ],
     "preflight-windows": ["Windows semantic fixture syntax and message-pump preflight"],
     "preflight-semantic": [
@@ -42,6 +43,11 @@ REQUIRED_STEPS = {
         "Windows semantic build without fixture input",
         "Stage and launch production semantic binaries",
         "Retain Windows semantic interaction evidence",
+    ],
+    "preflight-discover": [
+        "Build optimized Discover fixture",
+        "Run native Discover and enforce the exact timing receipt",
+        "Retain complete or first-failure Discover evidence",
     ],
     "build-test": [
         "Check clickless-platform without default features",
@@ -145,6 +151,7 @@ DRAFT_JOB_SCOPE = (
 )
 DRAFT_JOB_GROUPS = {
     "preflight-semantic": ("'clickless-ci-draft-43-native-win'", "format('ci-native-{0}', github.run_id)"),
+    "preflight-discover": ("'clickless-ci-draft-43-native-discover'", "format('ci-discover-{0}', github.run_id)"),
     "build-test": ("format('clickless-ci-draft-43-platform-{0}', matrix.os)",
                    "format('ci-matrix-{0}-{1}', github.run_id, matrix.os)"),
     "universal-macos": ("'clickless-ci-draft-43-universal-mac'", "format('ci-universal-mac-{0}', github.run_id)"),
@@ -210,8 +217,16 @@ def gate_errors(source: str, tier: str) -> list[str]:
     if "--allow-unavailable-macos" in source:
         errors.append("macOS native desktop acceptance cannot tolerate unavailable GUI")
     certification = jobs.get("certify-semantic-gates", "")
-    if "needs:" not in certification:
-        errors.append("missing certification dependency")
+    if "needs:" not in certification or "preflight-discover" not in certification.split("steps:", 1)[0]:
+        errors.append("missing certification dependency on the native Discover timing job")
+    native_discover = jobs.get("preflight-discover", "")
+    if any(item not in native_discover for item in (
+        "runs-on: windows-latest", "cargo build --release --locked", "Get-FileHash",
+        "semantic-discover-bin", "steps.discover_fixture.outputs.sha256",
+        "-DiscoverOnly -ExpectedSha", "check_semantic_discover_benchmark.py",
+        "--expected-binary $hash", "windows-semantic-discover",
+    )) or "continue-on-error:" in native_discover:
+        errors.append("native Discover must build, launch and gate the exact optimized Windows fixture")
     if '--expected-source "$GITHUB_SHA"' not in certification:
         errors.append("candidate verifier must consume the exact workflow checkout SHA")
     cancel_line = re.search(r"(?m)^  cancel-in-progress: (.*)$", source)
@@ -710,6 +725,14 @@ def main() -> None:
         wrong_source = source.replace('--expected-source "$GITHUB_SHA"', '--expected-source "$GITHUB_HEAD_SHA"', 1)
         if not gate_errors(wrong_source, args.tier):
             raise ValueError("negative fixture failed to catch non-checkout SHA")
+        for old, new in (
+            ("-DiscoverOnly -ExpectedSha", "-ParityOnly -ExpectedSha"),
+            ("cargo build --release --locked -p clickless --bin clickless",
+             "cargo build --locked -p clickless --bin clickless"),
+            ("preflight-semantic, preflight-discover, build-test", "preflight-semantic, build-test"),
+        ):
+            if not gate_errors(source.replace(old, new, 1), args.tier):
+                raise ValueError(f"negative fixture failed to catch a weakened Discover gate: {old}")
         if args.tier == "parity":
             removed = source.replace("      - name: Independent WPF nested-scroll native fixture",
                                      "      - name: Removed WPF gate", 1)
