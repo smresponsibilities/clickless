@@ -885,9 +885,16 @@ try {
             if ((Log-Count $nameMarker) -ne $beforeNames) { throw 'Follow search read names before Submit' }
             Direct-Search-Key 0x0d
             Until 'submitted query paints only the Latin target' 2200 {
-                if ((Log-Count $nameMarker) -ne ($beforeNames + 1) -or -not (Has-Label)) { return $false }
+                if ((Log-Count $nameMarker) -ne ($beforeNames + 1) -or
+                    -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) { return $false }
                 $image = Capture-Fixture
-                try { return (-not (Test-BadgePanel $image $other)) } finally { $image.Dispose() }
+                try {
+                    # Search retains the label from the discovery board.
+                    # The neutral field changes it from a to d on the
+                    # archived failure; require real glyphs, not a fixed letter.
+                    $targetGlyph = Read-SemanticPaintedBadge $image $button.Left $button.Top
+                    return ($targetGlyph -cmatch '^[asdfghjkl]{1,3}$' -and -not (Test-BadgePanel $image $other))
+                } finally { $image.Dispose() }
             }
             Direct-Search-Key 0x09
             Until 'Tab highlights one painted search result' 1500 { (Get-FocusedButton) -eq 'target' }

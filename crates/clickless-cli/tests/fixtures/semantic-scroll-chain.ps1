@@ -33,6 +33,7 @@ $script:latestStage = 'start'
 $script:starterOverlayObserved = $false
 $script:activationKeys = 0
 $script:keystrokes = 0
+$script:lastBlockedWitness = $null
 $savedCursor = [SemanticOracle]::Cursor()
 $nonce = [uint32](Get-Random -Minimum 1000000 -Maximum 2000000000)
 $savedEnv = @{}
@@ -119,6 +120,34 @@ function Badge-Focused([int]$x, [int]$y, [string]$screenshot = '') {
 function Inner-Focused([string]$screenshot = '') { Badge-Focused $before[0] $before[1] $screenshot }
 function Marker-Count([string]$marker) {
     @(Select-String -LiteralPath $log -SimpleMatch $marker).Count
+}
+function Read-BlockedBadgeWitness([string]$reason, [string]$evidenceName) {
+    Assert-Foreground
+    $script:lastBlockedWitness = [ordered]@{ reason = $reason; painted = $false; focused = $false; anchor_unchanged = $false }
+    if (-not (Overlay-Visible)) { return $false }
+    $live = @(Read-Numbers 'scroll-oracle' 8)
+    if ($live.Count -ne 8 -or $live[0] -ne $before[0] -or $live[1] -ne $before[1] -or
+        $live[2] -ne $before[2] -or $live[3] -ne $before[3]) { return $false }
+    $script:lastBlockedWitness.anchor_unchanged = $true
+    $bitmap = New-Object Drawing.Bitmap(64, 36)
+    $graphics = [Drawing.Graphics]::FromImage($bitmap)
+    try {
+        $dc = $graphics.GetHdc()
+        try { [SemanticOracle]::Capture($dc, $live[0], $live[1], 64, 36) }
+        finally { $graphics.ReleaseHdc($dc) }
+        Assert-Foreground
+        $border = $bitmap.GetPixel(2, 2)
+        $script:lastBlockedWitness.focused = ($border.R -ge 252 -and
+            [Math]::Abs([int]$border.G - 196) -le 3 -and [Math]::Abs([int]$border.B - 64) -le 3)
+        $script:lastBlockedWitness.painted = [bool](Read-SemanticPaintedBadge $bitmap 0 0)
+        # A single composited frame must show an actual, unhighlighted
+        # glyph at the real region. Keep this exact sample even on failure.
+        $bitmap.Save((Join-Path $Evidence $evidenceName), [Drawing.Imaging.ImageFormat]::Png)
+        return ($script:lastBlockedWitness.painted -and -not $script:lastBlockedWitness.focused)
+    } finally {
+        $graphics.Dispose()
+        $bitmap.Dispose()
+    }
 }
 function Read-StarterUIA {
     Assert-Foreground
@@ -308,18 +337,23 @@ try {
     # ScrollViewer must prove no dispatch and paint a fresh board in the
     # same activation. The fixture never substitutes a simulated offset.
     foreach ($blocked in @(
-        @{ Key = 0x26; Reason = 'region edge' }
-        @{ Key = 0x25; Reason = 'axis unavailable' }
+        @{ Key = 0x26; Reason = 'region edge'; EvidenceName = 'region-edge' }
+        @{ Key = 0x25; Reason = 'axis unavailable'; EvidenceName = 'axis-unavailable' }
     )) {
         $paints = Paint-Count
         Send-Key ([byte]$blocked.Key)
         Wait-For 'new directional presentation before blocked attempt' 1500 { (Paint-Count) -gt $paints }
         if (-not (Inner-Focused)) { throw 'Direction changed the visible scroll target' }
         Assert-Offsets 0
-        Send-Key 0x0d
         $reason = "semantic fixture: scroll blocked before dispatch: $($blocked.Reason)"
+        $beforeReason = Marker-Count $reason
+        $beforeRefresh = Marker-Count 'semantic fixture: new scroll labels presented step=0'
+        $script:lastBlockedWitness = $null
+        Send-Key 0x0d
         Wait-For "no-dispatch receipt with fresh unarmed badges: $($blocked.Reason)" 2000 {
-            (Has-Marker $reason) -and (Badge-Painted $before[0] $before[1]) -and -not (Inner-Focused)
+            (Marker-Count $reason) -eq ($beforeReason + 1) -and
+                (Marker-Count 'semantic fixture: new scroll labels presented step=0') -eq ($beforeRefresh + 1) -and
+                (Read-BlockedBadgeWitness $blocked.Reason ("$evidencePrefix-" + $blocked.EvidenceName + '.png'))
         }
         Assert-Offsets 0
         Send-Key 0x0d
@@ -447,6 +481,7 @@ try {
 } catch {
     @{
         stop_stage = $script:latestStage
+        last_blocked_badge_witness = $script:lastBlockedWitness
         starter_overlay_observed = $script:starterOverlayObserved
         foreground_matches_fixture = ($hwnd -ne [IntPtr]::Zero -and [SemanticOracle]::GetForegroundWindow() -eq $hwnd)
     } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence "$evidencePrefix-failure.json")

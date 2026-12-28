@@ -373,7 +373,7 @@ function Test-SemanticPaintedBadgeDecoder {
         }
         return ,$ink
     }
-    foreach ($inputCode in @('s','ds','ads')) {
+    foreach ($inputCode in @('a','s','d','ds','ads')) {
         if ([SemanticOracle]::DecodeBadgeLabel((New-TestBadgeMask $inputCode)) -cne $inputCode) {
             throw "Exact painted badge replay failed: $inputCode"
         }
@@ -392,7 +392,7 @@ function Test-SemanticPaintedBadgeDecoder {
             throw "A non-credible badge was decoded: $($invalid.Reason)"
         }
     }
-    Write-Host 'Semantic badge pixel preflight passed (three real shapes, four negative controls)'
+    Write-Host 'Semantic badge pixel preflight passed (five real shapes, four negative controls)'
 }
 
 # This uses only color values, so it also runs before a desktop is opened.
