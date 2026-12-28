@@ -223,6 +223,9 @@ public sealed class SemanticFixtureHost : IDisposable {
         }
         public IntPtr Handle { get { return handle; } }
         public int GotFocusCount { get { return Volatile.Read(ref gotFocus); } }
+        public void FocusControl() {
+            owner.OnUi(delegate { if (!input.Focus()) throw new InvalidOperationException("Cannot focus the neutral fixture field"); });
+        }
         public int Left { get { return bounds.Left; } }
         public int Top { get { return bounds.Top; } }
         public int MouseDownCount { get { return Volatile.Read(ref mouseDown); } }

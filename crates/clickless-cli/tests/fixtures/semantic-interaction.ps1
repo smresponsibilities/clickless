@@ -576,7 +576,7 @@ try {
     if ($ParityOnly -or $ClickFollowOnly -or $DirectSearchOnly) {
         # U+0435 is Cyrillic, not an accented form of Latin e.
         $other = $form.AddButton('T' + [char]0x0435 + 'st decoy')
-        $other.SetBounds(120, 165, 200, $(if ($ClickFollowOnly) { 66 } else { 65 }))
+        $other.SetBounds(120, 165, 200, $(if ($ClickFollowOnly -or $DirectSearchOnly) { 66 } else { 65 }))
     }
     Pump 100
     Remove-Item Env:CLICKLESS_SEMANTIC_HOTKEY -ErrorAction SilentlyContinue
@@ -860,6 +860,160 @@ try {
             decoy_ups = $other.MouseUpCount
             activation_to_editor_ms = [Math]::Round($latency.Elapsed.TotalMilliseconds, 3)
         } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'direct-search-result.json')
+
+        # A completed direct Search click and a search-to-Follow session are
+        # separate receipts. Use relative event counts; the previous proof
+        # must stay valid even if any part of this additional workflow fails.
+        function Direct-FollowEvents {
+            @($form.ClickCount, $button.MouseDownCount, $button.MouseUpCount, $button.ClickCount,
+                $button.RightDownCount, $button.RightUpCount, $button.MiddleDownCount, $button.MiddleUpCount,
+                $other.MouseDownCount, $other.MouseUpCount, $other.ClickCount,
+                $other.RightDownCount, $other.RightUpCount, $other.MiddleDownCount, $other.MiddleUpCount)
+        }
+        function Direct-FollowArm {
+            $beforeNames = Log-Count $nameMarker
+            $beforeEditor = Log-Count $editorMarker
+            Direct-Search-Key 0x78
+            Until 'fresh F9 editor for search-to-Follow' 2200 {
+                (Log-Count $editorMarker) -eq ($beforeEditor + 1) -and
+                    [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+            }
+            foreach ($vk in @(0x54,0x45,0x53,0x54)) {
+                Direct-Search-Key ([byte]$vk)
+                Pump 85
+            }
+            if ((Log-Count $nameMarker) -ne $beforeNames) { throw 'Follow search read names before Submit' }
+            Direct-Search-Key 0x0d
+            Until 'submitted query paints only the Latin target' 2200 {
+                if ((Log-Count $nameMarker) -ne ($beforeNames + 1) -or -not (Has-Label)) { return $false }
+                $image = Capture-Fixture
+                try { return (-not (Test-BadgePanel $image $other)) } finally { $image.Dispose() }
+            }
+            Direct-Search-Key 0x09
+            Until 'Tab highlights one painted search result' 1500 { (Get-FocusedButton) -eq 'target' }
+            $beforeFollow = Log-Count $paintedHints
+            Direct-Search-Key 0x7b
+            Until 'F12 Follow repaints the same highlighted search result' 1500 {
+                (Log-Count $paintedHints) -eq ($beforeFollow + 1) -and (Get-FocusedButton) -eq 'target'
+            }
+            $armMarker = 'semantic fixture: primary mode repainted same focus'
+            $beforeArm = Log-Count $armMarker
+            Direct-Search-Key 0x70
+            Until 'F1 explicitly arms the same highlighted search result' 1500 {
+                (Log-Count $armMarker) -eq ($beforeArm + 1) -and (Get-FocusedButton) -eq 'target'
+            }
+        }
+
+        $quietSecond = Get-IndependentPoint $other -RequireIntegral
+        $beforeFollowEvents = @(Direct-FollowEvents)
+        $beforeFollowNames = Log-Count $nameMarker
+        Direct-FollowArm
+        Assert-CursorPosition $expectedX $expectedY
+        if (((Direct-FollowEvents) -join ',') -cne ($beforeFollowEvents -join ',')) {
+            throw 'Query, F12 or F1 emitted pointer button events before confirmation'
+        }
+        $beforeFollowPaint = Log-Count $paintedHints
+        $confirmToFresh = [Diagnostics.Stopwatch]::StartNew()
+        Direct-Search-Key 0x0d
+        Until 'one exact search click reveals fresh unfiltered ordinary labels' 2200 {
+            if ($form.ClickCount -ne ($beforeFollowEvents[0] + 1) -or
+                (Log-Count $paintedHints) -le $beforeFollowPaint -or
+                (Get-FocusedButton) -ne 'neither') { return $false }
+            $image = Capture-Fixture
+            try { return ((Test-BadgePanel $image $button) -and (Test-BadgePanel $image $other)) }
+            finally { $image.Dispose() }
+        }
+        $confirmToFresh.Stop()
+        Assert-CursorPosition $expectedX $expectedY
+        if (-not [SemanticOracle]::ExactFixtureChildHit($form.Handle,$button.Handle,[uint32]$PID,$expectedX,$expectedY)) {
+            throw 'Search Follow click did not reach the exact independent target child'
+        }
+        $expectedAfterClick = @($beforeFollowEvents)
+        for ($i=0; $i -lt 4; $i++) { $expectedAfterClick[$i]++ }
+        if (((Direct-FollowEvents) -join ',') -cne ($expectedAfterClick -join ',') -or
+            (Log-Count $nameMarker) -ne ($beforeFollowNames + 1)) {
+            throw 'Follow replayed a query or dispatched extra mouse button events'
+        }
+        Save-Fixture 'direct-search-follow-fresh-board.png'
+        [SemanticOracle]::ShiftTab($form.Handle, $nonce)
+        Until 'fresh ordinary board can browse to the previously excluded child' 1500 {
+            (Get-FocusedButton) -eq 'other'
+        }
+        Assert-CursorPosition $expectedX $expectedY
+        $beforeMoveWorker = Log-Count 'semantic fixture: worker prepared'
+        Direct-Search-Key 0x0d
+        Until 'fresh board defaults to verified Move, with no inherited click arm' 2500 {
+            $cursor = [SemanticOracle]::Cursor()
+            $cursor.X -eq $quietSecond.X -and $cursor.Y -eq $quietSecond.Y -and
+                -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+        }
+        if (-not [SemanticOracle]::ExactFixtureChildHit($form.Handle,$other.Handle,[uint32]$PID,$quietSecond.X,$quietSecond.Y) -or
+            ((Direct-FollowEvents) -join ',') -cne ($expectedAfterClick -join ',')) {
+            throw 'Follow ordinary board inherited an action or moved to the wrong native child'
+        }
+        Until 'fresh worker before stale ranked Follow case' 3500 {
+            (Log-Count 'semantic fixture: worker prepared') -gt $beforeMoveWorker
+        }
+        # Neutral text focus makes the subsequent normal Enter observable
+        # without invoking a native button's own WinForms keyboard action.
+        $neutral = $form.AddField(15, 30, 70)
+        $neutral.FocusControl()
+        Until 'native text field independently owns keyboard focus' 1000 {
+            [SemanticOracle]::FixtureKeyboardFocus($form.Handle,$neutral.Handle,[uint32]$PID)
+        }
+        Direct-FollowArm
+        $beforeForegroundWorker = Log-Count 'semantic fixture: worker prepared'
+        Invoke-WithForeignForeground {
+            param($foreign)
+            Until 'armed ranked Follow closes on real independent foreground' 1600 {
+                [SemanticOracle]::GetForegroundWindow() -eq $foreign -and
+                    -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+            }
+        }
+        # Execute a native Enter only after the synthetic form has regained
+        # foreground; it must remain an ordinary key, not a stale click.
+        Until 'fixture text field regains native keyboard focus on return' 1100 {
+            [SemanticOracle]::FixtureKeyboardFocus($form.Handle,$neutral.Handle,[uint32]$PID)
+        }
+        Direct-Search-Key 0x0d
+        Pump 180
+        Assert-CursorPosition $quietSecond.X $quietSecond.Y
+        if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id) -or
+            ((Direct-FollowEvents) -join ',') -cne ($expectedAfterClick -join ',')) {
+            throw 'A stale ranked Follow target survived foreground loss and return'
+        }
+        Until 'fresh worker before independently moved ranked result' 3500 {
+            (Log-Count 'semantic fixture: worker prepared') -gt $beforeForegroundWorker
+        }
+        Direct-FollowArm
+        $button.SetBounds(230, 10, 160, 50)
+        $changedTargetPoint = Get-IndependentPoint $button -RequireIntegral
+        if ($changedTargetPoint.X -eq $expectedX -or $changedTargetPoint.Y -eq $expectedY) {
+            throw 'Moved ranked fixture did not change both independent native coordinates'
+        }
+        Direct-Search-Key 0x0d
+        Until 'stale ranked Follow retires after same-window geometry changes' 3400 {
+            -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+        }
+        Pump 130
+        Assert-CursorPosition $quietSecond.X $quietSecond.Y
+        if (((Direct-FollowEvents) -join ',') -cne ($expectedAfterClick -join ',')) {
+            throw 'A stale ranked Follow target moved or emitted buttons after geometry changed'
+        }
+        [ordered]@{
+            outcome = 'pass'
+            source_sha = $ExpectedSha
+            fixture_sha256 = $executableHash
+            follow_armed_with_no_pointer_or_button_output = $true
+            exact_target_down_up_click_delta = @(1,1,1)
+            decoy_button_event_deltas = @(0,0,0,0,0,0,0)
+            fresh_unfiltered_board_no_query_replay = $true
+            fresh_no_highlight_and_move_only = $true
+            armed_ranked_stale_foreground_rejected_after_return = $true
+            armed_ranked_stale_same_window_geometry_rejected = $true
+            highlight_to_confirm_keystrokes = 3
+            confirm_to_fresh_board_ms = [Math]::Round($confirmToFresh.Elapsed.TotalMilliseconds, 3)
+        } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'direct-search-follow-result.json')
         return
     }
 

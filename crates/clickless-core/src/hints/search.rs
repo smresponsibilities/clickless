@@ -51,9 +51,23 @@ impl SearchPage {
         action: SemanticAction,
         focused: bool,
         partial: bool,
+        follow: bool,
     ) -> Option<String> {
         let (page, pages) = self.position(count)?;
         (count > 1).then(|| {
+            if follow {
+                let key = if focused { "enter" } else { "tab" };
+                let partial = if partial { " / partial" } else { "" };
+                return format!(
+                    "{} {page}/{pages} / {key}{arm} / follow f12{partial}",
+                    action.label(),
+                    arm = if focused && action == SemanticAction::Move {
+                        " f1"
+                    } else {
+                        ""
+                    },
+                );
+            }
             format!(
                 "{} {page}/{pages} / {}{} / f3 {}{}{}",
                 action.label(),
@@ -986,7 +1000,9 @@ mod tests {
                 SemanticAction::Focus,
                 SemanticAction::Click(Button::Middle),
             ] {
-                let caption = page.caption(ranks.len(), action, true, true).unwrap();
+                let caption = page
+                    .caption(ranks.len(), action, true, true, false)
+                    .unwrap();
                 assert!((caption.len() * 6 + 4) <= 320, "{caption}");
                 assert!(caption.starts_with(action.label()));
                 assert_eq!(caption.contains("f1 left"), action == SemanticAction::Move);
@@ -995,6 +1011,19 @@ mod tests {
                         && caption.contains("pg enter")
                         && caption.ends_with("partial")
                 );
+                for focused in [false, true] {
+                    let follow = page
+                        .caption(ranks.len(), action, focused, true, true)
+                        .unwrap();
+                    assert!((follow.len() * 6 + 4) <= 320, "{follow}");
+                    assert!(follow.starts_with(action.label()));
+                    assert!(follow.contains("follow f12") && follow.ends_with("partial"));
+                    assert_eq!(follow.contains("enter"), focused);
+                    assert_eq!(
+                        follow.contains(" f1 /"),
+                        focused && action == SemanticAction::Move
+                    );
+                }
             }
         }
     }

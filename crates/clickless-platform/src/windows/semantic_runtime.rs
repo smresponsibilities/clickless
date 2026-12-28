@@ -214,6 +214,7 @@ struct Capture {
     scroll_targets: bool,
     spatial_targets: bool,
     ordinary_targets: bool,
+    follow_targets: bool,
     layout_fallback: bool,
     result_focused: bool,
     scroll_mode: bool,
@@ -240,6 +241,7 @@ impl Capture {
             scroll_targets: false,
             spatial_targets: false,
             ordinary_targets: false,
+            follow_targets: false,
             layout_fallback: false,
             result_focused: false,
             scroll_mode: false,
@@ -272,6 +274,7 @@ impl Capture {
         self.scroll_targets = false;
         self.spatial_targets = false;
         self.ordinary_targets = false;
+        self.follow_targets = false;
         self.result_focused = false;
     }
 
@@ -485,6 +488,11 @@ impl Capture {
             && !self.query_mode
             && !self.scroll_mode
             && (self.ordinary_targets || self.search_results);
+        let toggle_follow = key.vk == FOLLOW
+            && self.ready
+            && self.follow_targets
+            && !self.query_mode
+            && !self.scroll_mode;
         let alternate_button = if !self.query_mode && !self.scroll_mode {
             match key.vk {
                 F4 => Some(Button::Right),
@@ -533,10 +541,7 @@ impl Capture {
                 || primary_on_focus
                 || (!self.query_mode && !self.scroll_mode && matches!(key.vk, FOCUS | SAVED))
                 || result_navigation
-                || (self.ordinary_targets
-                    && !self.query_mode
-                    && !self.scroll_mode
-                    && key.vk == FOLLOW)
+                || toggle_follow
                 || apply_swap
                 || turn_page.is_some()
                 || change_density
@@ -593,11 +598,7 @@ impl Capture {
                 Intent::OpenSavedLabels
             } else if !self.query_mode && !self.scroll_mode && key.vk == FOCUS {
                 Intent::ToggleFocus
-            } else if self.ordinary_targets
-                && !self.query_mode
-                && !self.scroll_mode
-                && key.vk == FOLLOW
-            {
+            } else if toggle_follow {
                 Intent::ToggleClickFollow
             } else if primary_on_focus {
                 Intent::TogglePrimaryOnFocus
@@ -845,7 +846,7 @@ impl Session {
         self.click_follow
             && !self.saved_board
             && !self.scroll_mode
-            && self.submitted_query.is_none()
+            && self.query.is_none()
             && self.action.permits_click_followup(token.candidate)
     }
 
@@ -1506,6 +1507,7 @@ impl Runtime {
                     session.action,
                     focused,
                     snapshot.truncated(),
+                    session.click_follow,
                 )
                 .ok_or("Invalid ranked search caption")
         };
@@ -1546,7 +1548,7 @@ impl Runtime {
         } else {
             let text = if search_position.is_some() {
                 ranked_status(show_focus_action)?
-            } else if spatial_board && session.click_follow {
+            } else if session.click_follow {
                 session
                     .action
                     .click_follow_banner(show_focus_action, snapshot.truncated())
@@ -1612,10 +1614,12 @@ impl Runtime {
         {
             return Err("Focused semantic result is no longer directly visible".into());
         }
+        let ranked_targets = !session.scroll_mode
+            && session.submitted_query.is_some()
+            && frame.step_ranked(&session.ranked_matches, false).is_some();
         let search_results = !session.scroll_mode
             && session.submitted_query.is_some()
-            && (page_position.is_some()
-                || frame.step_ranked(&session.ranked_matches, false).is_some());
+            && (page_position.is_some() || ranked_targets);
         let scroll_targets = session.scroll_mode && frame.step_spatial(false).is_some();
         let spatial_targets = spatial_board && frame.step_spatial(false).is_some();
         let result_focused = frame.focused_target().is_some()
@@ -1648,6 +1652,7 @@ impl Runtime {
         self.capture.scroll_targets = scroll_targets;
         self.capture.spatial_targets = spatial_targets;
         self.capture.ordinary_targets = spatial_targets && !session.saved_board;
+        self.capture.follow_targets = self.capture.ordinary_targets || ranked_targets;
         self.capture.result_focused = result_focused;
         self.capture.ready = true;
         #[cfg(feature = "test-fixture-target")]
@@ -1676,11 +1681,18 @@ impl Runtime {
             if session.saved_board
                 || session.scroll_mode
                 || session.query.is_some()
-                || session.submitted_query.is_some()
-                || !self.capture.ordinary_targets
+                || !self.capture.ready
+                || !self.capture.follow_targets
+                || !session.presentation.as_ref().is_some_and(|frame| {
+                    if session.submitted_query.is_some() {
+                        frame.step_ranked(&session.ranked_matches, false).is_some()
+                    } else {
+                        frame.step_spatial(false).is_some()
+                    }
+                })
                 || !self.controller.touch(scope, now)
             {
-                return Err("Next-board mode is available only on ordinary hints".into());
+                return Err("Follow needs visible ordinary hints or ranked results".into());
             }
             session.click_follow =
                 !session.click_follow && session.click_followups < MAX_CLICK_FOLLOWUPS;
@@ -2021,7 +2033,8 @@ impl Runtime {
                 }
                 session.search_page = next;
                 // A different page or density starts move-only with no old
-                // prefix, highlight, or click authorization.
+                // prefix, highlight, click authorization, or Follow choice.
+                session.click_follow = false;
                 session.action = Action::Move;
                 session.selected_action = None;
                 session.focused_match = None;
@@ -2717,6 +2730,16 @@ impl Runtime {
             .map_err(|_| "Cannot begin a fresh ordinary semantic generation")?;
         session.click_followups += 1;
         session.click_follow = session.click_followups < MAX_CLICK_FOLLOWUPS;
+        // Follow starts a name-free ordinary generation, not a replay of
+        // the previous query or selection. Drop query undo/redo and ranking
+        // before the fresh discovery can be accepted or presented.
+        session.query = None;
+        session.unicode_entry = None;
+        session.submitted_query = None;
+        session.offered_swap = None;
+        session.ranked_matches.clear();
+        session.search_page = SearchPage::default();
+        session.search_until = None;
         session.click_positioned = false;
         session.action = Action::Move;
         session.selected_action = None;
@@ -3563,28 +3586,27 @@ mod tests {
     }
 
     #[test]
-    fn click_follow_toggle_is_owned_only_by_the_ready_ordinary_board() {
-        for (active, ready, ordinary, query, scroll, expected) in [
-            (false, true, true, false, false, None),
-            (true, false, false, false, false, None),
-            (true, true, false, false, false, None),
-            (true, true, true, true, false, None),
-            (true, true, true, false, true, None),
-            (
-                true,
-                true,
-                true,
-                false,
-                false,
-                Some(Intent::ToggleClickFollow),
-            ),
+    fn click_follow_toggle_requires_an_active_painted_hints_or_ranked_board() {
+        for (active, ready, ordinary, ranked, visible, query, scroll) in [
+            (false, true, true, false, true, false, false),
+            (true, false, false, true, true, false, false),
+            (true, true, false, false, false, false, false), // Saved labels.
+            (true, true, false, true, false, false, false),  // Overflow, no visible badge.
+            (true, true, true, false, true, true, false),
+            (true, true, true, false, true, false, true),
+            (true, true, true, false, true, false, false),
+            (true, true, false, true, true, false, false),
         ] {
             let mut capture = Capture::new(ACTIVATION);
             capture.active = active;
             capture.ready = ready;
             capture.ordinary_targets = ordinary;
+            capture.search_results = ranked;
+            capture.follow_targets = visible;
             capture.query_mode = query;
             capture.scroll_mode = scroll;
+            let expected = (active && ready && visible && !query && !scroll)
+                .then_some(Intent::ToggleClickFollow);
             for down in [true, true, false] {
                 assert_eq!(
                     capture.key(key(FOLLOW, down, false), true, false, false),
