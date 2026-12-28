@@ -128,6 +128,7 @@ impl Reader<'_> {
         let point_origin = match origin {
             1 => PointOrigin::ProviderPoint,
             2 => PointOrigin::InferredCenter,
+            3 => PointOrigin::NeedsProviderPoint,
             _ => return Err(FrameError::BadFlags),
         };
         let role = match role {
@@ -178,6 +179,7 @@ fn write_candidate(out: &mut Vec<u8>, candidate: Candidate) {
     let origin = match candidate.point_origin {
         PointOrigin::ProviderPoint => 1,
         PointOrigin::InferredCenter => 2,
+        PointOrigin::NeedsProviderPoint => 3,
     };
     let role = match candidate.role {
         SemanticRole::Button => 1,
@@ -458,6 +460,26 @@ mod tests {
             candidates,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn provisional_point_roundtrip_never_converts_to_provider_authority() {
+        let snap = snapshot(1);
+        let original = SelectionToken {
+            worker_epoch: snap.worker_epoch(),
+            generation: snap.generation(),
+            window: snap.window(),
+            candidate: Candidate {
+                point_origin: PointOrigin::NeedsProviderPoint,
+                ..snap.candidates()[0]
+            },
+        };
+        let resolved = original.provider_resolution((22, 10)).unwrap();
+        assert_eq!(decode_token(&encode_token(original)), Ok(original));
+        assert_eq!(decode_token(&encode_token(resolved)), Ok(resolved));
+        assert!(original.matches_provider_resolution(resolved));
+        assert!(!resolved.matches_provider_resolution(original));
+        assert!(!original.matches_provider_resolution(original));
     }
 
     #[test]

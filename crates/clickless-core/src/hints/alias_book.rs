@@ -1,6 +1,6 @@
 //! Editable semantic label rules. This module has no UIA access or action
 //! authority: providers must attest scope and a unique live control route.
-use super::snapshot::{DiscoverySnapshot, PointOrigin, SemanticRole, WindowIdentity};
+use super::snapshot::{DiscoverySnapshot, SemanticRole, WindowIdentity};
 use super::{ALPHABET, MAX_TARGETS};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -205,7 +205,7 @@ pub struct ScopedRule<'a> {
 
 pub fn can_label(candidate: &super::snapshot::Candidate) -> bool {
     !candidate.prohibits_future_name_index()
-        && candidate.point_origin == PointOrigin::ProviderPoint
+        && candidate.has_ordinary_layout()
         && matches!(
             candidate.role,
             SemanticRole::Button
@@ -686,7 +686,7 @@ label = "g"
                         bounds: Rect::new(10, 10, 20, 20),
                     },
                     point: (15, 15),
-                    point_origin: PointOrigin::ProviderPoint,
+                    point_origin: crate::hints::snapshot::PointOrigin::ProviderPoint,
                     role: SemanticRole::Button,
                     is_password,
                 })

@@ -86,6 +86,24 @@ The single-activation WPF journey now starts directly in F9 Search, confirms a p
 Two independent fixture gates still failed on that run. WinForms rendered a correct **d** badge with the Latin target and no decoy once the neutral field was added, but the assertion required a fixed **a**. Decode the actual badge at the target and check decoy absence from that same image. The standalone WPF wrong-axis case logged the refused dispatch and fresh repaint, but its two-image witness did not finish; now require distinct markers for this specific request and one current unhighlighted, decodable badge crop, preserving the independent no-offset/no-output limits. Those amended cases need new native receipts.
 
 
+### Dense Discover: cached layout, then a native point for one selection
+
+Normal hints now paint from batched UIA geometry and cached provider points.
+If a provider omits its cached point, the layout center can place a badge,
+but it cannot dispatch input. Only a visible, explicitly selected label may
+request a single live point from its retained UIA element. Epoch, foreground
+window/revision, runtime ID, and the original visible monitor segment remain
+bound to that selection. Move and Focus still use their independent native
+checks. Click repeats the point, target and geometry checks after hover.
+A missing provider point, changed geometry, or a mismatched reply fails closed.
+Saved-label preview can still read its layout; it never resolves a point or
+grants output permission.
+
+The 500 ms Discover gate still requires 20 native samples, 50 visible badges
+per sample, exact movement and zero clicks. The patch does not claim a new
+timing or grant multi-window scope. A new native receipt must confirm
+activation and selection timing separately, plus focused and clicked actions.
+
 ### Cold Discover still needs exact Windows proof
 
 The [a131f50 Windows semantic runtime](https://github.com/smresponsibilities/clickless/actions/runs/52347244865/job/161905784029) passed the repaired standalone WPF and WinForms Follow cases, the combined WPF case, Cyrillic correction, and saved-label relaunch. The [separate optimized cold timing job](https://github.com/smresponsibilities/clickless/actions/runs/52347244865/job/161905783995) did not reach the warm 50-control benchmark: one cold control reached the root-phase checkpoint in **0.921 ms**, but no traversal checkpoint or real badge arrived before the same 500 ms supervisor deadline. This bounds the fault to the root-resolution phase, not a proved individual hanging API or 50-control sample.

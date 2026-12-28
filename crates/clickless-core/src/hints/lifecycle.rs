@@ -340,6 +340,30 @@ impl Controller {
         self.selected.map(|(token, _)| token)
     }
 
+    /// Bind a point-resolution reply to the exact visible selection. An
+    /// invalid reply consumes that selection; a late reply cannot consume a
+    /// newer one. A receiving backend still needs its native verification.
+    pub fn apply_provider_resolution(
+        &mut self,
+        requested: SelectionToken,
+        resolved: SelectionToken,
+        scope: Scope,
+        now_ms: u64,
+    ) -> bool {
+        if self.selection() != Some(requested) {
+            return false;
+        }
+        self.invalidate_if_changed(scope, now_ms);
+        let Some((original, expiry)) = self.selected.take() else {
+            return false;
+        };
+        if !original.matches_provider_resolution(resolved) {
+            return false;
+        }
+        self.selected = Some((resolved, expiry));
+        true
+    }
+
     /// One-shot correlation of a native verifier response. The verifier
     /// must independently check the live target, scope, point and policy.
     /// Equality here alone is not authorization to dispatch input.
@@ -355,7 +379,9 @@ impl Controller {
         }
         self.invalidate_if_changed(scope, now_ms);
         let (token, _) = self.selected.take()?;
-        (observed == Some(token)).then_some(token)
+        (token.candidate.point_origin != super::snapshot::PointOrigin::NeedsProviderPoint
+            && observed == Some(token))
+        .then_some(token)
     }
 }
 
@@ -842,6 +868,83 @@ label = "{label}"
             ..token
         };
         assert_eq!(c.take_verified(token, SCOPE, 8, Some(changed)), None);
+        assert_eq!(c.selection(), None);
+    }
+
+    fn select_unresolved(c: &mut Controller, now: u64) -> SelectionToken {
+        let r = c.begin(SCOPE, now, 10, 100).unwrap();
+        let snap = DiscoverySnapshot::new(
+            SCOPE.worker_epoch,
+            r.generation(),
+            SCOPE.window,
+            CoordinateSpace::WindowsPhysicalPixels,
+            snapshot(r, SCOPE).monitors().to_vec(),
+            vec![Candidate {
+                point_origin: PointOrigin::NeedsProviderPoint,
+                ..CANDIDATE
+            }],
+        )
+        .unwrap();
+        c.accept(r, SCOPE, now + 1, snap).unwrap();
+        assert!(matches!(
+            c.press('a', SCOPE, now + 2),
+            Outcome::Selected { .. }
+        ));
+        c.selection().unwrap()
+    }
+
+    #[test]
+    fn deferred_layout_cannot_verify_and_resolution_needs_a_fresh_exact_check() {
+        let mut c = Controller::default();
+        let layout = select_unresolved(&mut c, 0);
+        assert_eq!(c.take_verified(layout, SCOPE, 3, Some(layout)), None);
+        let layout = select_unresolved(&mut c, 4);
+        let upgraded = layout.provider_resolution((-89, 21)).unwrap();
+        assert!(c.apply_provider_resolution(layout, upgraded, SCOPE, 7));
+        assert!(!c.apply_provider_resolution(layout, upgraded, SCOPE, 8));
+        assert_eq!(c.take_verified(layout, SCOPE, 9, Some(layout)), None);
+        assert_eq!(
+            c.take_verified(upgraded, SCOPE, 9, Some(upgraded)),
+            Some(upgraded)
+        );
+        assert_eq!(c.take_verified(upgraded, SCOPE, 10, Some(upgraded)), None);
+    }
+
+    #[test]
+    fn deferred_resolution_rejects_scope_role_geometry_or_coordinate_changes() {
+        let invalid: [fn(&mut SelectionToken); 9] = [
+            |t: &mut SelectionToken| t.generation += 1,
+            |t: &mut SelectionToken| t.worker_epoch += 1,
+            |t: &mut SelectionToken| t.window.revision += 1,
+            |t: &mut SelectionToken| t.candidate.target.id += 1,
+            |t: &mut SelectionToken| t.candidate.role = SemanticRole::Button,
+            |t: &mut SelectionToken| t.candidate.is_password = !t.candidate.is_password,
+            |t: &mut SelectionToken| t.candidate.target.bounds.x -= 1,
+            |t: &mut SelectionToken| t.candidate.point = (-101, 21),
+            |t: &mut SelectionToken| t.candidate.point_origin = PointOrigin::InferredCenter,
+        ];
+        for bad in invalid {
+            let mut c = Controller::default();
+            let layout = select_unresolved(&mut c, 0);
+            let mut upgraded = layout.provider_resolution((-89, 21)).unwrap();
+            bad(&mut upgraded);
+            assert!(!c.apply_provider_resolution(layout, upgraded, SCOPE, 3));
+            assert_eq!(c.selection(), None);
+        }
+        let mut c = Controller::default();
+        let layout = select_unresolved(&mut c, 0);
+        let upgraded = layout.provider_resolution((-89, 21)).unwrap();
+        let newer = select_unresolved(&mut c, 4);
+        assert!(!c.apply_provider_resolution(layout, upgraded, SCOPE, 7));
+        assert_eq!(c.selection(), Some(newer));
+        let mut changed = SCOPE;
+        changed.window.revision += 1;
+        assert!(!c.apply_provider_resolution(
+            newer,
+            newer.provider_resolution((-89, 21)).unwrap(),
+            changed,
+            8
+        ));
         assert_eq!(c.selection(), None);
     }
 

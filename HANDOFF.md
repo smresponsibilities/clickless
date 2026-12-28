@@ -132,3 +132,28 @@ Local PR candidate verification:
   all 17 negative receipts and the semantic workflow inventory self-test passed.
   Real WPF scrolling, installer, and visible 50-control timing on this revision
   still need their native jobs. Do not infer full workflow parity.
+
+## #43: defer WinForms provider points until selection
+
+The exact failing Windows Discover receipt (52349838353 / 161914683496)
+spent 292–324 ms on 50 dedicated GetClickablePoint calls across the first
+three warm scans. The existing root refinement and prepared worker remain.
+Ordinary discovery now makes no dedicated live point call. A cached point
+can still place a badge; otherwise its bounded layout is explicitly marked
+unresolved, never authorized for Move, Click, Focus, or a click continuation.
+
+The point-resolution message only upgrades the exact retained candidate
+inside its original visible segment. It neither moves nor mutates input.
+The daemon independently checks scope/phase and accepts a one-shot reply
+for the original selection. The normal worker and daemon geometry/identity
+checks remain, including live provider recheck after hover for Click and
+the independent HWND hit check before Focus. The original 500 ms selection
+deadline applies to all phases. A provider failure or a changed point,
+identity, geometry, protection, window or selection does not substitute a
+center or another target. Older wire versions reject the upgraded protocol.
+
+Native follow-up: run exact-head cold readiness and all 20 physical-pixel
+50-badge samples with zero clicks and matching Move. Compare both activation
+and selection latency; then check Hover→Click, Focus, Search and saved-label
+relaunch on the exact Windows build. Cross-checks alone do not close these
+gates. Mixed-DPI and new drag/modifier/double-click behavior were not widened.

@@ -724,6 +724,10 @@ enum Command {
         keep_for_follow: bool,
     },
     PrepareClick(Verify),
+    ResolvePoint {
+        token: SelectionToken,
+        until: Instant,
+    },
     Focus(Verify),
     DiscoverOrdinary {
         generation: u64,
@@ -778,6 +782,7 @@ impl FollowRefreshPermit {
 enum Reply {
     Discovered(Result<ScrollDiscovery, String>),
     Verified(Result<SelectionToken, String>),
+    PointResolved(Result<SelectionToken, String>),
     ClickPrepared(Result<SelectionToken, String>),
     Searched(Result<SearchAnswer, String>),
     SavedLabels(Result<ResolvedLabels, String>),
@@ -878,6 +883,7 @@ struct Session {
     action: Action,
     // Frozen at selection, never inferred from a late worker reply.
     selected_action: Option<Action>,
+    resolving_point: bool,
     // Daemon's independently verified native hit; terminal Focus only.
     focus_native_hit: Option<usize>,
     click_positioned: bool,
@@ -1376,6 +1382,13 @@ impl Runtime {
                                 break;
                             }
                         }
+                        Command::ResolvePoint { token, until } => {
+                            let result = worker.resolve_point(token, until);
+                            let failed = result.is_err();
+                            if reply_tx.send(Reply::PointResolved(result)).is_err() || failed {
+                                break;
+                            }
+                        }
                         Command::PrepareClick(verify) => {
                             let result =
                                 worker.prepare_click(verify.token, verify.source, verify.until);
@@ -1493,6 +1506,7 @@ impl Runtime {
             verify_until: None,
             action: Action::Move,
             selected_action: None,
+            resolving_point: false,
             focus_native_hit: None,
             click_positioned: false,
             click_follow: false,
@@ -2232,48 +2246,36 @@ impl Runtime {
                 session.presentation = None;
                 let until = Instant::now() + IPC_BUDGET;
                 session.verify_until = Some(until);
-                let command = if session.scroll_mode {
-                    Command::Scroll {
-                        token,
-                        direction: session.scroll.direction.ok_or("Scroll direction missing")?,
-                        until,
-                    }
+                if session.scroll_mode {
+                    session
+                        .commands
+                        .try_send(Command::Scroll {
+                            token,
+                            direction: session
+                                .scroll
+                                .direction
+                                .ok_or("Scroll direction missing")?,
+                            until,
+                        })
+                        .map_err(|_| "Semantic scroll unavailable")?;
                 } else {
                     session.selected_action = Some(session.action);
-                    let verify = Verify {
-                        token,
-                        until,
-                        source: session.selection_source(),
-                    };
-                    match session.action {
-                        Action::Click(_) => Command::PrepareClick(verify),
-                        Action::Move => Command::Verify {
-                            request: verify,
-                            keep_for_follow: false,
-                        },
-                        Action::Focus => {
-                            // An action runs in a worker only after the
-                            // independent daemon-side hit check, with the
-                            // overlay hidden and this exact label frozen.
-                            let hit = self.watch.checked_focus_hit(&session.local, token)?;
-                            if Instant::now() >= until
-                                || !self.capture.active
-                                || self.capture.cancelled
-                                || !self.capture.queue.is_empty()
-                            {
-                                return Err("Semantic focus interrupted before dispatch".into());
-                            }
-                            session.focus_native_hit = Some(hit);
-                            Command::Focus(verify)
-                        }
+                    if token.candidate.point_origin == PointOrigin::NeedsProviderPoint {
+                        session.resolving_point = true;
+                        session
+                            .commands
+                            .try_send(Command::ResolvePoint { token, until })
+                            .map_err(|_| "Native point resolution unavailable")?;
+                    } else {
+                        self.verify_selected_point(token)?;
                     }
-                };
-                session
-                    .commands
-                    .try_send(command)
-                    .map_err(|_| "Semantic verification unavailable".to_string())?;
+                }
                 #[cfg(feature = "test-fixture-target")]
-                if session.fixture_fault == Some(FixtureFault::HoldVerification) {
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.fixture_fault == Some(FixtureFault::HoldVerification))
+                {
                     crate::gui_error::log_event(
                         "semantic fault: verification dispatched; reply held",
                     );
@@ -2284,6 +2286,51 @@ impl Runtime {
         }
     }
 
+    fn verify_selected_point(&mut self, token: SelectionToken) -> Result<(), String> {
+        let session = self.session.as_mut().ok_or("No semantic session")?;
+        let until = session.verify_until.ok_or("Selection deadline missing")?;
+        if token.candidate.point_origin != PointOrigin::ProviderPoint
+            || session.resolving_point
+            || session.selected_action != Some(session.action)
+            || Instant::now() >= until
+            || !self.capture.active
+            || self.capture.cancelled
+            || !self.capture.queue.is_empty()
+        {
+            return Err("Semantic point verification interrupted".into());
+        }
+        let verify = Verify {
+            token,
+            until,
+            source: session.selection_source(),
+        };
+        let command = match session.action {
+            Action::Click(_) => Command::PrepareClick(verify),
+            Action::Move => Command::Verify {
+                request: verify,
+                keep_for_follow: false,
+            },
+            Action::Focus => {
+                // Daemon independently verifies the exact native hit before
+                // dispatching a focus command against the resolved point.
+                let hit = self.watch.checked_focus_hit(&session.local, token)?;
+                if Instant::now() >= until
+                    || !self.capture.active
+                    || self.capture.cancelled
+                    || !self.capture.queue.is_empty()
+                {
+                    return Err("Semantic focus interrupted before dispatch".into());
+                }
+                session.focus_native_hit = Some(hit);
+                Command::Focus(verify)
+            }
+        };
+        session
+            .commands
+            .try_send(command)
+            .map_err(|_| "Semantic verification unavailable".to_string())
+    }
+
     fn handle_reply(
         &mut self,
         reply: Reply,
@@ -2291,6 +2338,9 @@ impl Runtime {
         out: &mut impl OutputBackend,
     ) -> Result<(), String> {
         let session = self.session.as_mut().ok_or("No semantic session")?;
+        if matches!(&reply, Reply::PointResolved(_)) != session.resolving_point {
+            return Err("Unexpected point resolution phase".into());
+        }
         if let Reply::SavedLabels(result) = reply {
             let until = session
                 .saved_until
@@ -2419,6 +2469,7 @@ impl Runtime {
         let phase = match &reply {
             Reply::Discovered(_) => ReplyPhase::Discovery,
             Reply::Verified(_)
+            | Reply::PointResolved(_)
             | Reply::Scrolled(_)
             | Reply::ClickPrepared(_)
             | Reply::Focused(_) => ReplyPhase::Verification,
@@ -2477,8 +2528,7 @@ impl Runtime {
                             c.role == SemanticRole::Other
                                 && c.point_origin == PointOrigin::InferredCenter
                         } else {
-                            c.point_origin == PointOrigin::ProviderPoint
-                                && c.role != SemanticRole::Other
+                            c.has_ordinary_layout()
                         }
                     })
                     .collect();
@@ -2682,6 +2732,27 @@ impl Runtime {
                     crate::gui_error::log_event("semantic fixture: exact focus receipt accepted");
                 }
                 Ok(())
+            }
+            Reply::PointResolved(result) => {
+                let original = self
+                    .controller
+                    .selection()
+                    .ok_or("Point selection missing")?;
+                let scope = session.scope.ok_or("Semantic scope missing")?;
+                let resolved = result?;
+                self.watch.still_current(&session.local)?;
+                if !boundary.permits(phase, Instant::now())
+                    || !self.controller.apply_provider_resolution(
+                        original,
+                        resolved,
+                        scope,
+                        millis(clock),
+                    )
+                {
+                    return Err("Point resolution did not match live selection".into());
+                }
+                session.resolving_point = false;
+                self.verify_selected_point(resolved)
             }
             Reply::ClickPrepared(result) => {
                 if session.scroll_mode

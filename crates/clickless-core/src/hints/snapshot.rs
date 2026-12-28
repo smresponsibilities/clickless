@@ -48,6 +48,8 @@ pub enum SemanticRole {
 pub enum PointOrigin {
     ProviderPoint,
     InferredCenter,
+    /// Geometry for the label only. Resolve against the selected native element before any action.
+    NeedsProviderPoint,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +63,15 @@ pub struct Candidate {
 }
 
 impl Candidate {
+    /// Eligibility for an ordinary UIA label, not for input dispatch.
+    pub fn has_ordinary_layout(self) -> bool {
+        self.role != SemanticRole::Other
+            && matches!(
+                self.point_origin,
+                PointOrigin::ProviderPoint | PointOrigin::NeedsProviderPoint
+            )
+    }
+
     /// Even non-protected roles may expose user content via Name.
     /// Search is not implemented; no names may enter this DTO.
     pub fn prohibits_future_name_index(self) -> bool {
@@ -119,6 +130,11 @@ impl DiscoverySnapshot {
         for candidate in &candidates {
             if !ids.insert(candidate.target.id) {
                 return Err(SnapshotError::DuplicateTarget);
+            }
+            if candidate.point_origin == PointOrigin::NeedsProviderPoint
+                && !candidate.has_ordinary_layout()
+            {
+                return Err(SnapshotError::InvalidCandidate);
             }
             let bounds = candidate.target.bounds;
             if !monitors
@@ -183,6 +199,31 @@ pub struct SelectionToken {
     pub generation: u64,
     pub window: WindowIdentity,
     pub candidate: Candidate,
+}
+
+impl SelectionToken {
+    /// This is only a shape check for a phase change. The caller must
+    /// independently verify live Windows identity, geometry and occlusion.
+    pub fn provider_resolution(self, point: (i64, i64)) -> Option<Self> {
+        if self.candidate.point_origin != PointOrigin::NeedsProviderPoint
+            || !self.candidate.has_ordinary_layout()
+            || !self.candidate.target.bounds.contains(point.0, point.1)
+        {
+            return None;
+        }
+        Some(Self {
+            candidate: Candidate {
+                point,
+                point_origin: PointOrigin::ProviderPoint,
+                ..self.candidate
+            },
+            ..self
+        })
+    }
+
+    pub fn matches_provider_resolution(self, resolved: Self) -> bool {
+        self.provider_resolution(resolved.candidate.point) == Some(resolved)
+    }
 }
 
 /// All entries must have the same point. Only choose the innermost member

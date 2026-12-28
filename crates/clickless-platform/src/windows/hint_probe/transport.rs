@@ -243,6 +243,15 @@ pub fn worker_entry() -> Option<Result<(), String>> {
                         source,
                     ))
                 })(),
+                Kind::ResolvePoint => (|| {
+                    let token =
+                        decode_token(&payload).map_err(|_| "Invalid point resolution token")?;
+                    if token.worker_epoch != request.epoch {
+                        return Err("Stale worker epoch".into());
+                    }
+                    let session = provider.as_mut().ok_or("Provider unavailable")?;
+                    Ok(encode_token(session.resolve_point(token)?))
+                })(),
                 Kind::Verify | Kind::PrepareClick => (|| {
                     let (token, source) =
                         decode_verification(&payload).map_err(|_| "Invalid verification token")?;
@@ -603,6 +612,25 @@ impl Worker {
         })
     }
 
+    pub fn resolve_point(
+        &mut self,
+        original: SelectionToken,
+        until: Instant,
+    ) -> Result<SelectionToken, String> {
+        self.transact(
+            Kind::ResolvePoint,
+            &encode_token(original),
+            until,
+            |bytes| {
+                let resolved = decode_token(bytes).map_err(|_| "Invalid point resolution reply")?;
+                original
+                    .matches_provider_resolution(resolved)
+                    .then_some(resolved)
+                    .ok_or("Stale point resolution reply".into())
+            },
+        )
+    }
+
     pub fn prepare_click(
         &mut self,
         token: SelectionToken,
@@ -659,8 +687,6 @@ fn empty_reply(bytes: &[u8]) -> Result<(), String> {
 pub fn preview_foreground_saved_labels(
     executable: &std::path::Path,
 ) -> Result<AliasPreviewReport, String> {
-    use clickless_core::hints::snapshot::{PointOrigin, SemanticRole};
-
     super::verify_startup_dpi()?;
     let watch = super::daemon_scope::DaemonWatch::start()?;
     let scope = watch.capture()?;
@@ -670,13 +696,15 @@ pub fn preview_foreground_saved_labels(
     watch.still_current(&scope)?;
     let snapshot = worker.discover(1, Instant::now() + Duration::from_millis(500))?;
     watch.correlate(&scope, &snapshot, 1, 1)?;
-    // Apply the same complete provider-point view as the runtime board, not
-    // the diagnostic probe's broader geometry-only snapshot.
+    // Same complete ordinary layout as the runtime board. Preview does not
+    // resolve points or grant input permission.
     let preview = if snapshot.truncated()
         || snapshot.candidates().is_empty()
-        || snapshot.candidates().iter().any(|row| {
-            row.point_origin != PointOrigin::ProviderPoint || row.role == SemanticRole::Other
-        }) {
+        || snapshot
+            .candidates()
+            .iter()
+            .any(|row| !row.has_ordinary_layout())
+    {
         worker.cancel(Instant::now() + Duration::from_millis(500))?;
         AliasPreviewReport::summary_only(AliasPreview::IncompleteDiscovery)
     } else {

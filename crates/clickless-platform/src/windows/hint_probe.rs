@@ -58,7 +58,6 @@ mod foreground_journal;
 mod integrity;
 mod keyboard_layout;
 mod occlusion;
-mod point_budget;
 mod profile_file;
 mod saved_labels;
 mod search_policy;
@@ -203,6 +202,17 @@ impl WindowIdentity {
                 | u64::from(creation.dwLowDateTime),
         })
     }
+}
+
+fn current_element_bounds(element: &IUIAutomationElement) -> Result<Rect, String> {
+    let live =
+        unsafe { element.CurrentBoundingRectangle() }.map_err(|_| "Native bounds unavailable")?;
+    Ok(Rect::new(
+        i64::from(live.left),
+        i64::from(live.top),
+        i64::from(live.right) - i64::from(live.left),
+        i64::from(live.bottom) - i64::from(live.top),
+    ))
 }
 
 fn window_bounds(window: HWND) -> Result<Rect, String> {
@@ -427,6 +437,13 @@ fn ordinary_root_needs_candidate_cache(role: UIA_CONTROLTYPE_ID) -> bool {
     semantic_role(role).is_some()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CandidateMode {
+    Ordinary,
+    Scroll,
+    Diagnostic,
+}
+
 fn candidate(
     element: &IUIAutomationElement,
     window: Rect,
@@ -434,13 +451,13 @@ fn candidate(
     occluders: &[Rect],
     id: u64,
     is_password: bool,
-    scroll_mode: bool,
+    mode: CandidateMode,
 ) -> Option<(Candidate, Rect)> {
     // All untrusted provider failures here mean omission, not permission
     // to dispatch an action. Only conservative control types are sampled.
     unsafe {
         let role = element.CachedControlType().ok()?;
-        let role = if scroll_mode {
+        let role = if mode == CandidateMode::Scroll {
             if is_password || [UIA_EditControlTypeId, UIA_ComboBoxControlTypeId].contains(&role) {
                 return None;
             }
@@ -468,7 +485,7 @@ fn candidate(
         if bounds.width <= 0 || bounds.height <= 0 {
             return None;
         }
-        let provider_point = if scroll_mode {
+        let provider_point = if mode == CandidateMode::Scroll {
             None // Geometry for a badge only, never pointer output.
         } else {
             element
@@ -481,7 +498,11 @@ fn candidate(
             Some(point) => (point, PointOrigin::ProviderPoint),
             None => (
                 provisional_center(bounds, window, monitors)?,
-                PointOrigin::InferredCenter,
+                if mode == CandidateMode::Ordinary {
+                    PointOrigin::NeedsProviderPoint
+                } else {
+                    PointOrigin::InferredCenter
+                },
             ),
         };
         let visible = visible_bounds(bounds, window, monitors, (x, y))?;
@@ -524,6 +545,8 @@ struct RetainedCandidate {
     candidate: Candidate,
     element: IUIAutomationElement,
     runtime_id: Vec<i32>,
+    deferred_bounds: Option<Rect>,
+    protection: Option<bool>,
 }
 
 // Short-lived, local evidence of an applied one-shot scroll. Carries no
@@ -604,6 +627,7 @@ struct RetainedGeneration {
     truncated: bool,
     saved_labels: Option<saved_labels::ActiveLabels>,
     click_prepared: Option<(SelectionToken, SelectionSource)>,
+    resolved_point: Option<SelectionToken>,
     search_witnesses: SearchWitnesses,
     search_policy: Option<SearchPolicy>,
 }
@@ -1037,16 +1061,13 @@ impl ProbeSession {
         // the root's siblings, and never ask for an entire subtree.
         #[cfg(feature = "test-fixture-target")]
         let traversal_started = Instant::now();
-        #[cfg(feature = "test-fixture-target")]
-        let mut live_point_rpc_us = 0_u128;
         let mut stack = vec![(root, 0, Vec::<u64>::new())];
         let mut visited = 0;
         let mut points = HashMap::new();
         let mut retained = HashMap::new();
         let mut found = 0;
-        // Cap optional live point RPCs independently of the node limit.
-        // The existing cumulative supervisor deadline remains unchanged.
-        let mut live_point_budget = point_budget::PointBudget::default();
+        #[cfg(feature = "test-fixture-target")]
+        let mut missing_id = 0_usize;
         let mut truncated = false;
         #[cfg(feature = "test-fixture-target")]
         let mut child_fetches = 0_usize;
@@ -1060,8 +1081,8 @@ impl ProbeSession {
                         Phase::$phase,
                         &Counts {
                             visited,
-                            point_calls: live_point_budget.calls,
-                            point_us: live_point_rpc_us,
+                            point_calls: 0,
+                            point_us: 0,
                             child_calls: child_fetches,
                             child_us: child_cache_us,
                             root_us: root_lookup_us,
@@ -1092,14 +1113,20 @@ impl ProbeSession {
             ]
             .contains(&role);
             let is_password = status.unwrap_or(text_bearing);
-            if let Some((mut candidate, original_bounds)) = candidate(
+            if let Some((candidate, original_bounds)) = candidate(
                 &element,
                 bounds,
                 &monitors,
                 &occluders,
                 visited as u64,
                 is_password,
-                scroll_mode,
+                if scroll_mode {
+                    CandidateMode::Scroll
+                } else if self.fixture.is_none() {
+                    CandidateMode::Ordinary
+                } else {
+                    CandidateMode::Diagnostic
+                },
             ) {
                 if found >= MAX_TARGETS {
                     truncated = true;
@@ -1107,43 +1134,11 @@ impl ProbeSession {
                 }
                 found += 1;
                 let runtime_id = cached_runtime_id(&element);
-                let plan = live_point_budget.plan(
-                    runtime_id.is_some(),
-                    !scroll_mode
-                        && self.fixture.is_none()
-                        && candidate.point_origin == PointOrigin::InferredCenter,
-                );
-                use point_budget::PointPlan;
-                match plan {
-                    PointPlan::MissingIdentity | PointPlan::BudgetExhausted => truncated = true,
-                    PointPlan::NoCall => {}
-                    PointPlan::CallProvider => {
-                        #[cfg(feature = "test-fixture-target")]
-                        if sampled_call(live_point_budget.calls) {
-                            mark_discover!(LivePoint);
-                        }
-                        self.guard(window, started, revision)?;
-                        #[cfg(feature = "test-fixture-target")]
-                        let point_started = Instant::now();
-                        let live_point = live_clickable_point(&element);
-                        #[cfg(feature = "test-fixture-target")]
-                        {
-                            live_point_rpc_us += point_started.elapsed().as_micros();
-                        }
-                        if let Some(point) = live_point
-                            && let Some(clip) = reported_point_bounds(
-                                original_bounds,
-                                bounds,
-                                &monitors,
-                                &occluders,
-                                point,
-                            )
-                        {
-                            candidate.point = point;
-                            candidate.target.bounds = clip;
-                            candidate.point_origin = PointOrigin::ProviderPoint;
-                        }
-                        self.guard(window, started, revision)?;
+                if runtime_id.is_none() {
+                    truncated = true;
+                    #[cfg(feature = "test-fixture-target")]
+                    {
+                        missing_id += 1;
                     }
                 }
                 if let Some(runtime_id) = runtime_id {
@@ -1153,6 +1148,10 @@ impl ProbeSession {
                             candidate,
                             element: element.clone(),
                             runtime_id,
+                            deferred_bounds: (candidate.point_origin
+                                == PointOrigin::NeedsProviderPoint)
+                                .then_some(original_bounds),
+                            protection: status,
                         },
                     );
                     points
@@ -1265,9 +1264,7 @@ impl ProbeSession {
         #[cfg(feature = "test-fixture-target")]
         if std::env::var_os("CLICKLESS_SEMANTIC_TEST_INPUT").is_some() {
             crate::gui_error::log_event(&format!(
-                "semantic provider metrics: visited={visited} child_fetches={child_fetches} live_point_calls={} skipped_missing_runtime_id={} root_lookup_us={root_lookup_us} cache_update_us={cache_update_us} root_attempts={root_attempts} traversal_us={} live_point_rpc_us={live_point_rpc_us} elapsed_us={}",
-                live_point_budget.calls,
-                live_point_budget.missing_id,
+                "semantic provider metrics: visited={visited} child_fetches={child_fetches} live_point_calls=0 skipped_missing_runtime_id={missing_id} root_lookup_us={root_lookup_us} cache_update_us={cache_update_us} root_attempts={root_attempts} traversal_us={} live_point_rpc_us=0 elapsed_us={}",
                 traversal_started.elapsed().as_micros(),
                 started.elapsed().as_micros()
             ));
@@ -1287,6 +1284,7 @@ impl ProbeSession {
             truncated,
             saved_labels: None,
             click_prepared: None,
+            resolved_point: None,
             search_witnesses: SearchWitnesses::default(),
             search_policy: None,
         });
@@ -1300,6 +1298,7 @@ impl ProbeSession {
             .ok_or("No active discovery generation")?;
         if generation.scroll_mode
             || generation.click_prepared.is_some()
+            || generation.resolved_point.is_some()
             || generation.saved_labels.is_some()
             || generation.epoch != epoch
             || generation.generation != id
@@ -1401,6 +1400,7 @@ impl ProbeSession {
         generation.search_policy = None;
         if generation.scroll_mode
             || generation.click_prepared.is_some()
+            || generation.resolved_point.is_some()
             || generation.saved_labels.is_some()
             || generation.epoch != epoch
             || generation.generation != generation_id
@@ -1794,6 +1794,77 @@ impl ProbeSession {
         })
     }
 
+    /// Resolve the single chosen badge without moving, clicking or focusing.
+    /// The retained row is upgraded once. Other tokens cannot acquire that
+    /// authority, and the normal independent Verify/Focus checks still run.
+    pub fn resolve_point(&mut self, original: SelectionToken) -> Result<SelectionToken, String> {
+        let mut generation = self
+            .retained
+            .take()
+            .ok_or("No active discovery generation")?;
+        let window = generation.window;
+        self.check_fixture_scope(window)?;
+        if self.fixture.is_some()
+            || generation.scroll_mode
+            || generation.click_prepared.is_some()
+            || generation.resolved_point.is_some()
+            || original.worker_epoch != generation.epoch
+            || original.generation != generation.generation
+            || original.window != generation.snapshot_window
+            || original.candidate.point_origin != PointOrigin::NeedsProviderPoint
+        {
+            return Err("Invalid native point resolution".into());
+        }
+        let retained = generation
+            .candidates
+            .get_mut(&original.candidate.target.id)
+            .ok_or("Unknown native candidate")?;
+        if retained.candidate != original.candidate {
+            return Err("Candidate evidence changed".into());
+        }
+        let started = Instant::now();
+        let revision = original.window.revision;
+        integrity::check_window(window.0).map_err(|error| error.to_string())?;
+        self.guard(window, started, revision)?;
+        let bounds = retained
+            .deferred_bounds
+            .ok_or("Original native bounds unavailable")?;
+        if WindowIdentity::capture(window)? != generation.identity
+            || window_bounds(window)? != generation.window_bounds
+            || super::display::displays() != generation.displays
+            || current_element_bounds(&retained.element)? != bounds
+            || live_runtime_id(&retained.element).as_ref() != Some(&retained.runtime_id)
+        {
+            return Err("Native point target changed before resolution".into());
+        }
+        self.guard(window, started, revision)?;
+        // This is the only fallback call; do not scan or pick a different row.
+        let point = live_clickable_point(&retained.element).ok_or("No actionable native point")?;
+        let resolved = original
+            .provider_resolution(point)
+            .ok_or("Native point left the visible badge segment")?;
+        let monitors: Vec<_> = generation
+            .displays
+            .iter()
+            .map(|display| display.rect)
+            .collect();
+        if reported_point_bounds(
+            bounds,
+            generation.window_bounds,
+            &monitors,
+            &occlusion::above(window.0)?,
+            point,
+        ) != Some(original.candidate.target.bounds)
+        {
+            return Err("Native point is no longer visible".into());
+        }
+        self.guard(window, started, revision)?;
+        retained.candidate = resolved.candidate;
+        generation.resolved_point = Some(resolved);
+        self.retained = Some(generation);
+        Ok(resolved)
+    }
+
     /// Consumes the generation on any verification attempt. Returns
     /// evidence only, not dispatch authority. The supervisor must also
     /// enforce a cumulative request deadline and daemon-side scope.
@@ -1918,7 +1989,11 @@ impl ProbeSession {
                 return Err("Native focus requires a provider point".into());
             }
         }
-        if generation.scroll_mode
+        if token.candidate.point_origin == PointOrigin::NeedsProviderPoint
+            || generation
+                .resolved_point
+                .is_some_and(|resolved| resolved != token)
+            || generation.scroll_mode
             || (mode != VerifyMode::ReadOnly && generation.saved_labels.is_some())
             || generation
                 .click_prepared
@@ -2038,17 +2113,12 @@ impl ProbeSession {
                 return Err(NAME_CHANGED.into());
             }
         }
-        let live = unsafe {
-            element
-                .CurrentBoundingRectangle()
-                .map_err(|_| "Native bounds unavailable")?
-        };
-        let live = Rect::new(
-            i64::from(live.left),
-            i64::from(live.top),
-            i64::from(live.right) - i64::from(live.left),
-            i64::from(live.bottom) - i64::from(live.top),
-        );
+        let live = current_element_bounds(element)?;
+        if let Some(original) = retained.deferred_bounds
+            && (live != original || live_password_status(element) != retained.protection)
+        {
+            return Err("Native point target changed after resolution".into());
+        }
         if visible_bounds(live, generation.window_bounds, &monitors, (x, y))
             != Some(token.candidate.target.bounds)
             || live_runtime_id(element).as_ref() != Some(&retained.runtime_id)
@@ -2060,11 +2130,14 @@ impl ProbeSession {
             // A live hit at the old point is not sufficient if the provider's
             // actionable point has changed since discovery. Do not substitute
             // a newly reported point: it was not the selected evidence.
-            let current =
+            let current = if retained.deferred_bounds.is_some() {
+                live_clickable_point(element)
+            } else {
                 unsafe { element.GetCurrentPropertyValueEx(UIA_ClickablePointPropertyId, true) }
                     .ok()
                     .and_then(|value| decode_point(&value))
-                    .or_else(|| live_clickable_point(element));
+                    .or_else(|| live_clickable_point(element))
+            };
             if current != Some((x, y)) {
                 return Err("Native clickable point changed".into());
             }
