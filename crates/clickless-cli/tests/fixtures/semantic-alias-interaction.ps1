@@ -15,6 +15,7 @@ if ($ExpectedSha -cnotmatch '^[a-f0-9]{40}$' -or (git -C $repo rev-parse HEAD) -
 Add-Type -AssemblyName System.Drawing, UIAutomationClient, UIAutomationTypes, WindowsBase
 . (Join-Path $PSScriptRoot 'semantic-oracle-win32.ps1')
 . (Join-Path $PSScriptRoot 'semantic-alias-package.ps1')
+. (Join-Path $PSScriptRoot 'semantic-alias-transport-evidence.ps1')
 . (Join-Path $PSScriptRoot 'semantic-scroll-receipt.ps1')
 $originalDpi = [SemanticOracle]::SetThreadDpiAwarenessContext([IntPtr](-4))
 if ($originalDpi -eq [IntPtr]::Zero) { throw 'Cannot establish physical-pixel fixture DPI' }
@@ -30,7 +31,7 @@ $receipt = [ordered]@{ commit = $ExpectedSha; stage = 'build'; outcome = 'fail';
     relaunched_new_process = $false; second_session = $false; stale_edit_rejected = $false; fresh_edit_used = $false;
     duplicate_sibling_live_rejected = $false; duplicate_sibling_not_offered = $false;
     missing_route_live_rejected = $false; missing_route_not_offered = $false; fresh_route_recovered = $false;
-    wrong_build_rejected = $false; zero_mouse_buttons = $false; cleanup = $false }
+    wrong_build_rejected = $false; zero_mouse_buttons = $false; cleanup = $false; route_mutations = @() }
 $id = [guid]::NewGuid().ToString('N').Substring(0,12).ToUpperInvariant()
 $name = "Clickless.AliasFixture.X$id"
 $publisher = "CN=Clickless Alias Fixture $id"
@@ -335,22 +336,32 @@ function Assert-AliasMutationFailsClosed([uint32]$variant, [string]$kind, [strin
     Assert-NoMove
     Wait-ForAlias "worker recovered after $kind selection" 4500 { (Prepared-AliasWorkers) -gt $prepared }
     Open-Baseline
-    $unavailable = 'semantic session cancelled: Provider unavailable'
-    $before = @(Select-String -LiteralPath $log -SimpleMatch $unavailable).Count
-    $savedBefore = Saved-AliasReplies
-    $prepared = Prepared-AliasWorkers
+    $observed = [ordered]@{
+        kind = $kind
+        transport = $null
+        saved_rule_sha256_before = $ruleBefore
+        saved_rule_sha256_after = $null
+        saved_rule_bytes_preserved = $false
+    }
+    $receipt.route_mutations += $observed
     Send-AliasKey 0x7a
-    Wait-ForAlias "fresh snapshot cannot offer $kind route" 3000 {
-        Assert-NoMove
-        -not (Alias-OverlayVisible) -and
-            @(Select-String -LiteralPath $log -SimpleMatch $unavailable).Count -gt $before
+    try {
+        Wait-ForAlias "fresh snapshot cannot offer $kind route" 4500 {
+            Assert-NoMove
+            $state = Get-SemanticAliasOpenEvidence (Get-Content -LiteralPath $log -Raw)
+            if (-not $state) { return $false }
+            $observed.transport = $state
+            if ($state.successful -gt 0) { throw 'Mutated route received a successful reply in the current activation' }
+            -not (Alias-OverlayVisible) -and $state.exact_refusal
+        }
+    } finally {
+        # A successful prior board, an unproved refusal, and a byte change
+        # are independent observations, including on the failure receipt.
+        $observed.saved_rule_sha256_after = (Get-FileHash -LiteralPath $aliasFile -Algorithm SHA256).Hash
+        $observed.saved_rule_bytes_preserved = ($observed.saved_rule_sha256_after -ceq $ruleBefore)
     }
-    if ((Saved-AliasReplies) -ne $savedBefore -or
-        (Get-FileHash -LiteralPath $aliasFile -Algorithm SHA256).Hash -cne $ruleBefore) {
-        throw 'Mutated route received a successful saved-label reply or changed the saved rule'
-    }
+    if (-not $observed.saved_rule_bytes_preserved) { throw 'Mutated route changed the saved rule bytes' }
     Assert-NoMove
-    Wait-ForAlias "worker recovered after $kind opening refusal" 4500 { (Prepared-AliasWorkers) -gt $prepared }
     [SemanticAliasPackage]::ChangeFixtureRoute($window, [uint32]$target.Id, 0)
     Wait-ForAlias "native original route restored after $kind" 1200 {
         Test-AliasFixtureMutation $original 'ClicklessAliasTarget' 'ClicklessAliasDecoy'
@@ -526,7 +537,7 @@ try {
             foreach ($key in $oldEnv.Keys) { [Environment]::SetEnvironmentVariable($key,$oldEnv[$key],'Process') }
             [void][SemanticOracle]::SetCursorPos($pointer.X,$pointer.Y)
             [void][SemanticOracle]::SetThreadDpiAwarenessContext($originalDpi)
-            $receipt | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'packaged-alias-result.json')
+            $receipt | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $Evidence 'packaged-alias-result.json')
         }
     }
 }

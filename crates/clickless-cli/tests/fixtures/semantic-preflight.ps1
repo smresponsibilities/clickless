@@ -53,6 +53,8 @@ Test-SemanticRankedBadgePaint
 Test-SemanticScrollReceipt
 . (Join-Path $PSScriptRoot 'semantic-alias-package.ps1')
 Test-AliasPackageManifest
+. (Join-Path $PSScriptRoot 'semantic-alias-transport-evidence.ps1')
+Test-SemanticAliasOpenEvidence
 Test-SemanticAliasBadgeAnchorDecision
 . (Join-Path $PSScriptRoot 'semantic-fixture-host.ps1')
 # Compile the actual C# P/Invokes and validate the responsive wait with a

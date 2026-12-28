@@ -128,11 +128,14 @@ function Assert-Foreground {
         throw 'Fixture lost foreground; no further synthetic input permitted'
     }
 }
-function Assert-Cursor([int]$x, [int]$y) {
+function Assert-CursorPosition([int]$x, [int]$y) {
     $point = [SemanticOracle]::Cursor()
     if ($point.X -ne $x -or $point.Y -ne $y) {
         throw "Unexpected cursor position: $($point.X),$($point.Y), expected $x,$y"
     }
+}
+function Assert-Cursor([int]$x, [int]$y) {
+    Assert-CursorPosition $x $y
     if ($form.ClickCount -ne 0) { throw 'Semantic selection clicked the fixture' }
 }
 function Capture-Fixture {
@@ -828,12 +831,14 @@ try {
         Direct-Search-Key 0x09
         Until 'separate Tab highlights the exact result' 1500 { (Get-FocusedButton) -eq 'target' }
         Assert-Cursor $start.X $start.Y
-        if ($form.ClickCount -ne 0) { throw 'Search, arm or focus emitted an unconfirmed click' }
+        if ($button.MouseDownCount -ne 0 -or $button.MouseUpCount -ne 0 -or
+            $other.MouseDownCount -ne 0 -or $other.MouseUpCount -ne 0) { throw 'Search, arm or focus emitted unconfirmed button events' }
         Direct-Search-Key 0x0d
         Until 'separate Enter delivers exactly one verified click' 2000 {
             $button.ClickCount -eq 1 -and -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
         }
-        Assert-Cursor $expectedX $expectedY
+        # One click is now required, so test the position independently.
+        Assert-CursorPosition $expectedX $expectedY
         if ($button.MouseDownCount -ne 1 -or $button.MouseUpCount -ne 1 -or $other.ClickCount -ne 0 -or
             $other.MouseDownCount -ne 0 -or $other.MouseUpCount -ne 0 -or $form.ClickCount -ne 1) { throw 'Exact target click or decoy isolation failed' }
         @{
@@ -846,8 +851,13 @@ try {
             no_query_or_input_before_explicit_confirmation = $true
             name_queries = (Log-Count $nameMarker)
             exact_independent_target = $true
+            total_clicks = $form.ClickCount
+            target_downs = $button.MouseDownCount
+            target_ups = $button.MouseUpCount
             target_clicks = $button.ClickCount
             decoy_clicks = $other.ClickCount
+            decoy_downs = $other.MouseDownCount
+            decoy_ups = $other.MouseUpCount
             activation_to_editor_ms = [Math]::Round($latency.Elapsed.TotalMilliseconds, 3)
         } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'direct-search-result.json')
         return
