@@ -19,14 +19,14 @@ use ::windows::Win32::UI::Accessibility::{
     ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement, ScrollAmount_NoAmount,
     ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement, TreeScope_Children,
     TreeScope_Element, UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId,
-    UIA_CheckBoxControlTypeId, UIA_ClickablePointPropertyId, UIA_ComboBoxControlTypeId,
-    UIA_ControlTypePropertyId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
-    UIA_GroupControlTypeId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId,
-    UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
-    UIA_IsScrollPatternAvailablePropertyId, UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId,
-    UIA_ProcessIdPropertyId, UIA_RadioButtonControlTypeId, UIA_RuntimeIdPropertyId,
-    UIA_ScrollPatternId, UIA_TabItemControlTypeId, UIA_TextControlTypeId,
-    UIA_TreeItemControlTypeId,
+    UIA_CONTROLTYPE_ID, UIA_CheckBoxControlTypeId, UIA_ClickablePointPropertyId,
+    UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId,
+    UIA_EditControlTypeId, UIA_GroupControlTypeId, UIA_HyperlinkControlTypeId,
+    UIA_ImageControlTypeId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId,
+    UIA_IsPasswordPropertyId, UIA_IsScrollPatternAvailablePropertyId, UIA_ListItemControlTypeId,
+    UIA_MenuItemControlTypeId, UIA_PROPERTY_ID, UIA_ProcessIdPropertyId,
+    UIA_RadioButtonControlTypeId, UIA_RuntimeIdPropertyId, UIA_ScrollPatternId,
+    UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TreeItemControlTypeId,
 };
 use ::windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use clickless_core::grid::Rect;
@@ -81,6 +81,20 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 const MAX_NODES: usize = 2048;
 const MAX_PROVIDER_CHILDREN: usize = 20_000;
 const MAX_DEPTH: usize = 40;
+// The native foreground root commonly represents a Window or Pane, not
+// an action target. Retain protection and role before walking descendants
+// but avoid opening unnecessary root geometry/point/identity properties.
+const ORDINARY_ROOT_PROBE: [UIA_PROPERTY_ID; 2] =
+    [UIA_ControlTypePropertyId, UIA_IsPasswordPropertyId];
+const CANDIDATE_PROPERTIES: [UIA_PROPERTY_ID; 7] = [
+    UIA_ControlTypePropertyId,
+    UIA_IsEnabledPropertyId,
+    UIA_IsOffscreenPropertyId,
+    UIA_IsPasswordPropertyId,
+    UIA_BoundingRectanglePropertyId,
+    UIA_ClickablePointPropertyId,
+    UIA_RuntimeIdPropertyId,
+];
 const BUDGET: Duration = Duration::from_secs(5);
 pub(super) const FOCUS_TERMINAL_DELIVERED: &str = focus_scope::TERMINAL_DELIVERED;
 
@@ -389,9 +403,7 @@ fn with_unprotected_search_name<T>(
     Ok(name())
 }
 
-fn semantic_role(
-    role: ::windows::Win32::UI::Accessibility::UIA_CONTROLTYPE_ID,
-) -> Option<SemanticRole> {
+fn semantic_role(role: UIA_CONTROLTYPE_ID) -> Option<SemanticRole> {
     let roles = [
         (UIA_ButtonControlTypeId, SemanticRole::Button),
         (UIA_CheckBoxControlTypeId, SemanticRole::Toggle),
@@ -409,6 +421,10 @@ fn semantic_role(
         .iter()
         .find(|(kind, _)| *kind == role)
         .map(|(_, role)| *role)
+}
+
+fn ordinary_root_needs_candidate_cache(role: UIA_CONTROLTYPE_ID) -> bool {
+    semantic_role(role).is_some()
 }
 
 fn candidate(
@@ -883,22 +899,14 @@ impl ProbeSession {
         let automation = &self.automation;
         let cache = unsafe { automation.CreateCacheRequest() }
             .map_err(|_| "Cannot create UIA cache request")?;
-        // Cache only the root, then fetch direct children in batches.
-        // No subtree query, names, values, or patterns. Live references
-        // remain local to this apartment for strict hit testing.
+        // Fetch direct children in batches. No subtree query, names,
+        // values, or patterns. Live references remain local to this
+        // apartment for strict hit testing.
         unsafe {
             cache
                 .SetTreeScope(TreeScope_Element)
                 .map_err(|_| "Cannot configure UIA cache scope")?;
-            for property in [
-                UIA_ControlTypePropertyId,
-                UIA_IsEnabledPropertyId,
-                UIA_IsOffscreenPropertyId,
-                UIA_IsPasswordPropertyId,
-                UIA_BoundingRectanglePropertyId,
-                UIA_ClickablePointPropertyId,
-                UIA_RuntimeIdPropertyId,
-            ] {
+            for property in CANDIDATE_PROPERTIES {
                 cache
                     .AddProperty(property)
                     .map_err(|_| "Cannot configure UIA cached property")?;
@@ -909,6 +917,25 @@ impl ProbeSession {
                     .map_err(|_| "Cannot configure scroll cache")?;
             }
         }
+        let ordinary_root_cache = (!scroll_mode)
+            .then(|| {
+                let root = unsafe { automation.CreateCacheRequest() }
+                    .map_err(|_| "Cannot create native root cache")?;
+                unsafe {
+                    root.SetTreeScope(TreeScope_Element)
+                        .map_err(|_| "Cannot configure native root cache scope")?;
+                    for property in ORDINARY_ROOT_PROBE {
+                        root.AddProperty(property)
+                            .map_err(|_| "Cannot configure native root metadata")?;
+                    }
+                }
+                Ok::<_, &str>(root)
+            })
+            .transpose()?;
+        let initial_cache = ordinary_root_cache.as_ref().unwrap_or(&cache);
+        // Scroll roots might themselves be regions and still use the
+        // unchanged full scroll request. Every child still has the full
+        // candidate cache, as does any actionable ordinary root.
         // Some UIA providers fail the combined cache request, or resolve the
         // element but fail its cache build, while the foreground window is
         // still registering its provider. Retry the identical same-HWND
@@ -933,7 +960,7 @@ impl ProbeSession {
             self.guard(window, started, revision)?;
             #[cfg(feature = "test-fixture-target")]
             let root_started = Instant::now();
-            match unsafe { automation.ElementFromHandleBuildCache(window, &cache) } {
+            match unsafe { automation.ElementFromHandleBuildCache(window, initial_cache) } {
                 Ok(cached) => {
                     #[cfg(feature = "test-fixture-target")]
                     {
@@ -950,7 +977,7 @@ impl ProbeSession {
                         self.guard(window, started, revision)?;
                         #[cfg(feature = "test-fixture-target")]
                         let cache_started = Instant::now();
-                        let cache_result = unsafe { element.BuildUpdatedCache(&cache) };
+                        let cache_result = unsafe { element.BuildUpdatedCache(initial_cache) };
                         #[cfg(feature = "test-fixture-target")]
                         {
                             cache_update_us += cache_started.elapsed().as_micros();
@@ -973,6 +1000,33 @@ impl ProbeSession {
                     }
                 },
             }
+        };
+        let root = if ordinary_root_cache.is_some() {
+            self.guard(window, started, revision)?;
+            let role = unsafe { root.CachedControlType() }
+                .map_err(|_| "Cannot determine native root control role")?;
+            if ordinary_root_needs_candidate_cache(role) {
+                let protection = password_status(&root);
+                #[cfg(feature = "test-fixture-target")]
+                let cache_started = Instant::now();
+                let expanded = unsafe { root.BuildUpdatedCache(&cache) }
+                    .map_err(|_| "Cannot cache actionable root evidence")?;
+                #[cfg(feature = "test-fixture-target")]
+                {
+                    cache_update_us += cache_started.elapsed().as_micros();
+                }
+                self.guard(window, started, revision)?;
+                if unsafe { expanded.CachedControlType() }.ok() != Some(role)
+                    || password_status(&expanded) != protection
+                {
+                    return Err("Native root role or protection changed during discovery".into());
+                }
+                expanded
+            } else {
+                root
+            }
+        } else {
+            root
         };
         unsafe {
             cache
@@ -2130,6 +2184,36 @@ pub fn inspect() -> Result<ProbeStats, String> {
 
 #[cfg(test)]
 mod walker_boundary_tests {
+    #[test]
+    fn ordinary_window_root_fetches_only_role_and_protection_but_actions_keep_full_evidence() {
+        use ::windows::Win32::UI::Accessibility::{UIA_PaneControlTypeId, UIA_WindowControlTypeId};
+        assert_eq!(
+            ORDINARY_ROOT_PROBE,
+            [UIA_ControlTypePropertyId, UIA_IsPasswordPropertyId]
+        );
+        for class in [
+            UIA_WindowControlTypeId,
+            UIA_PaneControlTypeId,
+            UIA_GroupControlTypeId,
+        ] {
+            assert!(!ordinary_root_needs_candidate_cache(class));
+        }
+        for class in [
+            UIA_ButtonControlTypeId,
+            UIA_EditControlTypeId,
+            UIA_DocumentControlTypeId,
+        ] {
+            assert!(ordinary_root_needs_candidate_cache(class));
+        }
+        for property in ORDINARY_ROOT_PROBE.into_iter().chain([
+            UIA_BoundingRectanglePropertyId,
+            UIA_ClickablePointPropertyId,
+            UIA_RuntimeIdPropertyId,
+        ]) {
+            assert!(CANDIDATE_PROPERTIES.contains(&property));
+        }
+    }
+
     use super::*;
 
     #[test]
