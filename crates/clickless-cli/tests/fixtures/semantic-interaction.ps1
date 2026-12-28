@@ -959,7 +959,7 @@ try {
         $neutral = $form.AddField(15, 30, 70)
         $neutral.FocusControl()
         Until 'native text field independently owns keyboard focus' 1000 {
-            [SemanticOracle]::FixtureKeyboardFocus($form.Handle,$neutral.Handle,[uint32]$PID)
+            [SemanticOracle]::FixtureKeyboardFocus($form.Handle,$neutral.Handle,[uint32]$PID) -ceq 'selected-field'
         }
         Direct-FollowArm
         $beforeForegroundWorker = Log-Count 'semantic fixture: worker prepared'
@@ -973,7 +973,7 @@ try {
         # Execute a native Enter only after the synthetic form has regained
         # foreground; it must remain an ordinary key, not a stale click.
         Until 'fixture text field regains native keyboard focus on return' 1100 {
-            [SemanticOracle]::FixtureKeyboardFocus($form.Handle,$neutral.Handle,[uint32]$PID)
+            [SemanticOracle]::FixtureKeyboardFocus($form.Handle,$neutral.Handle,[uint32]$PID) -ceq 'selected-field'
         }
         Direct-Search-Key 0x0d
         Pump 180

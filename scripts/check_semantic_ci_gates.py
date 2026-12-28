@@ -76,11 +76,14 @@ REQUIRED_STEPS = {
         "Verify semantic release ZIP and evidence",
     ],
 }
+COMBINED_SCROLL_STEP = "One-activation WPF Search Follow scoped-scroll journey"
+
 PARITY_STEPS = [
     "Independent search-to-click native fixture",
     "Independent direct Search and Hints activation fixture",
     "Independent same-window click follow-through fixture",
     "Independent WPF nested-scroll native fixture",
+    COMBINED_SCROLL_STEP,
 ]
 
 # The diagnostic escape is intentionally narrower than a release gate.
@@ -129,6 +132,7 @@ def fixture_isolation_errors(source: str) -> list[str]:
         "Independent direct Search and Hints activation fixture",
         "Independent same-window click follow-through fixture",
         "Independent WPF nested-scroll native fixture",
+        COMBINED_SCROLL_STEP,
         "Edge semantic hook interaction oracle",
         "Packaged Windows saved-label relaunch and edit",
         "Observe genuine Windows mixed-DPI topology",
@@ -142,6 +146,13 @@ def fixture_isolation_errors(source: str) -> list[str]:
         ) and ("steps.semantic_fixture_build.outputs.sha256" not in body
                or "$sha256 -cne $env:CLICKLESS_FIXTURE_SHA256" not in body):
             errors.append(f"missing audited Windows fixture identity: {name!r}")
+    combined = steps.get(COMBINED_SCROLL_STEP, "")
+    if (any(token not in combined for token in (
+        "steps.semantic_fixture_build.outputs.sha256",
+        "semantic-scroll-chain.ps1",
+        "-FromSearchFollow -ExpectedSha (git rev-parse HEAD)",
+    )) or "continue-on-error:" in combined):
+        errors.append("combined scroll must run the exact verified Windows fixture without overruling failures")
     return errors
 
 
@@ -741,6 +752,15 @@ def main() -> None:
                                      "      - name: Removed WPF gate", 1)
             if not gate_errors(removed, args.tier):
                 raise ValueError("negative fixture failed to catch removed parity gate")
+            combined_title = f"      - name: {COMBINED_SCROLL_STEP}"
+            for old, new in (
+                (combined_title, "      - name: Omitted combined acceptance"),
+                ("-FromSearchFollow -ExpectedSha (git rev-parse HEAD)", "-FromSearchFollow"),
+                (combined_title + "\n", combined_title + "\n        continue-on-error: true\n"),
+            ):
+                mutant = source.replace(old, new, 1)
+                if mutant == source or not gate_errors(mutant, args.tier):
+                    raise ValueError("negative fixture failed to catch weakened combined acceptance")
             for old, replacement in (
                 ("github.event.pull_request.draft == true", "true"),
                 ("github.event.pull_request.head.repo.full_name == github.repository", "true"),

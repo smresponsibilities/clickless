@@ -1,9 +1,23 @@
 param(
     [Parameter(Mandatory=$true)][string]$Executable,
-    [Parameter(Mandatory=$true)][string]$Evidence
+    [Parameter(Mandatory=$true)][string]$Evidence,
+    [switch]$FromSearchFollow,
+    [string]$ExpectedSha
 )
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true') { throw 'Scroll chain requires an isolated CI desktop' }
+$evidencePrefix = if ($FromSearchFollow) { 'search-follow-scroll' } else { 'scroll-chain' }
+if ($FromSearchFollow) {
+    if ($ExpectedSha -cnotmatch '^[0-9a-f]{40}$') { throw 'The combined workflow requires an exact checkout SHA' }
+    $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..\..\..')).Path
+    $here = git -C $root rev-parse HEAD
+    if ($LASTEXITCODE -ne 0 -or $here -cne $ExpectedSha) { throw 'Unexpected workflow checkout' }
+    $dirty = git -C $root status --porcelain=v1 --untracked-files=no
+    if ($LASTEXITCODE -ne 0 -or $dirty) { throw 'The workflow requires an unchanged tracked checkout' }
+    $executableHash = (Get-FileHash -LiteralPath $Executable -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($executableHash -cne $env:CLICKLESS_FIXTURE_SHA256) { throw 'Workflow path is not the verified fixture binary' }
+    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase
+}
 Add-Type -AssemblyName System.Drawing
 . (Join-Path $PSScriptRoot 'semantic-oracle-win32.ps1')
 . (Join-Path $PSScriptRoot 'semantic-scroll-receipt.ps1')
@@ -17,6 +31,8 @@ $hwnd = [IntPtr]::Zero
 $log = $null
 $script:latestStage = 'start'
 $script:starterOverlayObserved = $false
+$script:activationKeys = 0
+$script:keystrokes = 0
 $savedCursor = [SemanticOracle]::Cursor()
 $nonce = [uint32](Get-Random -Minimum 1000000 -Maximum 2000000000)
 $savedEnv = @{}
@@ -50,6 +66,8 @@ function Assert-Foreground {
 function Send-Key([byte]$vk) {
     Assert-Foreground
     [SemanticOracle]::Key($hwnd, $vk, $nonce)
+    $script:keystrokes++
+    if ($vk -eq 0x77 -or $vk -eq 0x78) { $script:activationKeys++ }
 }
 function Overlay-Visible {
     [SemanticOracle]::VisibleOverlay('Clickless semantic overlay', [uint32]$daemon.Id)
@@ -76,14 +94,14 @@ function Badge-Painted([int]$x, [int]$y, [string]$screenshot = '', [switch]$Star
         $bitmap.Dispose()
     }
 }
-function Inner-Focused([string]$screenshot = '') {
+function Badge-Focused([int]$x, [int]$y, [string]$screenshot = '') {
     Assert-Foreground
     if (-not (Overlay-Visible)) { return $false }
     $bitmap = New-Object Drawing.Bitmap(64, 36)
     $graphics = [Drawing.Graphics]::FromImage($bitmap)
     try {
         $dc = $graphics.GetHdc()
-        try { [SemanticOracle]::Capture($dc, $before[0], $before[1], 64, 36) }
+        try { [SemanticOracle]::Capture($dc, $x, $y, 64, 36) }
         finally { $graphics.ReleaseHdc($dc) }
         Assert-Foreground
         $pixel = $bitmap.GetPixel(2, 2)
@@ -96,6 +114,50 @@ function Inner-Focused([string]$screenshot = '') {
     } finally {
         $graphics.Dispose()
         $bitmap.Dispose()
+    }
+}
+function Inner-Focused([string]$screenshot = '') { Badge-Focused $before[0] $before[1] $screenshot }
+function Marker-Count([string]$marker) {
+    @(Select-String -LiteralPath $log -SimpleMatch $marker).Count
+}
+function Read-StarterUIA {
+    Assert-Foreground
+    $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+    $condition = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'ClicklessFixtureScrollStarter')
+    $nodes = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition)
+    if ($nodes.Count -ne 1) { throw 'Expected exactly one independent WPF starter UIA element' }
+    $node = $nodes.Item(0)
+    if ($node.Current.ProcessId -ne $fixture.Id -or $node.Current.IsOffscreen -or -not $node.Current.IsEnabled -or
+        $node.Current.ControlType -ne [System.Windows.Automation.ControlType]::Button) {
+        throw 'WPF starter UIA provider identity, role or bounds are inconclusive'
+    }
+    $point = New-Object Windows.Point
+    if (-not $node.TryGetClickablePoint([ref]$point) -or $point.X -ne [Math]::Truncate($point.X) -or
+        $point.Y -ne [Math]::Truncate($point.Y)) { throw 'No unambiguous WPF provider point' }
+    $hit = [System.Windows.Automation.AutomationElement]::FromPoint($point)
+    $targetId = $node.GetRuntimeId() -join ','
+    $matched = $false
+    # A WPF label may be a native descendant of its button. Accept only
+    # the preidentified button on the returned hit's bounded same-process
+    # UIA ancestry, never a different button or a geometric approximation.
+    for ($hop=0; $targetId -and $hit -and $hop -le 8; $hop++) {
+        if ($hit.Current.ProcessId -ne $fixture.Id) { break }
+        if (($hit.GetRuntimeId() -join ',') -ceq $targetId) { $matched = $true; break }
+        if ($hit.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button -or
+            $hit.Current.ControlType -eq [System.Windows.Automation.ControlType]::Window) { break }
+        $hit = [System.Windows.Automation.TreeWalker]::RawViewWalker.GetParent($hit)
+    }
+    if (-not $matched) { throw 'Independent UIA hit does not match the exact WPF button' }
+    Assert-Foreground
+    return @{ X = [int]$point.X; Y = [int]$point.Y; RuntimeId = $targetId }
+}
+function Assert-StarterEvents([int]$expected) {
+    if (-not $FromSearchFollow) { return }
+    $a = @(Read-Numbers 'scroll-starter-action-oracle' 4)
+    if ($a.Count -ne 4 -or $a[0] -ne $expected -or $a[1] -ne $expected -or
+        $a[2] -ne $expected -or $a[3] -ne 0) {
+        throw "The WPF starter expected $expected exact primary down/up/click pairs and no alternative buttons"
     }
 }
 function Paint-Count {
@@ -116,20 +178,24 @@ function Assert-Offsets([int]$inner) {
     }
     $start = @(Read-Numbers 'scroll-starter-oracle' 3)
     $point = [SemanticOracle]::Cursor()
-    if ($start.Count -ne 3 -or $start[2] -ne 0 -or $point.X -ne $cursor.X -or $point.Y -ne $cursor.Y) {
-        throw 'Semantic scroll unexpectedly moved the cursor or clicked'
+    if ($start.Count -ne 3 -or $start[2] -ne $expectedStarterClicks -or
+        $point.X -ne $cursor.X -or $point.Y -ne $cursor.Y) {
+        throw 'Semantic scroll unexpectedly moved the cursor or added a click'
     }
+    Assert-StarterEvents $expectedStarterClicks
 }
 try {
     $fixtureScript = Join-Path $PSScriptRoot 'semantic-desktop.ps1'
-    $fixture = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList @(
-        '-NoProfile', '-Sta', '-File', ('"' + $fixtureScript + '"'), '-Mode', 'native-scroll',
-        '-Directory', ('"' + $directory + '"')
-    ) -WindowStyle Hidden -PassThru
+    $fixtureArgs = @('-NoProfile', '-Sta', '-File', ('"' + $fixtureScript + '"'), '-Mode', 'native-scroll',
+        '-Directory', ('"' + $directory + '"'))
+    if ($FromSearchFollow) { $fixtureArgs += '-ObserveScrollStarterAction' }
+    $fixture = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList $fixtureArgs -WindowStyle Hidden -PassThru
+    $expectedStarterClicks = 0
     Wait-For 'independently observed WPF window and offsets' 15000 {
         (Test-Path -LiteralPath (Join-Path $directory 'ready')) -and
             @(Read-Numbers 'scroll-oracle' 8).Count -eq 8 -and
-            @(Read-Numbers 'scroll-starter-oracle' 3).Count -eq 3
+            @(Read-Numbers 'scroll-starter-oracle' 3).Count -eq 3 -and
+            (-not $FromSearchFollow -or @(Read-Numbers 'scroll-starter-action-oracle' 4).Count -eq 4)
     }
     $hwnd = [IntPtr]([long](Get-Content -LiteralPath (Join-Path $directory 'ready') -Raw))
     Assert-Foreground
@@ -147,30 +213,93 @@ try {
     $env:CLICKLESS_NO_DIALOG = '1'
     $env:LOCALAPPDATA = $local
     $config = Join-Path $directory 'config.toml'
-    [IO.File]::WriteAllText($config, 'semantic_hotkey = "F8"')
+    $configuration = if ($FromSearchFollow) { 'semantic_hotkey = "F8-hints-F9-search"' } else { 'semantic_hotkey = "F8"' }
+    [IO.File]::WriteAllText($config, $configuration)
     $daemon = Start-Process -FilePath $Executable -ArgumentList @('--no-tray', '--config', ('"' + $config + '"')) -PassThru
+    if ($FromSearchFollow) {
+        $imagePath = [SemanticOracle]::ProcessImage($daemon.Handle)
+        if (-not [SemanticOracle]::SameFile((Resolve-Path -LiteralPath $Executable).Path, $imagePath) -or
+            (Get-FileHash -LiteralPath $imagePath -Algorithm SHA256).Hash.ToLowerInvariant() -cne $executableHash) {
+            throw 'Combined workflow daemon path or bytes do not match the built fixture'
+        }
+    }
     $log = Join-Path $local 'clickless\clickless.log'
     function Has-Marker([string]$marker) {
         (Test-Path -LiteralPath $log) -and (Select-String -LiteralPath $log -SimpleMatch $marker -Quiet)
     }
     Wait-For 'authenticated daemon worker prepared' 10000 { Has-Marker 'semantic fixture: worker prepared' }
-    Send-Key 0x77
-    Wait-For 'starter badge from real Move hints' 2000 {
-        # WPF scrollbars expose their own buttons; the starter's visible
-        # label need not be a. The starter is never selected.
-        Badge-Painted $starter[0] $starter[1] -Starter
+    if ($FromSearchFollow) {
+        $nativeStarter = Read-StarterUIA
+        if ($cursor.X -eq $nativeStarter.X -and $cursor.Y -eq $nativeStarter.Y) {
+            throw 'Before and after cursor witnesses must differ for the click'
+        }
+        $workflowTimer = [Diagnostics.Stopwatch]::StartNew()
+        $nameReads = 'semantic search provider metrics:'
+        Send-Key 0x78
+        Wait-For 'F9 goes directly to the name editor before any hint paint' 2000 {
+            (Has-Marker 'semantic fixture: search editor opened') -and (Overlay-Visible)
+        }
+        if ((Paint-Count) -ne 0 -or (Marker-Count $nameReads) -ne 0) {
+            throw 'F9 started ordinary hints or queried names before Submit'
+        }
+        foreach ($vk in @(0x53,0x54,0x41,0x52,0x54,0x45,0x52)) {
+            Send-Key ([byte]$vk)
+            Start-Sleep -Milliseconds 85
+        }
+        Assert-Offsets 0
+        if ((Marker-Count $nameReads) -ne 0) { throw 'Typing requested live names before Submit' }
+        Send-Key 0x0d
+        Wait-For 'submitted starter query paints a real WPF button badge' 2200 {
+            (Marker-Count $nameReads) -eq 1 -and (Badge-Painted $starter[0] $starter[1] -Starter)
+        }
+        Send-Key 0x09
+        Wait-For 'Tab highlights the independently positioned WPF button' 1500 { Badge-Focused $starter[0] $starter[1] }
+        $beforeFollow = Paint-Count
+        Send-Key 0x7b
+        Wait-For 'F12 Follow repaints the same chosen WPF button' 1500 {
+            (Paint-Count) -gt $beforeFollow -and (Badge-Focused $starter[0] $starter[1])
+        }
+        Send-Key 0x70
+        Wait-For 'F1 arms that button without output' 1500 {
+            (Has-Marker 'semantic fixture: primary mode repainted same focus') -and (Badge-Focused $starter[0] $starter[1])
+        }
+        Assert-Offsets 0
+        $paintBeforeClick = Paint-Count
+        $clickToFresh = [Diagnostics.Stopwatch]::StartNew()
+        Send-Key 0x0d
+        Wait-For 'one exact native click and a fresh unarmed ordinary board' 2300 {
+            $a = @(Read-Numbers 'scroll-starter-action-oracle' 4)
+            $a.Count -eq 4 -and ($a -join ',') -ceq '1,1,1,0' -and (Paint-Count) -gt $paintBeforeClick -and
+                (Badge-Painted $starter[0] $starter[1]) -and -not (Badge-Focused $starter[0] $starter[1])
+        }
+        $clickToFresh.Stop()
+        $cursor = [SemanticOracle]::Cursor()
+        if ($cursor.X -ne $nativeStarter.X -or $cursor.Y -ne $nativeStarter.Y -or (Marker-Count $nameReads) -ne 1) {
+            throw 'WPF Follow moved to a different provider point or replayed the query'
+        }
+        $expectedStarterClicks = 1
+        Assert-Offsets 0
+    } else {
+        Send-Key 0x77
+        Wait-For 'starter badge from real Move hints' 2000 {
+            # WPF scrollbars expose their own buttons; the starter's visible
+            # label need not be a. The starter is never selected.
+            Badge-Painted $starter[0] $starter[1] -Starter
+        }
     }
     Send-Key 0x75
     Wait-For 'first directly visible inner scroll badge' 2000 {
         (Has-Marker 'semantic fixture: new scroll labels presented step=0') -and
             (Badge-Painted $before[0] $before[1])
     }
+    if ($FromSearchFollow) { $toScrollBoardMs = $workflowTimer.Elapsed.TotalMilliseconds }
     Focus-InnerByTab
     Send-Key 0x0d
     Start-Sleep -Milliseconds 125
     Assert-Offsets 0
     if (-not (Inner-Focused)) { throw 'Enter without direction discarded the visible selection' }
     [SemanticOracle]::ShiftTab($hwnd, $nonce)
+    $script:keystrokes++
     Wait-For 'Shift+Tab left the inner region without invoking it' 1500 { -not (Inner-Focused) }
     Assert-Offsets 0
     Send-Key 0x09
@@ -207,7 +336,7 @@ try {
         $now = @(Read-Numbers 'scroll-oracle' 8)
         $now.Count -eq 8 -and $now[4] -gt 0 -and
             (Has-Marker 'semantic fixture: new scroll labels presented step=1') -and
-            (Inner-Focused 'scroll-chain-step1.png')
+            (Inner-Focused ($evidencePrefix + "-step1.png"))
     }
     $first = @(Read-Numbers 'scroll-oracle' 8)
     Start-Sleep -Milliseconds 250
@@ -224,7 +353,7 @@ try {
         $now = @(Read-Numbers 'scroll-oracle' 8)
         $now.Count -eq 8 -and $now[4] -gt $first[4] -and
             (Has-Marker 'semantic fixture: new scroll labels presented step=2') -and
-            (Inner-Focused 'scroll-chain-step2.png')
+            (Inner-Focused ($evidencePrefix + "-step2.png"))
     }
     $second = @(Read-Numbers 'scroll-oracle' 8)
     if ([Math]::Abs(2 * ($second[4] - $first[4]) - $before[7]) -gt 3) {
@@ -238,8 +367,8 @@ try {
         $now.Count -eq 8 -and $now[4] -gt $second[4] -and $now[0] -eq $before[0] -and
             $now[1] -eq $before[1] -and $now[2] -gt $before[2] -and
             (Has-Marker 'semantic fixture: new scroll labels presented step=3') -and
-            ((Inner-Focused 'scroll-chain-step3-changed-region.png') -or
-                (Badge-Painted $before[0] $before[1] 'scroll-chain-step3-changed-region.png'))
+            ((Inner-Focused ($evidencePrefix + "-step3-changed-region.png")) -or
+                (Badge-Painted $before[0] $before[1] ($evidencePrefix + "-step3-changed-region.png")))
     }
     $changed = @(Read-Numbers 'scroll-oracle' 8)
     Assert-Offsets $changed[4]
@@ -256,19 +385,27 @@ try {
     Assert-Offsets $changed[4]
     if (-not $changedUnhighlighted) {
         Wait-For 'stale-safe rejection notice closes' 3000 { -not (Overlay-Visible) }
-        # Reopen a separate Move board for the Escape test; the three
-        # scrolling steps and stale refusal still used only one activation.
-        Send-Key 0x77
-        Wait-For 'fresh Move board before independent Escape check' 2000 {
-            Badge-Painted $starter[0] $starter[1]
+        # Keep the historical Escape proof a separate transaction. The
+        # combined journey must finish without pressing a second hotkey.
+        if (-not $FromSearchFollow) {
+            Send-Key 0x77
+            Wait-For 'fresh Move board before independent Escape check' 2000 {
+                Badge-Painted $starter[0] $starter[1]
+            }
         }
     }
-    Send-Key 0x1b
-    Wait-For 'Escape hides the scroll chain' 1500 { -not (Overlay-Visible) }
+    $escapeTested = (Overlay-Visible)
+    if (-not $FromSearchFollow -and -not $escapeTested) {
+        throw 'Standalone scroll gate must still prove Escape closes a real overlay'
+    }
+    if ($escapeTested) {
+        Send-Key 0x1b
+        Wait-For 'Escape hides the scroll chain' 1500 { -not (Overlay-Visible) }
+    }
     Send-Key 0x44
     Start-Sleep -Milliseconds 250
     Assert-Offsets $changed[4]
-    @{
+    $receipt = @{
         single_activation = $true
         first_offset = $first[4]
         second_offset = $second[4]
@@ -285,20 +422,38 @@ try {
         changed_region_never_scrolled_by_stale_enter = $true
         changed_region_offset = $changed[4]
         two_separate_enters_verified_on_fresh_painted_inner_badges = $true
-        escape_closed_chain = $true
-        unchanged_cursor_and_zero_clicks = $true
+        escape_closed_chain = $escapeTested
+        unchanged_cursor_and_zero_clicks = -not $FromSearchFollow
         starter_opaque_badge_observed = $script:starterOverlayObserved
-    } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'scroll-chain-result.json')
+    }
+    if ($FromSearchFollow) {
+        $workflowTimer.Stop()
+        $receipt.source_sha = $ExpectedSha
+        $receipt.fixture_sha256 = $executableHash
+        if ($script:activationKeys -ne 1) { throw 'Combined workflow used more than one activation' }
+        $receipt.direct_search_follow_to_scroll = $true
+        $receipt.activation_keys = $script:activationKeys
+        $receipt.keystrokes_including_stale_and_exit_checks = $script:keystrokes
+        $receipt.native_starter_button_down_up_click = @(1,1,1)
+        $receipt.native_starter_alternative_buttons = 0
+        $receipt.unchanged_cursor_and_zero_new_clicks_during_scroll = $true
+        $receipt.explicit_name_queries = Marker-Count $nameReads
+        if ($receipt.explicit_name_queries -ne 1) { throw 'Scoped scroll replayed the name query' }
+        $receipt.confirm_to_fresh_unarmed_board_ms = [Math]::Round($clickToFresh.Elapsed.TotalMilliseconds, 3)
+        $receipt.activation_to_first_scroll_board_ms = [Math]::Round($toScrollBoardMs, 3)
+        $receipt.total_elapsed_ms = [Math]::Round($workflowTimer.Elapsed.TotalMilliseconds, 3)
+    }
+    $receipt | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence "$evidencePrefix-result.json")
 } catch {
     @{
         stop_stage = $script:latestStage
         starter_overlay_observed = $script:starterOverlayObserved
         foreground_matches_fixture = ($hwnd -ne [IntPtr]::Zero -and [SemanticOracle]::GetForegroundWindow() -eq $hwnd)
-    } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'scroll-chain-failure.json')
+    } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence "$evidencePrefix-failure.json")
     throw
 } finally {
     if ($log -and (Test-Path -LiteralPath $log)) {
-        Copy-Item -LiteralPath $log -Destination (Join-Path $Evidence 'scroll-chain-daemon.log') -ErrorAction SilentlyContinue
+        Copy-Item -LiteralPath $log -Destination (Join-Path $Evidence "$evidencePrefix-daemon.log") -ErrorAction SilentlyContinue
     }
     [IO.File]::WriteAllText((Join-Path $directory 'stop'), 'stop')
     foreach ($process in @($daemon, $fixture)) {

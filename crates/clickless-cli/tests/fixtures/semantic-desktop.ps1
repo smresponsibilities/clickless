@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory=$true)][ValidateSet('native','native-scroll','edge','edge-virtual','edge-interaction')][string]$Mode,
-    [Parameter(Mandatory=$true)][string]$Directory
+    [Parameter(Mandatory=$true)][string]$Directory,
+    [switch]$ObserveScrollStarterAction
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition @'
@@ -110,6 +111,24 @@ if ($Mode -eq 'native-scroll') {
     $starter.Height = 28
     $script:scrollStarterClicks = 0
     $starter.Add_Click({ $script:scrollStarterClicks++ })
+    $script:scrollStarterDowns = 0
+    $script:scrollStarterUps = 0
+    $script:scrollStarterOtherButtons = 0
+    if ($ObserveScrollStarterAction) {
+        [Windows.Automation.AutomationProperties]::SetAutomationId($starter, 'ClicklessFixtureScrollStarter')
+        $starter.AddHandler([Windows.Input.Mouse]::PreviewMouseDownEvent,
+            [Windows.Input.MouseButtonEventHandler]{
+                param($sender, $eventArgs)
+                if ($eventArgs.ChangedButton -eq 'Left') { $script:scrollStarterDowns++ }
+                else { $script:scrollStarterOtherButtons++ }
+            }, $true)
+        $starter.AddHandler([Windows.Input.Mouse]::PreviewMouseUpEvent,
+            [Windows.Input.MouseButtonEventHandler]{
+                param($sender, $eventArgs)
+                if ($eventArgs.ChangedButton -eq 'Left') { $script:scrollStarterUps++ }
+                else { $script:scrollStarterOtherButtons++ }
+            }, $true)
+    }
     [Windows.Controls.Canvas]::SetLeft($starter, 20)
     [Windows.Controls.Canvas]::SetTop($starter, 335)
     [void]$layout.Children.Add($starter)
@@ -118,6 +137,7 @@ if ($Mode -eq 'native-scroll') {
     $end = [DateTime]::UtcNow.AddSeconds(45)
     $oraclePath = Join-Path $Directory 'scroll-oracle'
     $starterOracle = Join-Path $Directory 'scroll-starter-oracle'
+    $starterActionOracle = Join-Path $Directory 'scroll-starter-action-oracle'
     $timer.Add_Tick({
         if ((Test-Path -LiteralPath $stop) -or [DateTime]::UtcNow -ge $end) {
             $timer.Stop()
@@ -139,6 +159,11 @@ if ($Mode -eq 'native-scroll') {
         [SemanticScrollReceipt]::Publish($oraclePath, ($values -join ' '))
         $p = $starter.PointToScreen([Windows.Point]::new(0,0))
         [SemanticScrollReceipt]::Publish($starterOracle, (@([int]$p.X, [int]$p.Y, $script:scrollStarterClicks) -join ' '))
+        if ($ObserveScrollStarterAction) {
+            [SemanticScrollReceipt]::Publish($starterActionOracle,
+                (@($script:scrollStarterDowns,$script:scrollStarterUps,$script:scrollStarterClicks,
+                   $script:scrollStarterOtherButtons) -join ' '))
+        }
     })
     $timer.Start()
     try { [void]$window.ShowDialog() } finally { $timer.Stop() }
