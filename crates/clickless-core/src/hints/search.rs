@@ -55,11 +55,16 @@ impl SearchPage {
         let (page, pages) = self.position(count)?;
         (count > 1).then(|| {
             format!(
-                "{} {page}/{pages} / {}{} / f3 {}{}",
+                "{} {page}/{pages} / {}{} / f3 {}{}{}",
                 action.label(),
                 if pages > 1 { "pg " } else { "" },
                 if focused { "enter" } else { "tab" },
                 if self.single { "all" } else { "one" },
+                if focused && action == SemanticAction::Move {
+                    " / f1 left"
+                } else {
+                    ""
+                },
                 if partial { " / partial" } else { "" },
             )
         })
@@ -984,6 +989,7 @@ mod tests {
                 let caption = page.caption(ranks.len(), action, true, true).unwrap();
                 assert!((caption.len() * 6 + 4) <= 320, "{caption}");
                 assert!(caption.starts_with(action.label()));
+                assert_eq!(caption.contains("f1 left"), action == SemanticAction::Move);
                 assert!(
                     caption.contains(cue)
                         && caption.contains("pg enter")

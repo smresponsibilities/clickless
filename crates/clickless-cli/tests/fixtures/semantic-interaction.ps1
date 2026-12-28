@@ -1998,6 +1998,7 @@ label = "g"
         # Do not ask UIA for a new expected point through the painted badge.
         # The small ranked button's center falls inside the 64x36 overlay cell.
         # The dispatch itself hides the overlay before verifying the point.
+        $preparedBeforePageEnter = Worker-PreparedCount
         $mouseBeforePageEnter = @($script:pagedFocus.MouseDownCount, $script:pagedFocus.MouseUpCount,
             $script:pagedFocus.RightDownCount, $script:pagedFocus.RightUpCount,
             $script:pagedFocus.MiddleDownCount, $script:pagedFocus.MiddleUpCount) -join ','
@@ -2042,6 +2043,106 @@ label = "g"
             inspection_workflow_keystrokes = $keys
             inspection_workflow_elapsed_ms = [Math]::Round($densityTimer.Elapsed.TotalMilliseconds, 3)
         } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'ranked-page-navigation-result.json')
+        # Browse first, then arm the visible choice. On a fresh second
+        # page, do not return to the page start to switch to click mode.
+        $rankedArmCursor = [SemanticOracle]::Cursor()
+        $rankedArmTotal = $form.ClickCount
+        $watchedRankedControls = @($button, $other) + $paging
+        function Read-RankedMouseEvents($control) {
+            @($control.ClickCount, $control.MouseDownCount, $control.MouseUpCount,
+                $control.RightDownCount, $control.RightUpCount, $control.MiddleDownCount, $control.MiddleUpCount)
+        }
+        $rankedMouseBefore = @{}
+        foreach ($control in $watchedRankedControls) {
+            $rankedMouseBefore[$control.Handle.ToInt64()] = @(Read-RankedMouseEvents $control)
+        }
+        function Assert-RankedArmQuiet {
+            Assert-Foreground
+            Assert-CursorPosition $rankedArmCursor.X $rankedArmCursor.Y
+            if ($form.ClickCount -ne $rankedArmTotal) { throw 'Ranked click arming emitted an unexpected click' }
+            foreach ($control in $watchedRankedControls) {
+                $events = @(Read-RankedMouseEvents $control) -join ','
+                if ($events -cne ($rankedMouseBefore[$control.Handle.ToInt64()] -join ',')) {
+                    throw 'Ranked action mode or browse emitted native button events'
+                }
+            }
+        }
+        Until 'fresh worker after the existing ranked move-only proof' 3500 { (Worker-PreparedCount) -gt $preparedBeforePageEnter }
+        [SemanticOracle]::Key($form.Handle, 0x77, $nonce)
+        Until 'fresh ranked click workflow starts on ordinary hints' 2300 {
+            (Get-RankedSearchPaint $paging).visible.Count -eq 14
+        }
+        foreach ($vk in @(0x76, 0x50, 0x41, 0x47, 0x49, 0x4e, 0x47, 0x0d)) {
+            Assert-Foreground
+            [SemanticOracle]::Key($form.Handle, [byte]$vk, $nonce)
+            Pump 85
+        }
+        Until 'fresh query paints first page with nothing highlighted' 2500 {
+            $paint = Get-RankedSearchPaint $paging
+            (($paint.visible -join ',') -eq ($firstPage -join ',')) -and $paint.focused -eq -1
+        }
+        [SemanticOracle]::Key($form.Handle, 0x23, $nonce)
+        Until 'page jump paints only the last ranked pair' 1500 {
+            $paint = Get-RankedSearchPaint $paging
+            (($paint.visible -join ',') -eq ($lastPage -join ',')) -and $paint.focused -eq -1
+        }
+        [SemanticOracle]::Key($form.Handle, 0x09, $nonce)
+        Until 'Tab highlights the first visible last-page result' 1500 { (Get-RankedSearchPaint $paging).focused -eq $lastPage[0] }
+        [SemanticOracle]::Key($form.Handle, 0x28, $nonce)
+        $pickedIndex = $lastPage[-1]
+        $pickedControl = $paging[$pickedIndex]
+        $pickedPoint = $quietRankedPoints[$pickedIndex]
+        Until 'Down highlights the second intended last-page result' 1500 { (Get-RankedSearchPaint $paging).focused -eq $pickedIndex }
+        if ($pickedPoint.X -eq $rankedArmCursor.X -and $pickedPoint.Y -eq $rankedArmCursor.Y) {
+            throw 'Ranked selection is not distinguishable from the previous Move'
+        }
+        Assert-RankedArmQuiet
+        $armMarker = 'semantic fixture: primary mode repainted same focus'
+        $armBefore = @(Select-String -LiteralPath $readyLog -SimpleMatch $armMarker).Count
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        [SemanticOracle]::Key($form.Handle, 0x70, $nonce)
+        Until 'F1 arms the exact highlighted last-page control without selecting' 1500 {
+            $paint = Get-RankedSearchPaint $paging
+            (($paint.visible -join ',') -eq ($lastPage -join ',')) -and $paint.focused -eq $pickedIndex -and
+                @(Select-String -LiteralPath $readyLog -SimpleMatch $armMarker).Count -eq ($armBefore + 1)
+        }
+        $armMs = $timer.Elapsed.TotalMilliseconds
+        Assert-RankedArmQuiet
+        Save-Fixture 'ranked-primary-after-highlight.png'
+        $timer.Restart()
+        [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
+        Until 'separate Enter dispatches exactly one click to the armed result' 2000 {
+            ($form.ClickCount -eq ($rankedArmTotal + 1)) -and
+                -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+        }
+        $confirmMs = $timer.Elapsed.TotalMilliseconds
+        Assert-Foreground
+        Assert-CursorPosition $pickedPoint.X $pickedPoint.Y
+        if (-not [SemanticOracle]::ExactFixtureChildHit($form.Handle,$pickedControl.Handle,[uint32]$PID,$pickedPoint.X,$pickedPoint.Y)) {
+            throw 'Ranked F1 confirmation missed the independently verified native child'
+        }
+        foreach ($control in $watchedRankedControls) {
+            $baseline = $rankedMouseBefore[$control.Handle.ToInt64()]
+            $expected = for ($i=0; $i -lt $baseline.Count; $i++) {
+                $baseline[$i] + [int]($control.Handle -eq $pickedControl.Handle -and $i -lt 3)
+            }
+            if (((Read-RankedMouseEvents $control) -join ',') -cne ($expected -join ',')) {
+                throw 'Ranked confirmation emitted the wrong native button events or touched a decoy'
+            }
+        }
+        [ordered]@{
+            source = $env:GITHUB_SHA
+            first_page_count = $firstPage.Count
+            last_page_count = $lastPage.Count
+            inspected_last_page_then_armed_existing_highlight = $true
+            before_confirmation_cursor_and_all_buttons_unchanged = $true
+            confirmed_exact_native_child = $true
+            target_click_delta = 1
+            all_decoy_button_event_deltas = 0
+            highlight_to_confirm_keystrokes = 2
+            arm_to_same_focus_paint_ms = [Math]::Round($armMs, 3)
+            confirm_to_exact_click_ms = [Math]::Round($confirmMs, 3)
+        } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'ranked-primary-after-highlight-result.json')
         @{
             focus_armed_without_output = $true
             exact_focus_without_move_or_click = $true

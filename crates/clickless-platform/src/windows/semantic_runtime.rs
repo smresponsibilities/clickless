@@ -62,6 +62,7 @@ const RIGHT: u32 = 0x27;
 const HOME: u32 = 0x24;
 const END: u32 = 0x23;
 const DELETE: u32 = 0x2e;
+const PRIMARY_ARM: u32 = 0x70; // F1, change mode only on an already focused hint.
 const ERASE_WORD: u32 = 0x71; // F2, scoped to the active search editor.
 const UNICODE: u32 = 0x72; // F3: Unicode in the editor, single/all in results.
 const F4: u32 = 0x73; // Right click in hints; half page up in Scroll.
@@ -128,6 +129,7 @@ enum Intent {
     Letter(char),
     Backspace,
     ToggleClick(Button),
+    TogglePrimaryOnFocus,
     ToggleFocus,
     ToggleClickFollow,
     StartSearch,
@@ -477,6 +479,12 @@ impl Capture {
         } else {
             None
         };
+        let primary_on_focus = key.vk == PRIMARY_ARM
+            && self.ready
+            && self.result_focused
+            && !self.query_mode
+            && !self.scroll_mode
+            && (self.ordinary_targets || self.search_results);
         let alternate_button = if !self.query_mode && !self.scroll_mode {
             match key.vk {
                 F4 => Some(Button::Right),
@@ -522,6 +530,7 @@ impl Capture {
                 || matches!(key.vk, ESC | BACKSPACE | ENTER | SEARCH | SCROLL)
                 || direction.is_some()
                 || alternate_button.is_some()
+                || primary_on_focus
                 || (!self.query_mode && !self.scroll_mode && matches!(key.vk, FOCUS | SAVED))
                 || result_navigation
                 || (self.ordinary_targets
@@ -590,6 +599,8 @@ impl Capture {
                 && key.vk == FOLLOW
             {
                 Intent::ToggleClickFollow
+            } else if primary_on_focus {
+                Intent::TogglePrimaryOnFocus
             } else if let Some(button) = alternate_button {
                 Intent::ToggleClick(button)
             } else if change_density {
@@ -1545,7 +1556,12 @@ impl Runtime {
                 } else {
                     ""
                 };
-                format!("{} / {spatial_help}{partial}", session.action.label())
+                let arm = if show_focus_action && session.action == Action::Move {
+                    " / f1 left"
+                } else {
+                    ""
+                };
+                format!("{} / {spatial_help}{arm}{partial}", session.action.label())
             } else {
                 session.action.banner(
                     session.submitted_query.is_some(),
@@ -2055,6 +2071,38 @@ impl Runtime {
             Intent::ToggleClick(button) => {
                 session.action = session.action.toggle(button);
                 return self.redraw();
+            }
+            Intent::TogglePrimaryOnFocus => {
+                let Some(focused) = session.focused_match else {
+                    return Err("Primary mode needs a currently focused result".into());
+                };
+                if !self.capture.result_focused
+                    || !(self.capture.ordinary_targets || self.capture.search_results)
+                    || session.scroll_mode
+                    || session.saved_board
+                    || !session.presentation.as_ref().is_some_and(|frame| {
+                        frame.focused_target() == Some(focused) && frame.directly_visible(focused)
+                    })
+                    || !self.controller.touch(scope, now)
+                {
+                    return Err("Primary mode focus is no longer presented".into());
+                }
+                // Keep the exact visibly focused badge on the same page.
+                // No token is created; only a separate Enter can select it.
+                session.action = session.action.toggle(Button::Left);
+                self.redraw()?;
+                if self.session.as_ref().and_then(|s| s.focused_match) != Some(focused)
+                    || !self.capture.result_focused
+                {
+                    return Err("Primary mode focus changed while repainting".into());
+                }
+                #[cfg(feature = "test-fixture-target")]
+                if self.fixture_input.is_some() {
+                    crate::gui_error::log_event(
+                        "semantic fixture: primary mode repainted same focus",
+                    );
+                }
+                return Ok(());
             }
             Intent::StartSearch
             | Intent::OpenSavedLabels
@@ -3771,6 +3819,65 @@ mod tests {
             None
         );
         assert!(capture.cancelled && capture.queue.is_empty());
+    }
+
+    #[test]
+    fn f1_only_arms_a_painted_ordinary_or_ranked_focus_and_never_selects() {
+        for (active, ready, focused, ordinary, search, query, scroll, modified, injected) in [
+            (true, true, true, false, true, false, false, false, false),
+            (true, true, true, true, false, false, false, false, false),
+            (false, true, true, true, false, false, false, false, false),
+            (true, false, true, true, false, false, false, false, false),
+            (true, true, false, true, false, false, false, false, false),
+            (true, true, true, false, false, false, false, false, false), // saved
+            (true, true, true, true, false, true, false, false, false),
+            (true, true, true, true, false, false, true, false, false),
+            (true, true, true, false, true, false, false, true, false),
+            (true, true, true, false, true, false, false, false, true),
+        ] {
+            let eligible = active
+                && ready
+                && focused
+                && (ordinary || search)
+                && !query
+                && !scroll
+                && !modified
+                && !injected;
+            let mut capture = Capture::new(ACTIVATION);
+            capture.active = active;
+            capture.ready = ready;
+            capture.result_focused = focused;
+            capture.spatial_targets = ordinary || !search;
+            capture.ordinary_targets = ordinary;
+            capture.search_results = search;
+            capture.query_mode = query;
+            capture.scroll_mode = scroll;
+            let down = capture.key(key(PRIMARY_ARM, true, injected), true, false, modified);
+            assert_eq!(
+                down,
+                if eligible {
+                    Some(true)
+                } else if active && injected {
+                    Some(false)
+                } else {
+                    None
+                }
+            );
+            if eligible {
+                assert_eq!(
+                    capture.key(key(PRIMARY_ARM, true, false), true, false, false),
+                    Some(true)
+                );
+            }
+            let up = capture.key(key(PRIMARY_ARM, false, injected), true, false, modified);
+            assert_eq!(up, eligible.then_some(true));
+            assert_eq!(
+                capture.queue.pop_front(),
+                eligible.then_some(Intent::TogglePrimaryOnFocus)
+            );
+            assert!(capture.queue.is_empty());
+            assert!(capture.owners.is_empty());
+        }
     }
 
     #[test]

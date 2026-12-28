@@ -104,7 +104,7 @@ pub fn semantic_quick_start(
         ("1. Turn on hints", "Quit Clickless. In standalone Settings, choose an activation option, save, then restart. Off stays off."),
         ("2. Find a control", "In the combined option F8 opens hints and F9 opens search directly. Otherwise press your chosen key; type a visible label to move only, or press F7, type a name, then Enter. Try “wor set” or “ws” for Workspace Settings. After searching, Tab or Up/Down highlights a visible match; Enter acts only on that highlight."),
         ("3. Correct or stop", "Left/Right and Home/End move the caret. Backspace/Delete edit a character, F2 erases a word, and F7 clears. Enter on an empty search shows all labels. Esc closes without acting."),
-        ("4. Act on a label", "Enter arms left click, F4 right click, F5 middle click. F10 arms Focus: select a label, then type normally. For scroll, press F6, choose a direction, then type a region label. Wait for fresh labels before another step. F4/F5 choose half-pages."),
+        ("4. Act on a label", "Before highlighting, Enter arms left click. With a result highlighted, F1 arms left click without acting; then Enter confirms. F4 right click, F5 middle click. F10 arms Focus: select a label, then type normally. For scroll, press F6, choose a direction, then type a region label. Wait for fresh labels before another step. F4/F5 choose half-pages."),
     ])
 }
 
@@ -362,6 +362,7 @@ mod tests {
         assert!(steps[2].1.contains("empty search") && steps[2].1.contains("Esc"));
         for detail in [
             "Enter arms left click",
+            "F1 arms left click without acting",
             "F4 right click",
             "F5 middle click",
             "F10 arms Focus",

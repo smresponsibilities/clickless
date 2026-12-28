@@ -40,6 +40,7 @@ impl SemanticAction {
     pub fn banner(self, filtered: bool, focused: bool, partial: bool) -> String {
         let qualifier = if partial { " / partial" } else { "" };
         let help = match (self, filtered, focused) {
+            (Self::Move, _, true) => " / enter acts / f1 left / shift-tab",
             (_, _, true) => " / enter acts / shift-tab / f7",
             (Self::Move, true, false) => " / tab / enter left / f10 focus",
             (Self::Move, false, false) if partial => " / tab / enter / f4 f5 / f10 focus",
@@ -187,6 +188,10 @@ mod tests {
                     assert_eq!(banner.contains("partial"), partial);
                     assert!(banner.contains("tab"), "{banner}");
                     assert_eq!(banner.contains("enter acts"), focused);
+                    assert_eq!(
+                        banner.contains("f1 left"),
+                        focused && action == SemanticAction::Move
+                    );
                     // Test the actual minimum supported semantic surface,
                     // not just an assumed monitor size in a Windows-only test.
                     let monitor = crate::grid::Rect::new(-320, 0, 320, 180);
