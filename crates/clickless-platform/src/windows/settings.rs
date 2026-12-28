@@ -200,8 +200,8 @@ pub mod win {
 
     const LAYOUT_TOKENS: [&str; 2] = ["dense", "simple"];
     const LAYOUT_LABELS: [&str; 2] = ["Dense", "Simple"];
-    const SEMANTIC_TOKENS: [&str; 3] = ["off", "F8", "F9"];
-    const SEMANTIC_LABELS: [&str; 3] = ["Off", "F8", "F9"];
+    const SEMANTIC_CHOICES: [(&str, &str); 4] =
+        clickless_core::config::editor_controls::SEMANTIC_HOTKEY_OPTIONS;
 
     fn standalone_settings() -> bool {
         std::env::current_exe().ok().is_some_and(|path| {
@@ -225,13 +225,15 @@ pub mod win {
         for (tokens, labels) in [
             (&ACTIONS[..], &ACTION_LABELS[..]),
             (&LAYOUT_TOKENS[..], &LAYOUT_LABELS[..]),
-            (&SEMANTIC_TOKENS[..], &SEMANTIC_LABELS[..]),
         ] {
             if let Some(index) = tokens.iter().position(|candidate| *candidate == token) {
                 return labels[index];
             }
         }
-        token
+        SEMANTIC_CHOICES
+            .iter()
+            .find_map(|&(label, stored)| (stored == token).then_some(label))
+            .unwrap_or(token)
     }
 
     /// Phrase shown in the dropdown -> token stored in the draft.
@@ -239,13 +241,15 @@ pub mod win {
         for (tokens, labels) in [
             (&ACTIONS[..], &ACTION_LABELS[..]),
             (&LAYOUT_TOKENS[..], &LAYOUT_LABELS[..]),
-            (&SEMANTIC_TOKENS[..], &SEMANTIC_LABELS[..]),
         ] {
             if let Some(index) = labels.iter().position(|candidate| *candidate == label) {
                 return tokens[index];
             }
         }
-        label
+        SEMANTIC_CHOICES
+            .iter()
+            .find_map(|&(displayed, token)| (displayed == label).then_some(token))
+            .unwrap_or(label)
     }
 
     /// Callback holding the draft apply. `Send` because the WinUI 3 shell
@@ -433,16 +437,17 @@ pub mod win {
                 id,
                 175,
                 y,
-                130,
+                if id == ID_SEMANTIC_HOTKEY { 155 } else { 130 },
                 140,
             );
-            let choices: &[&str] = if id == ID_SEMANTIC_HOTKEY {
-                &SEMANTIC_LABELS
+            if id == ID_SEMANTIC_HOTKEY {
+                for (label, _) in SEMANTIC_CHOICES {
+                    SendMessageW(combo, CB_ADDSTRING, 0, wide(label).as_ptr() as LPARAM);
+                }
             } else {
-                &LAYOUT_LABELS
-            };
-            for choice in choices {
-                SendMessageW(combo, CB_ADDSTRING, 0, wide(choice).as_ptr() as LPARAM);
+                for label in LAYOUT_LABELS {
+                    SendMessageW(combo, CB_ADDSTRING, 0, wide(label).as_ptr() as LPARAM);
+                }
             }
             if let Some(hint) = setting_hint(label) {
                 let help_id = id + 1500;
@@ -2461,6 +2466,11 @@ pub mod win {
                 );
                 set_combo(window.hwnd, ID_SEMANTIC_HOTKEY, "F9");
                 assert_eq!(read_fields(window.hwnd).semantic_hotkey, "F9");
+                set_combo(window.hwnd, ID_SEMANTIC_HOTKEY, "F8-hints-F9-search");
+                assert_eq!(
+                    read_fields(window.hwnd).semantic_hotkey,
+                    "F8-hints-F9-search"
+                );
                 set_combo(window.hwnd, ID_SEMANTIC_HOTKEY, "off");
                 assert_eq!(get_text(window.hwnd, ID_MOTION_LABEL), "General");
                 assert_eq!(get_text(window.hwnd, ID_APPEAR_LABEL), "Appearance");

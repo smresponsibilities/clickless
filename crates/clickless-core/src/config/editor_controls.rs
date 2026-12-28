@@ -89,7 +89,12 @@ pub enum DraftValue {
 /// display order. Index 0 is the `dense` layout that `draft_value` shows.
 pub const CHOICE_OPTIONS: [(&str, &str); 2] = [("Dense", "dense"), ("Simple", "simple")];
 
-pub const SEMANTIC_HOTKEY_OPTIONS: [(&str, &str); 3] = [("Off", "off"), ("F8", "F8"), ("F9", "F9")];
+pub const SEMANTIC_HOTKEY_OPTIONS: [(&str, &str); 4] = [
+    ("Off", "off"),
+    ("F8", "F8"),
+    ("F9", "F9"),
+    ("F8 Hints / F9 Search", "F8-hints-F9-search"),
+];
 
 pub fn choice_options(key: &str) -> &'static [(&'static str, &'static str)] {
     match key {
@@ -279,7 +284,10 @@ mod tests {
             expected.semantic_hotkey = token.to_string();
             assert_eq!(fields_with_draft(&base, &values).unwrap(), expected);
         }
-        values.insert("semantic_hotkey", DraftValue::Choice(3));
+        values.insert(
+            "semantic_hotkey",
+            DraftValue::Choice(SEMANTIC_HOTKEY_OPTIONS.len()),
+        );
         assert!(fields_with_draft(&base, &values).is_err());
         assert!(super::super::parse_logical_key("F8").is_err());
         assert!(super::super::parse_logical_key("F9").is_err());

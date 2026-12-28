@@ -40,7 +40,7 @@ const ACTIVATION: u32 = 0x77; // F8 fixture default.
 
 fn activation_vk(hotkey: SemanticHotkey) -> u32 {
     match hotkey {
-        SemanticHotkey::F8 => 0x77,
+        SemanticHotkey::F8 | SemanticHotkey::F8HintsF9Search => 0x77,
         SemanticHotkey::F9 => 0x78,
     }
 }
@@ -124,6 +124,7 @@ impl ScrollChain {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Intent {
     Activate,
+    ActivateSearch,
     Letter(char),
     Backspace,
     ToggleClick(Button),
@@ -197,6 +198,7 @@ struct HookKey {
 
 struct Capture {
     activation: u32,
+    search_activation: Option<u32>,
     owners: KeyOwnership,
     queue: VecDeque<Intent>,
     active: bool,
@@ -222,6 +224,7 @@ impl Capture {
     fn new(activation: u32) -> Self {
         Self {
             activation,
+            search_activation: None,
             owners: KeyOwnership::default(),
             queue: VecDeque::with_capacity(QUEUE_CAP),
             active: false,
@@ -240,6 +243,10 @@ impl Capture {
             scroll_mode: false,
             result_shifts: [None; 2],
         }
+    }
+
+    fn is_activation_key(&self, vk: u32) -> bool {
+        vk == self.activation || self.search_activation == Some(vk)
     }
 
     fn cancel(&mut self) {
@@ -429,7 +436,7 @@ impl Capture {
             && can_start
             && !self.active
             && !self.cancelled
-            && key.vk == self.activation
+            && self.is_activation_key(key.vk)
             && self.owners.is_empty()
             && !modifiers.any();
         // Only collect an owned virtual key. Text translation runs off
@@ -511,7 +518,7 @@ impl Capture {
             && self.queue.is_empty()
             && key.vk == TAB;
         let semantic_key = self.active
-            && (key.vk == self.activation
+            && (self.is_activation_key(key.vk)
                 || matches!(key.vk, ESC | BACKSPACE | ENTER | SEARCH | SCROLL)
                 || direction.is_some()
                 || alternate_button.is_some()
@@ -548,9 +555,14 @@ impl Capture {
         }
         if activation {
             self.active = true;
-            self.queue.push_back(Intent::Activate);
+            let intent = if self.search_activation == Some(key.vk) {
+                Intent::ActivateSearch
+            } else {
+                Intent::Activate
+            };
+            self.queue.push_back(intent);
         } else if key.vk == ESC
-            || key.vk == self.activation
+            || self.is_activation_key(key.vk)
             || !self.ready
             || self.queue.len() >= QUEUE_CAP
         {
@@ -785,6 +797,7 @@ struct Session {
     fixture_fault: Option<FixtureFault>,
     local: DaemonScope,
     request: Request,
+    open_search_after_discovery: bool,
     scope: Option<Scope>,
     presentation: Option<SemanticFrame>,
     commands: SyncSender<Command>,
@@ -888,14 +901,21 @@ impl Runtime {
             return Ok(None);
         };
         let activation = activation_vk(hotkey);
-        if super::scancode::vk_to_logical(activation).is_some() {
+        let search_activation =
+            (hotkey == SemanticHotkey::F8HintsF9Search).then(|| activation_vk(SemanticHotkey::F9));
+        if std::iter::once(activation)
+            .chain(search_activation)
+            .any(|key| super::scancode::vk_to_logical(key).is_some())
+        {
             return Err("Semantic activation conflicts with a legacy key".into());
         }
+        let mut capture = Capture::new(activation);
+        capture.search_activation = search_activation;
         super::hint_probe::verify_startup_dpi()?;
         #[cfg(feature = "test-fixture-target")]
         let fixture_input = fixture_input()?;
         Ok(Some(Self {
-            capture: Capture::new(activation),
+            capture,
             controller: Controller::default(),
             watch: DaemonWatch::start()?,
             overlay: None,
@@ -925,16 +945,17 @@ impl Runtime {
             self.capture.cancel();
             return Some(false);
         };
-        let modifiers = if down && (self.capture.active || key.vkCode == self.capture.activation) {
-            Modifiers {
-                shift: unsafe { GetAsyncKeyState(0x10) } < 0,
-                other: [0x11, 0x12, 0x5b, 0x5c]
-                    .iter()
-                    .any(|vk| unsafe { GetAsyncKeyState(*vk) } < 0),
-            }
-        } else {
-            Modifiers::default()
-        };
+        let modifiers =
+            if down && (self.capture.active || self.capture.is_activation_key(key.vkCode)) {
+                Modifiers {
+                    shift: unsafe { GetAsyncKeyState(0x10) } < 0,
+                    other: [0x11, 0x12, 0x5b, 0x5c]
+                        .iter()
+                        .any(|vk| unsafe { GetAsyncKeyState(*vk) } < 0),
+                }
+            } else {
+                Modifiers::default()
+            };
         let injected = key.flags & 0x10 != 0;
         // The separately compiled fixture binary can receive marked OS
         // synthetic key events ONLY while the exact fixture HWND is foreground.
@@ -1331,7 +1352,7 @@ impl Runtime {
         Ok(())
     }
 
-    fn start(&mut self, clock: Instant) -> Result<(), String> {
+    fn start(&mut self, clock: Instant, open_search: bool) -> Result<(), String> {
         let started = Instant::now();
         let local = self.watch.capture()?;
         if self.activation_stamp.take() != Some(local.activation_stamp()) {
@@ -1392,6 +1413,7 @@ impl Runtime {
             fixture_fault,
             local,
             request,
+            open_search_after_discovery: open_search,
             scope: None,
             presentation: None,
             commands,
@@ -1781,8 +1803,15 @@ impl Runtime {
             session.query = Some(query);
             session.offered_swap = None;
             session.unicode_entry = None;
-            self.capture.query_mode = true;
+            self.capture.ready = false;
             self.show(&frame)?;
+            let session = self.session.as_ref().ok_or("No semantic session")?;
+            self.watch.still_current(&session.local)?;
+            if !self.capture.active || self.capture.cancelled || Instant::now() >= session.expires {
+                return Err("Semantic search editor presentation interrupted".into());
+            }
+            self.capture.query_mode = true;
+            self.capture.ready = true;
             #[cfg(feature = "test-fixture-target")]
             if self.fixture_input.is_some() {
                 crate::gui_error::log_event("semantic fixture: search editor opened");
@@ -2016,7 +2045,9 @@ impl Runtime {
                 session.focused_match = None;
                 self.controller.backspace(scope, now)
             }
-            Intent::Activate => return Err("Unexpected semantic activation".into()),
+            Intent::Activate | Intent::ActivateSearch => {
+                return Err("Unexpected semantic activation".into());
+            }
             Intent::ToggleFocus => {
                 session.action = session.action.toggle_focus();
                 return self.redraw();
@@ -2377,7 +2408,17 @@ impl Runtime {
                     .scroll_mode
                     .then_some(session.scroll.blocked)
                     .flatten();
-                self.redraw_with_focus(None, offer)?;
+                if std::mem::take(&mut session.open_search_after_discovery) {
+                    // The same name-free discovery and full scope correlation
+                    // run before opening the editor. Only a later explicit
+                    // query submit may request names from the worker.
+                    if Instant::now() >= session.discovery_until {
+                        return Err("Semantic discovery expired before direct search".into());
+                    }
+                    self.handle_key(Intent::StartSearch, clock)?;
+                } else {
+                    self.redraw_with_focus(None, offer)?;
+                }
                 #[cfg(feature = "test-fixture-target")]
                 if let Some(trace) = &trace {
                     trace.mark(DiscoverPhase::Painted, &DiscoverCounts::default());
@@ -2788,10 +2829,10 @@ impl Runtime {
             return Err("Semantic input arrived before presentation".into());
         }
         if let Some(intent) = self.capture.queue.pop_front() {
-            if intent == Intent::Activate {
-                self.start(clock)?;
-            } else {
-                self.handle_key(intent, clock)?;
+            match intent {
+                Intent::Activate => self.start(clock, false)?,
+                Intent::ActivateSearch => self.start(clock, true)?,
+                _ => self.handle_key(intent, clock)?,
             }
         }
         #[cfg(feature = "test-fixture-target")]
@@ -4176,6 +4217,50 @@ mod tests {
             capture.key(key(f9, false, false), true, false, false),
             Some(true)
         );
+    }
+
+    #[test]
+    fn combined_hotkeys_select_distinct_modes_without_replay_or_modified_activation() {
+        let f9 = activation_vk(SemanticHotkey::F9);
+        let mut ordinary = Capture::new(ACTIVATION);
+        assert_eq!(ordinary.key(key(f9, true, false), true, true, false), None);
+        assert!(!ordinary.active);
+        assert!(ordinary.queue.is_empty());
+        let mut pair = Capture::new(ACTIVATION);
+        pair.search_activation = Some(f9);
+        for (vk, expected) in [(ACTIVATION, Intent::Activate), (f9, Intent::ActivateSearch)] {
+            assert_eq!(pair.key(key(vk, true, true), true, true, false), None);
+            assert_eq!(pair.key(key(vk, true, false), true, true, true), None);
+            assert_eq!(pair.key(key(vk, false, false), true, true, false), None);
+            assert!(!pair.active);
+            assert!(pair.queue.is_empty());
+            assert_eq!(
+                pair.key(key(vk, true, false), true, true, false),
+                Some(true)
+            );
+            assert_eq!(
+                pair.key(key(vk, true, false), true, true, false),
+                Some(true)
+            );
+            assert_eq!(pair.queue.pop_front(), Some(expected));
+            assert!(pair.queue.is_empty());
+            assert_eq!(
+                pair.key(key(vk, false, false), true, false, false),
+                Some(true)
+            );
+            let other = if vk == f9 { ACTIVATION } else { f9 };
+            assert_eq!(
+                pair.key(key(other, true, false), true, false, false),
+                Some(true)
+            );
+            assert!(!pair.active);
+            assert!(pair.queue.is_empty());
+            assert_eq!(
+                pair.key(key(other, false, false), true, false, false),
+                Some(true)
+            );
+            pair.cancelled = false;
+        }
     }
 
     #[test]

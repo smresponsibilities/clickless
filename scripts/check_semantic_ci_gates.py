@@ -78,6 +78,7 @@ REQUIRED_STEPS = {
 }
 PARITY_STEPS = [
     "Independent search-to-click native fixture",
+    "Independent direct Search and Hints activation fixture",
     "Independent same-window click follow-through fixture",
     "Independent WPF nested-scroll native fixture",
 ]
@@ -125,6 +126,7 @@ def fixture_isolation_errors(source: str) -> list[str]:
     for name in (
         "Windows semantic hook interaction oracle",
         "Independent search-to-click native fixture",
+        "Independent direct Search and Hints activation fixture",
         "Independent same-window click follow-through fixture",
         "Independent WPF nested-scroll native fixture",
         "Edge semantic hook interaction oracle",

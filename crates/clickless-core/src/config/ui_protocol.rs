@@ -213,7 +213,7 @@ mod tests {
 
     #[test]
     fn semantic_activation_survives_settings_ipc() {
-        for token in ["off", "F8", "F9"] {
+        for (_, token) in crate::config::editor_controls::SEMANTIC_HOTKEY_OPTIONS {
             let config = Config::parse(&format!("semantic_hotkey = \"{token}\"")).unwrap();
             let mut bytes = Vec::new();
             write_config(&mut bytes, &config).unwrap();

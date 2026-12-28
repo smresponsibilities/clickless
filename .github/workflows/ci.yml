@@ -160,6 +160,14 @@ jobs:
         run: |
           & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-interaction.ps1" -Executable "$env:RUNNER_TEMP\semantic-fixture-bin\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence" -ParityOnly
 
+      - name: Independent direct Search and Hints activation fixture
+        if: ${{ !cancelled() && steps.semantic_fixture_build.outcome == 'success' }}
+        shell: powershell
+        env:
+          CLICKLESS_FIXTURE_SHA256: ${{ steps.semantic_fixture_build.outputs.sha256 }}
+        run: |
+          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-interaction.ps1" -Executable "$env:RUNNER_TEMP\semantic-fixture-bin\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence" -DirectSearchOnly -ExpectedSha (git rev-parse HEAD)
+
       - name: Independent same-window click follow-through fixture
         if: ${{ !cancelled() && steps.semantic_fixture_build.outcome == 'success' }}
         shell: powershell
