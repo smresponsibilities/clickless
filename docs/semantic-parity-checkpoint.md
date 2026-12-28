@@ -10,6 +10,21 @@ As of 2026-12-26. Use the [acceptance matrix](semantic-acceptance-matrix.md) for
 | Linux | Grid/pointer support is not semantic navigation. | An independently scoped AT-SPI lane with separate X11/Wayland permissions and native evidence. |
 | Out of this Windows certification | No vision capture/runtime, full IME/AltGr, unchecked double-click, or arbitrary unpackaged alias binding. | Design separately, after the current native gates. |
 
+
+### Keyboard scroll directions on the PR candidate
+
+On a Windows Scroll board (F6 inside hints), choose a direction with **H/J/K/L**
+(left/down/up/right), **U/D** (half page), **gg** (top), or **Shift+G** (bottom).
+Tab highlights a region; only a separately confirmed Enter or a complete visible
+label scrolls it. Once a direction is chosen, letters are labels again. On an
+already highlighted and directed region, F3 clears the direction without
+scrolling or losing the region, so the next direction can be chosen afresh.
+Arrow, Page, Home/End and F4/F5 controls remain available, including layouts
+that cannot safely use letter labels. The candidate's Windows fixture uses
+J → Enter and F3 → unarmed Enter → D → Enter on a real nested WPF region.
+A passing host-side key model is not a native Windows receipt.
+
+
 ## Verified Windows candidate and next parity gap
 
 [Run 51966751559](https://github.com/smresponsibilities/clickless/actions/runs/51966751559) tested GitHub merge checkout `efb22b39aeb5c9f22f4941840547a524623dea1c`, with zero source differences from draft `7db45cd458db6ba7aa6aea145e492792eb760231`. This is hosted Windows evidence, not a release, all-provider, or hardware claim.

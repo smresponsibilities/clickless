@@ -14,6 +14,67 @@ pub enum ScrollDirection {
     HalfPageDown = 10,
 }
 
+/// Vim direction selection on an acknowledged, undirected scroll board.
+/// Callers own key down/up, reject modifiers except an owned Shift+G,
+/// and clear a pending prefix on cancellation, other keys or new boards.
+/// No direction here authorizes a scroll or chooses a region.
+#[derive(Default, Debug)]
+pub struct ScrollDirectionKeys {
+    first_g: bool,
+}
+
+impl ScrollDirectionKeys {
+    pub fn clear(&mut self) {
+        self.first_g = false;
+    }
+
+    pub fn press(&mut self, key: char) -> Option<ScrollDirection> {
+        use ScrollDirection::*;
+        let was_g = self.first_g;
+        self.first_g = key == 'g' && !was_g;
+        match key {
+            'h' => Some(Left),
+            'j' => Some(Down),
+            'k' => Some(Up),
+            'l' => Some(Right),
+            'u' => Some(HalfPageUp),
+            'd' => Some(HalfPageDown),
+            'g' if was_g => Some(Top),
+            'G' => Some(Bottom),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod keyboard_direction_tests {
+    use super::*;
+    #[test]
+    fn direction_chords_select_only_one_direction_and_never_reuse_a_stale_g() {
+        use ScrollDirection::*;
+        let mut keys = ScrollDirectionKeys::default();
+        for (k, dir) in [
+            ('h', Left),
+            ('j', Down),
+            ('k', Up),
+            ('l', Right),
+            ('u', HalfPageUp),
+            ('d', HalfPageDown),
+            ('G', Bottom),
+        ] {
+            assert_eq!(keys.press('g'), None);
+            assert_eq!(keys.press(k), Some(dir));
+        }
+        assert_eq!(keys.press('g'), None);
+        keys.clear();
+        assert_eq!(keys.press('g'), None);
+        assert_eq!(keys.press('x'), None);
+        assert_eq!(keys.press('g'), None);
+        assert_eq!(keys.press('g'), Some(Top));
+        assert_eq!(keys.press('g'), None);
+    }
+}
+
 /// A verified pre-dispatch no-op. Uncertainty and malformed provider
 /// responses are never in this category.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -104,3 +104,31 @@ An off-hook, non-mutating `ToUnicodeEx` fallback is used only for unmodified Aâ€
 ## Readable non-ASCII Windows F7 draft (#43)
 
 For Latin accents, Cyrillic and Greek, the explicit query editor now uses a checked native grayscale glyph row inside the existing non-activating window. Other scripts, missing glyphs, non-grayscale or blank masks and text that does not fit keep the original code-point preview. This is presentation only: no provider names, actions, focus or target geometry are involved. The isolated WinForms native pixel oracle is authored and requires an actual Windows run; the pure mask tests independently check unchanged bytes outside the inset and refuse bad or transparent input.
+
+
+## #43: scroll directions and supported zbus backport
+
+At 02f20bec, scroll-mode H/J/K/L were interpreted as hint letters even while
+no direction was armed. The directional keys now choose a scroll command only
+in the visible direction chooser; they cannot invoke a region on their own.
+The exact-parent [native Discover job](https://github.com/smresponsibilities/clickless/actions/runs/52349838353/job/161914683496)
+timed out before sample 3 painted all 50 badges. Its three warm traversal
+receipts spent 292â€“324 ms on 50 live point lookups. This input change does
+not clear that timing gate, nor does it broaden native point authorization.
+The [audit](https://github.com/smresponsibilities/clickless/actions/runs/52349838353/job/161914356468)
+now recognizes zbus 5.19.1 as patched for RUSTSEC-2026-0724; the lockfile
+updates only zbus and zbus_macros. Native Windows and hosted CI are distinct
+from the Linux core tests, key-state replay and Windows cross-target checks.
+
+Local PR candidate verification:
+- cargo-audit 0.23.0, RustSec database `9cf119a0fb78a6366f6b65fe71e6a8bdee3d52e8`:
+  parent lockfile exited 1 for RUSTSEC-2026-0724, zbus 5.19.0; candidate exited
+  0, zero vulnerabilities and nine unmaintained-package warnings. No exception.
+- `cargo test --offline --locked -p clickless-core`: 330 passed, one existing
+  ignored. Rustfmt, strict core Clippy and all-target Windows GNU Clippy with
+  semantic-hints,test-fixture-target passed. Five host replays used the actual
+  key-state functions (including Shift ownership, repeats, and layout fallback).
+- PowerShell parsed the updated WPF fixture; the Discover validator rejected
+  all 17 negative receipts and the semantic workflow inventory self-test passed.
+  Real WPF scrolling, installer, and visible 50-control timing on this revision
+  still need their native jobs. Do not infer full workflow parity.

@@ -361,8 +361,11 @@ try {
         Assert-Offsets 0
         Focus-InnerByTab
     }
-    Send-Key 0x28
-    Start-Sleep -Milliseconds 125
+    # After the refused horizontal scroll, the new generation is unarmed.
+    # Choose Down using J; this alone must not scroll or move the pointer.
+    $paints = Paint-Count
+    Send-Key 0x4a
+    Wait-For 'J selected direction without dispatch' 1500 { (Paint-Count) -gt $paints }
     Assert-Offsets 0
     if (-not (Inner-Focused)) { throw 'Recovery did not retain the newly selected inner badge' }
     Send-Key 0x0d
@@ -378,8 +381,17 @@ try {
     # The bounded WPF fixture's same region is unaffected by the first
     # scroll. It must keep the fresh highlight, not reach it with Tab again.
     if (-not (Inner-Focused)) { throw 'Verified inner region did not retain keyboard focus after scrolling' }
-    Send-Key 0x74
+    # Change direction without releasing the inner focus. F3 unarms the
+    # previous direction, so Enter alone cannot replay the last scroll.
+    $paints = Paint-Count
+    Send-Key 0x72
+    Wait-For 'F3 reopened direction choice' 1500 { (Paint-Count) -gt $paints }
+    Send-Key 0x0d
     Start-Sleep -Milliseconds 125
+    Assert-Offsets $first[4]
+    $paints = Paint-Count
+    Send-Key 0x44
+    Wait-For 'D selected half-page down without dispatch' 1500 { (Paint-Count) -gt $paints }
     Assert-Offsets $first[4]
     if (-not (Inner-Focused)) { throw 'Direction changed a freshly verified scroll highlight' }
     Send-Key 0x0d

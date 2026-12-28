@@ -145,6 +145,7 @@ enum Intent {
     ToggleSearchDensity,
     ActivateResult,
     StartScroll,
+    ChooseScrollDirection,
     ScrollDirection(ScrollDirection),
 }
 
@@ -212,6 +213,8 @@ struct Capture {
     search_paged: bool,
     search_density: bool,
     scroll_targets: bool,
+    choose_scroll_direction: bool,
+    scroll_keys: clickless_core::hints::scroll::ScrollDirectionKeys,
     spatial_targets: bool,
     ordinary_targets: bool,
     follow_targets: bool,
@@ -239,6 +242,8 @@ impl Capture {
             search_paged: false,
             search_density: false,
             scroll_targets: false,
+            choose_scroll_direction: false,
+            scroll_keys: Default::default(),
             spatial_targets: false,
             ordinary_targets: false,
             follow_targets: false,
@@ -272,6 +277,8 @@ impl Capture {
         self.search_paged = false;
         self.search_density = false;
         self.scroll_targets = false;
+        self.choose_scroll_direction = false;
+        self.scroll_keys.clear();
         self.spatial_targets = false;
         self.ordinary_targets = false;
         self.follow_targets = false;
@@ -416,9 +423,27 @@ impl Capture {
             *slot = Some(key.id);
             return Some(true);
         }
+        let choosing_vim = self.scroll_mode
+            && self.choose_scroll_direction
+            && self.scroll_targets
+            && self.ready
+            && !self.query_mode
+            && !self.layout_fallback
+            && !self.cancelled;
         if owned_shift {
+            self.scroll_keys.clear();
             let decision = self.owners.down(key.id, Owner::Captured);
             let ours = decision.owner == Owner::Captured;
+            if key.vk == 0x47 && ours && !decision.fresh {
+                return Some(true);
+            }
+            if key.vk == 0x47 && ours && choosing_vim && !modifiers.other {
+                if decision.fresh && ready_results {
+                    self.queue
+                        .push_back(Intent::ScrollDirection(ScrollDirection::Bottom));
+                }
+                return Some(true);
+            }
             if key.vk == TAB && ours && !decision.fresh {
                 return Some(true); // Held-Tab repeats cannot step twice or cancel the paint.
             }
@@ -533,10 +558,27 @@ impl Capture {
             && !self.scroll_mode
             && self.queue.is_empty()
             && key.vk == TAB;
+        let vim_letter = (choosing_vim && !modifiers.any())
+            .then(|| {
+                char::from_u32(key.vk)
+                    .map(|c| c.to_ascii_lowercase())
+                    .filter(|c| "hjkludg".contains(*c))
+            })
+            .flatten();
+        // Reopen the direction chooser only from an explicitly highlighted,
+        // already-directed scroll region. F3 elsewhere retains its existing meaning.
+        let rechoose_scroll = key.vk == UNICODE
+            && self.scroll_mode
+            && self.scroll_targets
+            && self.result_focused
+            && !self.query_mode
+            && !self.layout_fallback;
         let semantic_key = self.active
             && (self.is_activation_key(key.vk)
                 || matches!(key.vk, ESC | BACKSPACE | ENTER | SEARCH | SCROLL)
                 || direction.is_some()
+                || vim_letter.is_some()
+                || rechoose_scroll
                 || alternate_button.is_some()
                 || primary_on_focus
                 || (!self.query_mode && !self.scroll_mode && matches!(key.vk, FOCUS | SAVED))
@@ -567,6 +609,9 @@ impl Capture {
         if !decision.fresh {
             return Some(true);
         }
+        if vim_letter.is_none() {
+            self.scroll_keys.clear();
+        }
         if activation {
             self.active = true;
             let intent = if self.search_activation == Some(key.vk) {
@@ -590,6 +635,17 @@ impl Capture {
                 Intent::UnicodeEntry
             } else if key.vk == SCROLL {
                 Intent::StartScroll
+            } else if rechoose_scroll {
+                Intent::ChooseScrollDirection
+            } else if let Some(c) = vim_letter {
+                if !self.queue.is_empty() {
+                    self.cancel();
+                    return Some(true);
+                }
+                let Some(direction) = self.scroll_keys.press(c) else {
+                    return Some(true);
+                };
+                Intent::ScrollDirection(direction)
             } else if let Some(direction) = direction {
                 Intent::ScrollDirection(direction)
             } else if key.vk == SEARCH {
@@ -1514,9 +1570,11 @@ impl Runtime {
         let scroll_banner = |focused| {
             let direction = session.scroll.direction.map(ScrollDirection::name);
             let help = match (direction, focused) {
+                (Some(_), true) if !layout_fallback => "enter scrolls / f3 direction / tab",
                 (Some(_), true) => "enter scrolls / tab",
                 (Some(_), false) if layout_fallback => "tab to highlight",
                 (Some(_), false) => "tab or label",
+                (None, _) if !layout_fallback => "hjkl / u d / gg G / tab",
                 (None, true) => "choose direction / tab",
                 (None, false) => "tab / arrows pgup pgdn / f4 f5",
             };
@@ -1650,6 +1708,8 @@ impl Runtime {
         self.capture.search_paged = page_position.is_some();
         self.capture.search_density = search_density;
         self.capture.scroll_targets = scroll_targets;
+        self.capture.choose_scroll_direction = scroll_targets && session.scroll.direction.is_none();
+        self.capture.scroll_keys.clear();
         self.capture.spatial_targets = spatial_targets;
         self.capture.ordinary_targets = spatial_targets && !session.saved_board;
         self.capture.follow_targets = self.capture.ordinary_targets || ranked_targets;
@@ -1762,6 +1822,17 @@ impl Runtime {
             let frame = status_frame(&session.local.monitor_rects(), SemanticStatus::Scanning)?;
             self.show(&frame)?;
             return Ok(());
+        }
+        if intent == Intent::ChooseScrollDirection {
+            if !session.scroll_mode
+                || session.focused_match.is_none()
+                || session.scroll.direction.is_none()
+                || !self.controller.touch(scope, now)
+            {
+                return Err("No focused directed scroll region".into());
+            }
+            session.scroll.clear_choice();
+            return self.redraw();
         }
         if let Intent::ScrollDirection(direction) = intent {
             if !session.scroll_mode {
@@ -2126,6 +2197,7 @@ impl Runtime {
             | Intent::SubmitSearch
             | Intent::EraseWord
             | Intent::StartScroll
+            | Intent::ChooseScrollDirection
             | Intent::ScrollDirection(_)
             | Intent::ToggleClickFollow => {
                 return Err("Unexpected semantic query intent".into());
@@ -4170,6 +4242,103 @@ mod tests {
         assert_eq!(capture.queue.pop_front(), Some(Intent::UnicodeEntry));
         assert!(capture.queue.is_empty());
         assert!(capture.owners.is_empty());
+    }
+
+    #[test]
+    fn scroll_letters_choose_only_on_undirected_boards_and_never_dispatch() {
+        let mut c = Capture::new(ACTIVATION);
+        c.active = true;
+        c.ready = true;
+        c.scroll_mode = true;
+        c.scroll_targets = true;
+        c.choose_scroll_direction = true;
+        for vk in [0x47, 0x47] {
+            for down in [true, true, false] {
+                assert_eq!(c.key(key(vk, down, false), true, false, false), Some(true));
+            }
+        }
+        assert_eq!(
+            c.queue.pop_front(),
+            Some(Intent::ScrollDirection(ScrollDirection::Top))
+        );
+        assert!(c.queue.is_empty());
+        c.choose_scroll_direction = false;
+        c.result_focused = true;
+        for down in [true, true, false] {
+            assert_eq!(
+                c.key(key(0x4a, down, false), true, false, false),
+                Some(true)
+            );
+        }
+        assert_eq!(c.queue.pop_front(), Some(Intent::Letter('j')));
+        for down in [true, true, false] {
+            assert_eq!(
+                c.key(key(UNICODE, down, false), true, false, false),
+                Some(true)
+            );
+        }
+        assert_eq!(c.queue.pop_front(), Some(Intent::ChooseScrollDirection));
+        assert!(c.queue.is_empty());
+        assert!(c.owners.is_empty());
+    }
+
+    #[test]
+    fn scroll_bottom_needs_owned_shift_and_a_fresh_g_press() {
+        let mut c = Capture::new(ACTIVATION);
+        c.active = true;
+        c.ready = true;
+        c.scroll_mode = true;
+        c.scroll_targets = true;
+        c.choose_scroll_direction = true;
+        let plain = Modifiers::default();
+        let shift = Modifiers {
+            shift: true,
+            other: false,
+        };
+        assert_eq!(
+            c.key_with_modifiers(key(0xa0, true, false), true, false, plain),
+            Some(true)
+        );
+        assert_eq!(
+            c.key_with_modifiers(key(0x47, true, false), true, false, shift),
+            Some(true)
+        );
+        assert_eq!(
+            c.queue.pop_front(),
+            Some(Intent::ScrollDirection(ScrollDirection::Bottom))
+        );
+        c.choose_scroll_direction = false;
+        assert_eq!(
+            c.key_with_modifiers(key(0x47, true, false), true, false, shift),
+            Some(true)
+        );
+        assert_eq!(
+            c.key_with_modifiers(key(0x47, false, false), true, false, shift),
+            Some(true)
+        );
+        assert_eq!(
+            c.key_with_modifiers(key(0xa0, false, false), true, false, plain),
+            Some(true)
+        );
+        assert!(!c.cancelled);
+        assert!(c.queue.is_empty());
+        assert!(c.owners.is_empty());
+    }
+
+    #[test]
+    fn scroll_mnemonics_do_not_claim_letters_on_non_label_layouts() {
+        let mut c = Capture::new(ACTIVATION);
+        c.active = true;
+        c.ready = true;
+        c.scroll_mode = true;
+        c.scroll_targets = true;
+        c.choose_scroll_direction = true;
+        c.layout_fallback = true;
+        assert_ne!(
+            c.key(key(0x4a, true, false), true, false, false),
+            Some(true)
+        );
+        assert!(c.queue.is_empty());
     }
 
     #[test]
