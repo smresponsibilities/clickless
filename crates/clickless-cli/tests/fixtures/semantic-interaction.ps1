@@ -6,6 +6,7 @@ param(
     [switch]$DiscoverOnly,
     [switch]$ClickFollowOnly,
     [switch]$DirectSearchOnly,
+    [switch]$ActivationBypassOnly,
     [switch]$DoubleClickOnly,
     [switch]$ControlClickOnly,
     [string]$ExpectedSha,
@@ -13,19 +14,19 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true') { throw 'Interaction fixture requires an isolated GitHub Actions desktop' }
-$selectedLanes = @($ParityOnly, $MixedDpiOnly, $ClickFollowOnly, $DiscoverOnly, $DirectSearchOnly, $DoubleClickOnly, $ControlClickOnly) |
+$selectedLanes = @($ParityOnly, $MixedDpiOnly, $ClickFollowOnly, $DiscoverOnly, $DirectSearchOnly, $DoubleClickOnly, $ControlClickOnly, $ActivationBypassOnly) |
     Where-Object { $_.IsPresent }
 if (@($selectedLanes).Count -gt 1) {
     throw 'Choose one isolated interaction lane'
 }
-if ($MixedDpiOnly -or $DiscoverOnly -or $DirectSearchOnly -or $DoubleClickOnly -or $ControlClickOnly) {
+if ($MixedDpiOnly -or $DiscoverOnly -or $DirectSearchOnly -or $DoubleClickOnly -or $ControlClickOnly -or $ActivationBypassOnly) {
     if ($ExpectedSha -cnotmatch '^[a-f0-9]{40}$') { throw 'Selected lane requires the exact checkout SHA' }
     $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..\..\..')).Path
     $actualSha = git -C $repo rev-parse HEAD
     if ($LASTEXITCODE -ne 0 -or $actualSha -cne $ExpectedSha) { throw 'Selected lane checkout does not match expected SHA' }
     $dirty = git -C $repo status --porcelain=v1 --untracked-files=no
     if ($LASTEXITCODE -ne 0 -or $dirty) { throw 'Selected lane requires an unchanged tracked checkout' }
-    if ($DiscoverOnly) {
+    if ($DiscoverOnly -or $ActivationBypassOnly) {
         $discoverTree = git --no-replace-objects -C $repo rev-parse 'HEAD^{tree}'
         if ($LASTEXITCODE -ne 0 -or $discoverTree -cnotmatch '^[a-f0-9]{40}$') {
             throw 'Cannot identify the native Discover checkout tree'
@@ -67,7 +68,7 @@ $fixtureDir = Join-Path $env:RUNNER_TEMP ('clickless-semantic-oracle-' + [guid]:
 New-Item -ItemType Directory -Path $fixtureDir | Out-Null
 $config = Join-Path $fixtureDir 'config.toml'
 # Exercise persisted activation rather than the developer override.
-$activationChoice = if ($DirectSearchOnly) { 'F8-hints-F9-search' } else { 'F8' }
+$activationChoice = if ($DirectSearchOnly -or $ActivationBypassOnly) { 'F8-hints-F9-search' } else { 'F8' }
 [IO.File]::WriteAllText($config, ('semantic_hotkey = "' + $activationChoice + '"'))
 $nonce = [uint32](Get-Random -Minimum 1000000 -Maximum 2000000000)
 $form = $null
@@ -615,26 +616,86 @@ try {
     $env:CLICKLESS_SETTINGS_UI = 'native'
     $env:LOCALAPPDATA = $isolatedLocal
     $env:CLICKLESS_NO_DIALOG = '1'
-    if ($MixedDpiOnly -or $DiscoverOnly -or $DirectSearchOnly -or $DoubleClickOnly -or $ControlClickOnly) {
+    if ($MixedDpiOnly -or $DiscoverOnly -or $DirectSearchOnly -or $DoubleClickOnly -or $ControlClickOnly -or $ActivationBypassOnly) {
         $executableHash = (Get-SemanticEvidenceSha256 $Executable).ToLowerInvariant()
     }
-    if (($DirectSearchOnly -or $DoubleClickOnly -or $ControlClickOnly) -and $executableHash -cne $env:CLICKLESS_FIXTURE_SHA256) {
+    if (($DirectSearchOnly -or $DoubleClickOnly -or $ControlClickOnly -or $ActivationBypassOnly) -and $executableHash -cne $env:CLICKLESS_FIXTURE_SHA256) {
         throw 'Selected fixture does not match the immutable build output'
     }
-    $daemon = Start-Process -FilePath $Executable -ArgumentList @('--no-tray', '--config', ('"' + $config + '"')) -PassThru
-    if ($MixedDpiOnly -or $DiscoverOnly -or $DirectSearchOnly -or $DoubleClickOnly -or $ControlClickOnly) {
-        $imagePath = [SemanticOracle]::ProcessImage($daemon.Handle)
-        if (-not [SemanticOracle]::SameFile((Resolve-Path -LiteralPath $Executable).Path, $imagePath) -or
-            (Get-SemanticEvidenceSha256 $imagePath).ToLowerInvariant() -cne $executableHash) {
-            throw 'Daemon image identity or byte hash changed before the acceptance test'
+    if ($ActivationBypassOnly) {
+        $ownImage = [SemanticOracle]::ProcessImage([Diagnostics.Process]::GetCurrentProcess().Handle)
+        $ownBase = [IO.Path]::GetFileName($ownImage).ToUpperInvariant()
+        if ($ownBase -cnotmatch '^[A-Z0-9][A-Z0-9 ._-]*[.]EXE$') { throw 'Unusable native fixture basename' }
+        $profile = Join-Path $isolatedLocal 'clickless'
+        New-Item -ItemType Directory -Path $profile -Force | Out-Null
+        $ignoreFile = Join-Path $profile 'semantic-activation-ignore.toml'
+        [IO.File]::WriteAllText($ignoreFile, ('version = 1' + "`nexclude = ['" + $ownBase + "']"))
+    }
+    function Start-Subject {
+        $process = Start-Process -FilePath $Executable -ArgumentList @('--no-tray', '--config', ('"' + $config + '"')) -PassThru
+        # Preserve an actual process handle for cleanup and running-image verification.
+        try {
+            $null = $process.Handle
+            if ($MixedDpiOnly -or $DiscoverOnly -or $DirectSearchOnly -or $DoubleClickOnly -or $ControlClickOnly -or $ActivationBypassOnly) {
+                $imagePath = [SemanticOracle]::ProcessImage($process.Handle)
+                if (-not [SemanticOracle]::SameFile((Resolve-Path -LiteralPath $Executable).Path, $imagePath) -or
+                    (Get-SemanticEvidenceSha256 $imagePath).ToLowerInvariant() -cne $executableHash) {
+                    throw 'Daemon image identity or byte hash changed before the acceptance test'
+                }
+            }
+            Until 'daemon grid overlay creation' 10000 {
+                if ($process.HasExited) { throw 'Subject exited before grid overlay creation' }
+                [SemanticOracle]::OwnsWindow('Clickless grid overlay', [uint32]$process.Id)
+            }
+            $form.Activate()
+            [void][SemanticOracle]::SetForegroundWindow($form.Handle)
+            Until 'real fixture foreground' 3000 { [SemanticOracle]::GetForegroundWindow() -eq $form.Handle }
+            return $process
+        } catch {
+            if (-not $process.HasExited) { $process.Kill(); [void]$process.WaitForExit(3000) }
+            $process.Dispose()
+            throw
         }
     }
-    Until 'daemon grid overlay creation' 10000 {
-        [SemanticOracle]::OwnsWindow('Clickless grid overlay', [uint32]$daemon.Id)
+    $daemon = Start-Subject
+    if ($ActivationBypassOnly) {
+        $button.FocusControl()
+        Assert-Foreground
+        $initial = [SemanticOracle]::Cursor()
+        [SemanticOracle]::Key($form.Handle, [byte]0x77, $nonce)
+        [SemanticOracle]::Key($form.Handle, [byte]0x78, $nonce)
+        Until 'native ignored app receives both F8/F9 down-up pairs' 1500 {
+            Assert-Foreground
+            $form.F8DownCount -eq 1 -and $form.F8UpCount -eq 1 -and
+                $form.F9DownCount -eq 1 -and $form.F9UpCount -eq 1
+        }
+        Pump 550 # One activation/discovery budget, including any erroneous pending paint.
+        Assert-Foreground
+        Assert-Cursor $initial.X $initial.Y
+        $bypassedLog = Join-Path $isolatedLocal 'clickless\clickless.log'
+        if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id) -or
+            ((Test-Path -LiteralPath $bypassedLog) -and
+                (Select-String -LiteralPath $bypassedLog -Pattern 'semantic fixture: (activation accepted|labels presented)' -Quiet))) {
+            throw 'Ignored app must not start discovery or display a semantic overlay'
+        }
+        $daemon.Kill()
+        if (-not $daemon.WaitForExit(5000)) { throw 'First daemon did not terminate for restart' }
+        $daemon.Dispose()
+        $daemon = $null
+        $baseWithoutExtension = [IO.Path]::GetFileNameWithoutExtension($ownBase)
+        $differentNames = @("copy-$ownBase", "$baseWithoutExtension-helper.exe")
+        if ($differentNames | Where-Object { $_.Length -gt 120 -or $_ -ieq $ownBase }) {
+            throw 'Cannot construct legal nonmatching executable basenames'
+        }
+        $nearbyPolicy = 'version = 1' + "`nexclude = ['" + ($differentNames -join "', '") + "']"
+        [IO.File]::WriteAllText($ignoreFile, $nearbyPolicy)
+        if (Test-Path -LiteralPath $bypassedLog) {
+            Move-Item -LiteralPath $bypassedLog -Destination (Join-Path $Evidence 'activation-bypass-initial.log')
+        }
+        # Repeat with the exact same running image and native fixture HWND,
+        # changing only the startup policy.
+        $daemon = Start-Subject
     }
-    $form.Activate()
-    [void][SemanticOracle]::SetForegroundWindow($form.Handle)
-    Until 'real fixture foreground' 3000 { [SemanticOracle]::GetForegroundWindow() -eq $form.Handle }
     # Wait for the initial authenticated COM preparation, not a guessed delay.
     # The timed discovery itself retains the original 500 ms deadline.
     $readyLog = Join-Path $isolatedLocal 'clickless\clickless.log'
@@ -657,6 +718,56 @@ try {
     Write-Host "Independent UIA point within WinForms control: $expectedX,$expectedY (center $($center.X),$($center.Y))"
     if (-not [SemanticOracle]::SetCursorPos($start.X, $start.Y)) { throw 'Cannot set fixture start cursor' }
     Assert-Cursor $start.X $start.Y
+
+    if ($ActivationBypassOnly) {
+        $button.FocusControl()
+        Assert-Foreground
+        $workerMarker = 'semantic fixture: worker prepared'
+        $prepared = @(Select-String -LiteralPath $readyLog -SimpleMatch $workerMarker).Count
+        [SemanticOracle]::Key($form.Handle, [byte]0x77, $nonce)
+        Until 'native F8 restores ordinary hints with only similar names in the restarted policy' 2000 { Has-Label }
+        if ($form.F8DownCount -ne 1 -or $form.F8UpCount -ne 1 -or
+            $form.F9DownCount -ne 1 -or $form.F9UpCount -ne 1) {
+            throw 'The allowed activation leaked native hotkey events to the fixture app'
+        }
+        [SemanticOracle]::Key($form.Handle, [byte]0x1b, $nonce)
+        Until 'Escape hides the board and a new worker can accept F9' 3500 {
+            -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id) -and
+                @(Select-String -LiteralPath $readyLog -SimpleMatch $workerMarker).Count -gt $prepared
+        }
+        Assert-Foreground
+        [SemanticOracle]::Key($form.Handle, [byte]0x78, $nonce)
+        Until 'native F9 restores the search editor without an implicit query' 2000 {
+            (Select-String -LiteralPath $readyLog -SimpleMatch 'semantic fixture: search editor opened' -Quiet) -and
+                [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
+        }
+        if ($form.F9DownCount -ne 1 -or $form.F9UpCount -ne 1 -or
+            (Select-String -LiteralPath $readyLog -SimpleMatch 'semantic search provider metrics:' -Quiet)) {
+            throw 'Search activation leaked a hotkey or requested names without a query'
+        }
+        Assert-Foreground
+        [SemanticOracle]::Key($form.Handle, [byte]0x1b, $nonce)
+        Until 'Escape closes the search editor' 1500 { -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id) }
+        Assert-Cursor $start.X $start.Y
+        [ordered]@{
+            schema = 1
+            outcome = 'pass'
+            checkout_sha = $actualSha
+            checkout_tree = $discoverTree
+            tested_pr_head = $discoverPrHead
+            runner_attempt = $env:GITHUB_RUN_ATTEMPT
+            fixture_image_sha256 = $executableHash
+            input_driver = 'nonce_tagged_os_synthetic_keybd_event'
+            bypass_key_messages = @($form.F8DownCount, $form.F8UpCount, $form.F9DownCount, $form.F9UpCount)
+            bypass_semantic_activations = 0
+            configured_basename_matches_ignoring_case = $true
+            near_match_basename_does_not_block = $true
+            allowed_f8_and_f9_after_restart = $true
+            pointer_delta = 0
+            clicks = 0
+        } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'activation-bypass-result.json')
+        return
+    }
 
     if ($MixedDpiOnly) {
         Invoke-MixedDpiFixture
@@ -839,6 +950,49 @@ try {
         Until 'combined setting F8 still opens ordinary hints' 2000 { Has-Label }
         Assert-Cursor $start.X $start.Y
         if ((Log-Count $editorMarker) -ne 0 -or (Log-Count $nameMarker) -ne 0) { throw 'F8 opened search or read names without a query' }
+        Direct-Search-Key 0x09
+        Until 'Tab highlights one real ordinary label for Tutor' 1500 {
+            if (-not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) { return $false }
+            (Get-FocusedButton) -in @('target','other')
+        }
+        $tutorMarker = 'semantic fixture: read-only Tutor presented'
+        $tutorReturnMarker = 'semantic fixture: Tutor returned to unarmed labels'
+        [SemanticOracle]::RepeatKey($form.Handle, 0x72, $nonce)
+        Until 'held F3 opens one distinct read-only Tutor panel without a badge' 1500 {
+            if ((Log-Count $tutorMarker) -ne 1 -or -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) {
+                return $false
+            }
+            $area = [SemanticOracle]::VisibleOverlayBounds($labelTitle, [uint32]$daemon.Id)
+            $area.Bottom - $area.Top -eq 108 -and -not (Has-Label) -and (Get-FocusedButton) -eq 'neither'
+        }
+        Save-Fixture 'label-tutor-panel.png'
+        foreach ($vk in @(0x0d, 0x09, 0x70, 0x53, 0x76)) {
+            Direct-Search-Key ([byte]$vk)
+            Pump 40
+        }
+        Assert-Cursor $start.X $start.Y
+        if ($form.ClickCount -ne 0 -or $button.MouseDownCount -ne 0 -or $other.MouseDownCount -ne 0 -or
+            (Has-Label) -or (Log-Count $nameMarker) -ne 0 -or (Log-Count $editorMarker) -ne 0 -or
+            -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) {
+            throw 'Tutor allowed a click, focus selection, or name request'
+        }
+        Direct-Search-Key 0x72
+        Until 'F3 dismisses Tutor into the ordinary board without inherited focus' 1500 {
+            (Log-Count $tutorReturnMarker) -eq 1 -and (Has-Label) -and (Get-FocusedButton) -eq 'neither'
+        }
+        Assert-Cursor $start.X $start.Y
+        if ($form.ClickCount -ne 0 -or (Log-Count $nameMarker) -ne 0) {
+            throw 'Returning from Tutor emitted input or read names'
+        }
+        [ordered]@{
+            outcome = 'pass'
+            source_sha = $ExpectedSha
+            fixture_sha256 = $executableHash
+            one_tutor_presentation_from_held_f3 = $true
+            original_badge_focus_was_verified = $true
+            no_actions_or_name_requests_in_tutor = $true
+            returned_to_unarmed_unfocused_labels = $true
+        } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'label-tutor-result.json')
         Direct-Search-Key 0x1b
         Until 'F8 session retired with a fresh worker available' 3500 {
             -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id) -and
@@ -2997,7 +3151,7 @@ label = "g"
         Get-Content -LiteralPath $resourcePath
     }
 } catch {
-    $failureLane = if ($DirectSearchOnly) { 'direct-search' } elseif ($ClickFollowOnly) { 'click-follow' } else { 'native' }
+    $failureLane = if ($ActivationBypassOnly) { 'activation-bypass' } elseif ($DirectSearchOnly) { 'direct-search' } elseif ($ClickFollowOnly) { 'click-follow' } else { 'native' }
     if ($script:nativeFocus -and $script:nativeFocus.stage -ne 'typed-after-focus') {
         try { Save-NativeFocusEvidence }
         catch { Write-Warning 'Could not record independent fixture focus evidence' }
@@ -3031,7 +3185,7 @@ label = "g"
     $env:LOCALAPPDATA = $oldLocal
     $env:CLICKLESS_NO_DIALOG = $oldDialog
     $log = Join-Path $isolatedLocal 'clickless\clickless.log'
-    $logLane = if ($DirectSearchOnly) { 'direct-search' } elseif ($ClickFollowOnly) { 'click-follow' } else { 'native' }
+    $logLane = if ($ActivationBypassOnly) { 'activation-bypass' } elseif ($DirectSearchOnly) { 'direct-search' } elseif ($ClickFollowOnly) { 'click-follow' } else { 'native' }
     if (Test-Path -LiteralPath $log) {
         Copy-Item -LiteralPath $log -Destination (Join-Path $Evidence "$logLane-daemon.log")
         Get-Content -LiteralPath $log

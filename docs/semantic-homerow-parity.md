@@ -233,6 +233,21 @@ The Windows worker checks the file before collecting any F7 names and before re-
 
 The isolated WinForms fixture derives the actual foreground process name independently, verifies excluded search produces no actionable badges or collection receipt while ordinary hints still paint, removes exclusion for a positive query, then adds it before Click to verify no pointer move or mouse-button events. Local parser and Windows build evidence are not a native execution receipt.
 
+### Let an app keep its Windows semantic hotkeys
+
+Create `%LOCALAPPDATA%\clickless\semantic-activation-ignore.toml` with `version = 1` and
+`exclude = ["MyGame.exe", "RemoteSession.exe"]`, then restart Clickless. This is
+separate from name-search privacy. An ignored app receives the original semantic
+hotkey press and release; Clickless does not open a board, collect accessible names, or dispatch semantic input.
+Legacy non-semantic shortcuts are unchanged. Match Task Manager's **Details** executable name exactly (case-insensitive),
+up to 32 ASCII basenames ending in `.exe`. Remove the file or set `exclude = []` and restart to restore the default.
+Malformed or unreadable configuration disables semantic activation without disabling legacy shortcuts.
+
+With a nonempty list, a window whose process cannot be verified keeps its keys.
+After a foreground switch the first press can also pass through while Clickless checks the new process.
+That press is never replayed or taken over on repeat. No names, titles, or executable paths are written to the log.
+This is a local shortcut setting, not an executable trust list.
+
 ### Browse visible hints without typing their labels
 
 On regular layouts, **Tab/Down** and **Shift+Tab/Up** now browse the standard board in visual order, without entering F7 or typing a badge. **Enter** confirms the visibly highlighted action. Before highlighting, Enter still only arms left click; Move is the default and ordinary label typing still works. Saved labels remain move-only.
@@ -373,3 +388,19 @@ and independent WPF offset/pixel observations check that an unused number
 and Escape followed by Enter produce no scroll, then a fresh selection and
 Enter move only the chosen region by one viewport. This is not physical
 keyboard proof. Earlier native runs are not proof of these new shortcuts.
+
+### Inspect a label with Tutor
+
+On the ordinary Windows labels board, Tab to highlight a visible label and
+press **F3**. Tutor shows only a generic role (such as button or link), or
+“protected field.” It does not ask for a provider name, read an app's text
+or value, move the pointer, or arm an action. Enter, Tab, and ordinary
+mode keys are inactive while this help panel is open. F3 returns to
+ordinary Move labels without the previous highlight; Escape cancels.
+Search keeps its Unicode and density controls, and Scroll keeps its
+direction chooser.
+
+The staged-image direct-search fixture checks one modal
+presentation on held F3, zero output or provider-name reads, independent
+native overlay geometry, and return to unarmed labels. The tagged driver
+does not establish physical-keyboard proof.

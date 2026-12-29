@@ -7,10 +7,20 @@ use windows_sys::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 
-pub(super) fn load() -> Result<SearchPolicy, &'static str> {
-    let path = profile_file::path("semantic-search-privacy.toml").ok_or(POLICY_UNAVAILABLE)?;
+fn load_file(filename: &str) -> Result<SearchPolicy, &'static str> {
+    let path = profile_file::path(filename).ok_or(POLICY_UNAVAILABLE)?;
     let bytes = profile_file::read(&path, MAX_POLICY_BYTES).map_err(|_| POLICY_UNAVAILABLE)?;
     SearchPolicy::parse(bytes.as_deref())
+}
+
+pub(super) fn load() -> Result<SearchPolicy, &'static str> {
+    load_file("semantic-search-privacy.toml")
+}
+
+pub(in crate::windows) fn load_activation_exclusions() -> Result<SearchPolicy, &'static str> {
+    load_file("semantic-activation-ignore.toml").map_err(
+        |_| "Semantic activation exclusions unavailable; check semantic-activation-ignore.toml",
+    )
 }
 
 struct Process(HANDLE);
@@ -21,7 +31,7 @@ impl Drop for Process {
     }
 }
 
-fn verified_executable(identity: WindowIdentity) -> Option<String> {
+pub(super) fn verified_executable(identity: WindowIdentity) -> Option<String> {
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, identity.pid) };
     if handle.is_null() {
         return None;

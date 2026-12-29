@@ -1,6 +1,7 @@
 //! Semantic badge presentation. Geometry only: never a pointer destination.
 use super::geometry::{intersection, place_badge_with};
 use super::search::{MAX_TYPED_QUERY, QueryDraft, UnicodeEntry, is_query_character, swap_preview};
+use super::snapshot::{Candidate, SemanticRole};
 use super::{Hint, MAX_TARGETS};
 use crate::backend::overlay::{LABEL_RGB, PANEL_RGB, RenderTarget, frame_bounds};
 use crate::grid::{OverlayCell, OverlayFrame, Rect};
@@ -661,6 +662,39 @@ fn search_rows(
     Ok(frame)
 }
 
+/// A read-only tooltip for a label already visible in the current board.
+/// Only the closed role enum and protection bit may reach the panel.
+pub fn label_tutor_frame(
+    monitors: &[Rect],
+    candidate: Candidate,
+) -> Result<SemanticFrame, &'static str> {
+    if !candidate.has_ordinary_layout() {
+        return Err("Tutor requires an ordinary label");
+    }
+    let category = if candidate.is_password {
+        "protected field"
+    } else {
+        match candidate.role {
+            SemanticRole::Button => "button",
+            SemanticRole::Link => "link",
+            SemanticRole::Toggle => "toggle",
+            SemanticRole::ComboBox => "choice",
+            SemanticRole::MenuItem => "menu item",
+            SemanticRole::Tab => "tab",
+            SemanticRole::ListItem => "list item",
+            SemanticRole::TreeItem => "tree item",
+            SemanticRole::Edit => "text field",
+            SemanticRole::Document => "document",
+            SemanticRole::Other => return Err("Tutor requires a recognized role"),
+        }
+    };
+    search_rows(
+        monitors,
+        "label tutor / read only",
+        Some((category, "f3 returns to labels / esc cancels")),
+    )
+}
+
 /// Text drawn here is limited to the user's explicit in-memory query. The
 /// frames never contain provider names or selectable targets.
 pub fn search_frame(
@@ -821,6 +855,43 @@ pub fn status_frame(
 mod tests {
     use super::*;
     use crate::hints::{HintSession, Target, search::QueryEdit};
+
+    #[test]
+    fn label_tutor_only_discloses_role_or_protection_and_never_targets() {
+        use crate::hints::{Target, snapshot::PointOrigin};
+        let monitor = Rect::new(0, 0, 640, 320);
+        let mut candidate = Candidate {
+            target: Target {
+                id: 912,
+                bounds: Rect::new(111, 115, 42, 25),
+            },
+            point: (128, 128),
+            point_origin: PointOrigin::NeedsProviderPoint,
+            role: SemanticRole::Button,
+            is_password: false,
+        };
+        for (role, title) in [
+            (SemanticRole::Button, "button"),
+            (SemanticRole::Link, "link"),
+            (SemanticRole::Edit, "text field"),
+        ] {
+            candidate.role = role;
+            let frame = label_tutor_frame(&[monitor], candidate).unwrap();
+            assert_eq!(frame.frame().cells[1].label, title);
+            assert!(frame.direct.is_empty());
+            assert!(!frame.directly_visible(candidate.target.id));
+            assert!(frame.native_query.is_none());
+        }
+        candidate.is_password = true;
+        let protected = label_tutor_frame(&[monitor], candidate).unwrap();
+        assert_eq!(protected.frame().cells[1].label, "protected field");
+        assert!(protected.direct.is_empty());
+        candidate.role = SemanticRole::Other;
+        assert!(label_tutor_frame(&[monitor], candidate).is_err());
+        candidate.role = SemanticRole::Button;
+        candidate.point_origin = PointOrigin::InferredCenter;
+        assert!(label_tutor_frame(&[monitor], candidate).is_err());
+    }
 
     #[test]
     fn scroll_numbers_follow_painted_order_and_never_create_target_authority() {

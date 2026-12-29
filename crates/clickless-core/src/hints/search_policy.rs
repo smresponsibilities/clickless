@@ -107,6 +107,38 @@ mod tests {
     }
 
     #[test]
+    fn activation_ignore_entries_do_not_catch_nearby_executable_names() {
+        let only_fixture = parse(b"version = 1\nexclude = ['FiXtUrE.EXE']");
+        assert_eq!(
+            only_fixture.permits(Some("fixture.exe")),
+            Err(SEARCH_BLOCKED)
+        );
+        assert_eq!(
+            only_fixture.permits(Some("FIXTURE.EXE")),
+            Err(SEARCH_BLOCKED)
+        );
+        for basename in [
+            "fixture-helper.exe",
+            "copy-fixture.exe",
+            "myfixture.exe",
+            "fixture.exe.exe",
+        ] {
+            assert_eq!(only_fixture.permits(Some(basename)), Ok(()));
+        }
+        let only_similar =
+            parse(b"version = 1\nexclude = ['fixture-helper.exe', 'copy-fixture.exe']");
+        assert_eq!(only_similar.permits(Some("fixture.exe")), Ok(()));
+        assert_eq!(only_similar.permits(None), Err(POLICY_UNAVAILABLE));
+        for invalid in [
+            b"version = 1\nexclude = ['FiXtUrE.EXE', 'fixture.exe']".as_slice(),
+            b"version = 1\nexclude = ['fixture*.exe']",
+            b"version = 1\nexclude = ['C:\\Apps\\fixture.exe']",
+        ] {
+            assert!(SearchPolicy::parse(Some(invalid)).is_err());
+        }
+    }
+
+    #[test]
     fn only_missing_or_valid_explicit_empty_policy_allows_unknown_identity() {
         assert!(SearchPolicy::parse(None).unwrap().permits(None).is_ok());
         assert!(

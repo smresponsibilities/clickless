@@ -2,7 +2,8 @@
 //! process-local counters, never interchangeable.
 use super::{
     DpiContext, WindowIdentity, foreground, foreground_journal::Owner, integrity,
-    keyboard_layout::HintKeyboardLayout, occlusion, window_bounds,
+    keyboard_layout::HintKeyboardLayout, occlusion, search_policy::verified_executable,
+    window_bounds,
 };
 use crate::display::{Display, displays};
 use ::windows::Win32::Foundation::HWND;
@@ -18,12 +19,35 @@ use windows_sys::Win32::System::StationsAndDesktops::{
 };
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GA_ROOT, GetAncestor, IsIconic, IsWindowVisible, WindowFromPoint,
+    GA_ROOT, GetAncestor, GetWindowThreadProcessId, IsIconic, IsWindowVisible, WindowFromPoint,
 };
 
 /// Keep the watch alive across discovery, presentation and verification.
 pub struct DaemonWatch {
     watch: foreground::Watch,
+}
+
+/// Receives no window title, accessible property, or keyboard state.
+#[derive(Clone, Copy)]
+pub(in crate::windows) struct ActivationPermit {
+    stamp: (usize, u64),
+    identity: WindowIdentity,
+}
+
+impl ActivationPermit {
+    /// Cheap USER32 read only; no process handle or file access in the hook.
+    pub(in crate::windows) fn matches_current_owner(self, stamp: (usize, u64)) -> bool {
+        if self.stamp != stamp {
+            return false;
+        }
+        let mut pid = 0;
+        let thread = unsafe { GetWindowThreadProcessId(stamp.0 as _, &mut pid) };
+        thread != 0 && thread == self.identity.thread && pid == self.identity.pid
+    }
+
+    pub(in crate::windows) fn still_matches(self, scope: &DaemonScope) -> bool {
+        self.stamp == scope.activation_stamp() && self.identity == scope.identity
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -74,6 +98,26 @@ impl DaemonWatch {
             return Err("Foreground activation unavailable".into());
         }
         Ok((hwnd, revision))
+    }
+
+    /// Off-hook only. Bind the executable to the already observed foreground,
+    /// including process creation, instead of authorizing a reused HWND/PID.
+    pub(in crate::windows) fn attest_activation_app(
+        &self,
+        stamp: (usize, u64),
+    ) -> Option<(ActivationPermit, String)> {
+        if self.activation_stamp().ok()? != stamp {
+            return None;
+        }
+        let window = HWND(stamp.0 as _);
+        let identity = WindowIdentity::capture(window).ok()?;
+        let image = verified_executable(identity)?;
+        if WindowIdentity::capture(window).ok()? != identity
+            || self.activation_stamp().ok()? != stamp
+        {
+            return None;
+        }
+        Some((ActivationPermit { stamp, identity }, image))
     }
 
     /// Capture before requesting discovery, then independently recapture
