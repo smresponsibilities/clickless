@@ -3,6 +3,7 @@ param(
     [switch]$SelfTest,
     [switch]$ScrollOnly,
     [switch]$DraftModes,
+    [switch]$ShiftOnly,
     [string]$Executable,
     [string]$Evidence,
     [string]$ExpectedSha,
@@ -11,7 +12,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-if ($ScrollOnly -and $DraftModes) { throw 'Select one isolated evidence lane' }
+if (@(@($ScrollOnly, $DraftModes, $ShiftOnly) | Where-Object { $_.IsPresent }).Count -gt 1) { throw 'Select one isolated evidence lane' }
 $driver = 'nonce-tagged keybd_event in the isolated fixture executable (not a physical keyboard)'
 $scrollDriver = 'nonce-tagged synthetic keybd_event, not a physical keyboard'
 $required = [ordered]@{
@@ -25,6 +26,8 @@ $required = [ordered]@{
         'no_legacy_free_tap', 'foreground_lease_rejected', 'no_plain_or_decoy_click', 'no_stuck_inputs')
 }
 
+$required.shift = $required.control
+
 function Assert-ExactHomerowReceipt {
     param([psobject]$Receipt, [string]$Action, [string]$Source, [string]$Hash)
     if (-not $required.Contains($Action) -or -not $Receipt -or
@@ -37,8 +40,19 @@ function Assert-ExactHomerowReceipt {
             throw "Native $Action receipt failed: $field"
         }
     }
-    if ($Action -ceq 'control' -and $Receipt.keyboard_source -cne $driver) {
-        throw 'Control fixture receipt mislabels the keyboard driver'
+    if ($Action -in @('control','shift') -and $Receipt.keyboard_source -cne $driver) {
+        throw 'Modifier fixture receipt mislabels the keyboard driver'
+    }
+    if ($Action -ceq 'shift') {
+        $keys = @($Receipt.native_shift_key_edges)
+        if ($keys.Count -ne 2 -or ($keys -join ',') -cne '1,1') {
+            throw 'Shift key edges did not come from the once-only native driver'
+        }
+        foreach ($count in $keys) {
+            if ($count -isnot [int] -and $count -isnot [long]) {
+                throw 'Shift key count is not a native integer measurement'
+            }
+        }
     }
     if ($Action -ceq 'scroll') {
         if ($Receipt.keyboard_source -cne $scrollDriver) { throw 'Scroll fixture receipt mislabels the keyboard driver' }
@@ -155,10 +169,11 @@ if ($SelfTest) {
             $fields.inner_number = 2
             $fields.initial_offsets = @(0,0,0)
             $fields.final_offsets = @(150,0,0)
-        } elseif ($action -ceq 'control') {
+        } elseif ($action -in @('control','shift')) {
             $fields.keyboard_source = $driver
             $fields.normal_messages = @(1,0,1,1,1)
             $fields.final_messages = @(1,0,1,1,1)
+            if ($action -ceq 'shift') { $fields.native_shift_key_edges = @(1,1) }
         } else {
             $fields.normal_messages = @(1,1,2)
             $fields.final_messages = @(2,1,3)
@@ -168,6 +183,8 @@ if ($SelfTest) {
     Assert-ExactHomerowReceipt (New-SyntheticReceipt 'control') 'control' $source $hash
     Assert-ExactHomerowReceipt (New-SyntheticReceipt 'double') 'double' $source $hash
     Assert-ExactHomerowReceipt (New-SyntheticReceipt 'scroll') 'scroll' $source $hash
+    $roundTrip = New-SyntheticReceipt 'shift' | ConvertTo-Json -Depth 5 | ConvertFrom-Json
+    Assert-ExactHomerowReceipt $roundTrip 'shift' $source $hash
     $cases = @(
         @('scroll', 'fixture_sha256', ('f' * 64)),
         @('scroll', 'final_offsets', @(150,1,0)),
@@ -187,7 +204,14 @@ if ($SelfTest) {
         @('control', 'stale_enter_not_forwarded', $null),
         @('control', 'foreground_lease_rejected', $false),
         @('control', 'no_legacy_free_tap', $false),
-        @('control', 'final_messages', @(2,0,2,1,1))
+        @('control', 'final_messages', @(2,0,2,1,1)),
+        @('shift', 'native_shift_key_edges', @(1,0)),
+        @('shift', 'native_shift_key_edges', @(2,2)),
+        @('shift', 'native_shift_key_edges', @('1','1')),
+        @('shift', 'released_before_reply_refused', $false),
+        @('shift', 'release_before_enter_disarmed', $false),
+        @('shift', 'foreground_lease_rejected', $false),
+        @('shift', 'final_messages', @(1,0,1,0,0))
     )
     foreach ($test in $cases) {
         $action = $test[0]; $field = $test[1]
@@ -309,7 +333,7 @@ if ($SelfTest) {
             catch { $rejected = $true }
             if (-not $rejected) { throw 'Source binding mutation escaped' }
         }
-        Write-Output "Combined receipt checker: 3 positive and $($cases.Count) negative synthetic receipts; 2 positive and $($bindings.Count) negative PR bindings; no native fixture ran."
+        Write-Output "Combined receipt checker: 4 positive and $($cases.Count) negative synthetic receipts; 2 positive and $($bindings.Count) negative PR bindings; no native fixture ran."
     } finally {
         Remove-Item -LiteralPath $testRepo -Recurse -Force
     }
@@ -332,7 +356,7 @@ $result = [ordered]@{
     keyboard_source = $driver; physical_keyboard = 'NOT RUN'
     drag_dispatch = 'NOT IMPLEMENTED'
     double = 'NOT RUN'; control = 'NOT RUN'; scroll = 'NOT RUN'; tutor = 'NOT RUN'; bypass = 'NOT RUN'
-    'search-first' = 'NOT RUN'
+    'search-first' = 'NOT RUN'; shift = 'NOT RUN'
     failures = @()
 }
 $combined = Join-Path $run 'homerow-actions-result.json'
@@ -340,9 +364,9 @@ try {
     if ($env:GITHUB_EVENT_NAME -cne 'pull_request' -or $env:GITHUB_RUN_ID -cnotmatch '^[1-9][0-9]*$' -or
         $env:GITHUB_RUN_ATTEMPT -cnotmatch '^[1-9][0-9]*$') { throw 'Expected a uniquely identified hosted PR attempt' }
     $event = Get-Content -Raw -LiteralPath $env:GITHUB_EVENT_PATH | ConvertFrom-Json
-    $expectedRef = if ($DraftModes) { 'proof/homerow-tutor-bypass' } else { 'proof/homerow-native' }
-    $expectedBaseRef = if ($DraftModes) { 'proof/homerow-native' } else { 'main' }
-    $wrongPrNumber = if ($DraftModes) { $event.pull_request.number -ne 46 } else { $event.pull_request.number -ne 45 }
+    $expectedRef = if ($ShiftOnly) { 'proof/homerow-shift-click' } elseif ($DraftModes) { 'proof/homerow-tutor-bypass' } else { 'proof/homerow-native' }
+    $expectedBaseRef = if ($ShiftOnly) { 'proof/homerow-tutor-bypass' } elseif ($DraftModes) { 'proof/homerow-native' } else { 'main' }
+    $wrongPrNumber = if ($ShiftOnly) { $event.pull_request.number -le 46 } elseif ($DraftModes) { $event.pull_request.number -ne 46 } else { $event.pull_request.number -ne 45 }
     if ($env:GITHUB_REPOSITORY -cne 'smresponsibilities/clickless' -or $wrongPrNumber -or
         $event.pull_request.head.sha -cne $ExpectedPrHead -or $event.pull_request.base.sha -cne $ExpectedPrBase -or
         $event.pull_request.head.ref -cne $expectedRef -or $event.pull_request.base.ref -cne $expectedBaseRef -or
@@ -387,7 +411,7 @@ try {
 }
 $entry = Join-Path $PSScriptRoot 'semantic-interaction.ps1'
 
-$actions = if ($DraftModes) { @('tutor','bypass','search-first','control') } elseif ($ScrollOnly) { @('scroll') } else { @('double','control') }
+$actions = if ($ShiftOnly) { @('shift','control') } elseif ($DraftModes) { @('tutor','bypass','search-first','control') } elseif ($ScrollOnly) { @('scroll') } else { @('double','control') }
 foreach ($action in $actions) {
     $folder = Join-Path $run $action
     try {
@@ -397,6 +421,9 @@ foreach ($action in $actions) {
         } elseif ($action -ceq 'bypass') {
             & $entry -Executable $binary -Evidence $folder -ActivationBypassOnly -ExpectedSha $ExpectedSha -ExpectedPrHead $ExpectedPrHead
             $path = Join-Path $folder 'activation-bypass-result.json'
+        } elseif ($action -ceq 'shift') {
+            & $entry -Executable $binary -Evidence $folder -ShiftClickOnly -ExpectedSha $ExpectedSha
+            $path = Join-Path $folder 'shift-click-result.json'
         } elseif ($action -ceq 'search-first') {
             & $entry -Executable $binary -Evidence $folder -SearchFirstOnly -ExpectedSha $ExpectedSha -ExpectedPrHead $ExpectedPrHead
             $path = Join-Path $folder 'search-first-result.json'

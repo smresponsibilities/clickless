@@ -1,6 +1,16 @@
 # Observe native MK_CONTROL from a real Win32 mouse message. The keyboard driver here is
 # the test-only nonce-tagged keybd_event injector, not a physical keyboard.
 function Invoke-SemanticControlClickFixture {
+    param([switch]$Shift)
+    $modifier = if ($Shift) { 'Shift' } else { 'Ctrl' }
+    function Driver-Part([bool]$Down) {
+        if ($Shift) { [SemanticOracle]::ShiftPart($form.Handle, $nonce, $Down) }
+        else { [SemanticOracle]::ControlPart($form.Handle, $nonce, $Down) }
+    }
+    function Driver-Held {
+        if ($Shift) { return [SemanticOracle]::LeftShiftHeld() }
+        return [SemanticOracle]::LeftControlHeld()
+    }
     $proof = [ordered]@{
         source_sha = $ExpectedSha; fixture_sha256 = $executableHash; stage = 'initial'
         keyboard_source = 'nonce-tagged keybd_event in the isolated fixture executable (not a physical keyboard)'
@@ -14,8 +24,9 @@ function Invoke-SemanticControlClickFixture {
         @(Select-String -LiteralPath $readyLog -SimpleMatch $marker).Count
     }
     function Control-Counts {
-        @($button.NativeLeftDowns, $button.NativeDoubleDowns, $button.NativeLeftUps,
-            $button.NativeControlDowns, $button.NativeControlUps)
+        $edges = if ($Shift) { @($button.NativeShiftDowns, $button.NativeShiftUps) }
+            else { @($button.NativeControlDowns, $button.NativeControlUps) }
+        @($button.NativeLeftDowns, $button.NativeDoubleDowns, $button.NativeLeftUps) + $edges
     }
     function Arm-ControlClick {
         Assert-Foreground
@@ -34,6 +45,14 @@ function Invoke-SemanticControlClickFixture {
         Until 'control with primary mode visibly armed' 1000 {
             (Control-LogCount $marker) -eq ($arm + 1) -and (Get-FocusedButton) -eq 'target'
         }
+        if ($Shift) {
+            $marker = 'semantic fixture: Shift-click mode changed'
+            $count = Control-LogCount $marker
+            [SemanticOracle]::Key($form.Handle, 0x20, $nonce)
+            Until 'Space explicitly arms Shift without moving native focus or output' 1500 {
+                (Control-LogCount $marker) -eq ($count + 1) -and (Get-FocusedButton) -eq 'target'
+            }
+        }
         if (((Control-Counts) -join ',') -cne $expected) { throw 'Primary mode emitted unconfirmed input' }
         Assert-Cursor $start.X $start.Y
     }
@@ -42,26 +61,40 @@ function Invoke-SemanticControlClickFixture {
         Arm-ControlClick
         $proof.armed_without_output = $true
         $priorWorker = Control-LogCount 'semantic fixture: worker prepared'
-        [SemanticOracle]::ControlPart($form.Handle, $nonce, $true)
+        $keyDown = $form.ShiftKeyDownCount
+        $keyUp = $form.ShiftKeyUpCount
+        (Driver-Part $true)
         try {
-            Until 'left Ctrl reaches normal Windows input state' 1000 { [SemanticOracle]::LeftControlHeld() }
+            Until 'left Ctrl reaches normal Windows input state' 1000 { (Driver-Held) }
             [SemanticOracle]::RepeatKey($form.Handle, 0x0d, $nonce)
             Until 'one actual modified button pair' 1500 {
                 ((Control-Counts) -join ',') -ceq '1,0,1,1,1' -and
                     -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
             }
             Assert-Cursor $expectedX $expectedY
-            if (-not [SemanticOracle]::LeftControlHeld()) { throw 'Clickless released the driver-owned modifier' }
+            if (-not (Driver-Held)) { throw 'Clickless released the driver-owned modifier' }
+            if ($Shift -and ($form.ShiftKeyDownCount -ne ($keyDown + 1) -or $form.ShiftKeyUpCount -ne $keyUp)) {
+                throw 'Target did not receive exactly the driver-owned Shift down'
+            }
             $proof.driver_ctrl_still_held = $true
             $proof.control_down_and_up = $true
             $proof.normal_messages = (Control-Counts)
         } finally {
-            [SemanticOracle]::ControlPart($form.Handle, $nonce, $false)
+            (Driver-Part $false)
         }
 
         Until 'worker ready after the driver Ctrl release' 3000 {
             (Control-LogCount 'semantic fixture: worker prepared') -gt $priorWorker -and
-                -not [SemanticOracle]::LeftControlHeld()
+                -not (Driver-Held)
+        }
+        if ($Shift) {
+            Until 'target receives only the driver Shift key-up' 1000 {
+                $form.ShiftKeyDownCount -eq ($keyDown + 1) -and $form.ShiftKeyUpCount -eq ($keyUp + 1)
+            }
+            $proof.native_shift_key_edges = @(($form.ShiftKeyDownCount - $keyDown), ($form.ShiftKeyUpCount - $keyUp))
+            if ([SemanticOracle]::VisibleOverlay('Clickless grid overlay', [uint32]$daemon.Id)) {
+                throw 'Shift release leaked the legacy shift tap'
+            }
         }
         if (-not [SemanticOracle]::SetCursorPos($start.X, $start.Y)) { throw 'Cannot reset fixture cursor' }
         [SemanticOracle]::Key($form.Handle, 0x27, $nonce)
@@ -73,16 +106,16 @@ function Invoke-SemanticControlClickFixture {
         Arm-ControlClick
         $worker = Control-LogCount 'semantic fixture: worker prepared'
         $dialog = $form.DialogEnterCount
-        $disarmMarker = 'semantic fixture: released Ctrl before confirmation; primary disarmed'
+        $disarmMarker = "semantic fixture: released $modifier before confirmation; primary disarmed"
         $disarm = Control-LogCount $disarmMarker
-        [SemanticOracle]::ControlPart($form.Handle, $nonce, $true)
+        (Driver-Part $true)
         try {
-            Until 'driver Ctrl held before any Enter' 1000 { [SemanticOracle]::LeftControlHeld() }
+            Until 'driver Ctrl held before any Enter' 1000 { (Driver-Held) }
         } finally {
-            [SemanticOracle]::ControlPart($form.Handle, $nonce, $false)
+            (Driver-Part $false)
         }
         Until 'release is painted as disarmed without losing scoped key ownership' 1500 {
-            -not [SemanticOracle]::LeftControlHeld() -and
+            -not (Driver-Held) -and
                 (Control-LogCount $disarmMarker) -eq ($disarm + 1) -and
                 (Get-FocusedButton) -eq 'target'
         }
@@ -105,18 +138,18 @@ function Invoke-SemanticControlClickFixture {
         Arm-ControlClick
         $worker = Control-LogCount 'semantic fixture: worker prepared'
         $pending = Control-LogCount 'semantic fault: verification dispatched; reply held'
-        [SemanticOracle]::ControlPart($form.Handle, $nonce, $true)
+        (Driver-Part $true)
         try {
-            Until 'left Ctrl held for pending transaction' 1000 { [SemanticOracle]::LeftControlHeld() }
+            Until 'left Ctrl held for pending transaction' 1000 { (Driver-Held) }
             [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
             Until 'candidate request genuinely dispatched' 400 {
                 (Control-LogCount 'semantic fault: verification dispatched; reply held') -eq ($pending + 1)
             }
         } finally {
-            [SemanticOracle]::ControlPart($form.Handle, $nonce, $false)
+            (Driver-Part $false)
         }
         Until 'focus board closed after the driver Ctrl release' 1000 {
-            -not [SemanticOracle]::LeftControlHeld() -and
+            -not (Driver-Held) -and
                 -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
         }
         Pump 550 # Let the original 500-ms verification deadline pass; no delayed ordinary fallback.
@@ -131,9 +164,9 @@ function Invoke-SemanticControlClickFixture {
         [IO.File]::WriteAllText($faultFile, 'hold-verification')
         Arm-ControlClick
         $pending = Control-LogCount 'semantic fault: verification dispatched; reply held'
-        [SemanticOracle]::ControlPart($form.Handle, $nonce, $true)
+        (Driver-Part $true)
         try {
-            Until 'left Ctrl held for foreground-loss transaction' 1000 { [SemanticOracle]::LeftControlHeld() }
+            Until 'left Ctrl held for foreground-loss transaction' 1000 { (Driver-Held) }
             [SemanticOracle]::Key($form.Handle, 0x0d, $nonce)
             Until 'candidate has a pending receipt before the real HWND change' 400 {
                 (Control-LogCount 'semantic fault: verification dispatched; reply held') -eq ($pending + 1)
@@ -143,14 +176,14 @@ function Invoke-SemanticControlClickFixture {
                 param($foreign)
                 Until 'daemon explicitly rejects the old foreground while driver Ctrl remains held' 1200 {
                     [SemanticOracle]::GetForegroundWindow() -eq $foreign -and
-                        [SemanticOracle]::LeftControlHeld() -and
+                        (Driver-Held) -and
                         (Foreground-CancellationCount) -gt $cancelBefore -and
                         -not [SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)
                 }
             }
-            if (-not [SemanticOracle]::LeftControlHeld()) { throw 'Foreground loss released driver-owned Ctrl' }
+            if (-not (Driver-Held)) { throw 'Foreground loss released driver-owned Ctrl' }
         } finally {
-            [SemanticOracle]::ControlPart($form.Handle, $nonce, $false)
+            (Driver-Part $false)
         }
         Pump 550
         Assert-Cursor $start.X $start.Y
@@ -161,7 +194,7 @@ function Invoke-SemanticControlClickFixture {
             throw 'Control-click hit neighboring decoy'
         }
         $proof.no_plain_or_decoy_click = $true
-        if ([SemanticOracle]::AnyMouseButtonHeld() -or [SemanticOracle]::LeftControlHeld()) {
+        if ([SemanticOracle]::AnyMouseButtonHeld() -or (Driver-Held)) {
             throw 'A native input remained held after the fixture released its modifier'
         }
         $proof.no_stuck_inputs = $true

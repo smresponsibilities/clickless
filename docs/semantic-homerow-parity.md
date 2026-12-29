@@ -439,3 +439,16 @@ pointer movement or button messages are allowed in this lane. The #46-only
 Windows job checks it beside Tutor, ignored-app bypass, and the established
 Left-Ctrl flow on one staged executable, under independent fixture sessions.
 Native execution of this updated candidate remains a separate gate.
+
+### Shift-click one focused ordinary label
+
+Tab to an ordinary label, press **F1** to arm primary click, then
+**Space** to choose Shift-click. Hold **left Shift** and confirm with
+**Enter**. This scope rejects right or mixed modifiers and never generates
+a keyboard down or up. Leaving the mode, losing the foreground, or
+releasing Shift early cancels authorization rather than sending a plain
+click. Keep ordinary Shift-Tab and dash scrolling outside this mode.
+The isolated Windows fixture checks both native MK_SHIFT mouse messages,
+one driver-owned keyboard pair, early release and actual foreground
+loss; the driver is nonce-tagged synthetic, not physical keyboard proof.
+Alt, real drag and cross-window dispatch are not part of this change.

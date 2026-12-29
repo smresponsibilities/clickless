@@ -152,11 +152,22 @@ impl OutputBackend for EnigoAdapter {
         y: i32,
         button: Button,
     ) -> Result<(), String> {
-        verified_mouse_pair(x, y, button, None, false)
+        verified_mouse_pair(x, y, button, None, None)
     }
 
     #[cfg(all(windows, feature = "semantic-hints"))]
     fn click_verified_primary_until(
+        &mut self,
+        x: i32,
+        y: i32,
+        expected_swapped: bool,
+        deadline: std::time::Instant,
+    ) -> Result<(), String> {
+        verified_mouse_pair(x, y, Button::Left, Some((expected_swapped, deadline)), None)
+    }
+
+    #[cfg(all(windows, feature = "semantic-hints"))]
+    fn click_verified_control_until(
         &mut self,
         x: i32,
         y: i32,
@@ -168,19 +179,25 @@ impl OutputBackend for EnigoAdapter {
             y,
             Button::Left,
             Some((expected_swapped, deadline)),
-            false,
+            Some(NativeClickModifier::Control),
         )
     }
 
     #[cfg(all(windows, feature = "semantic-hints"))]
-    fn click_verified_control_until(
+    fn click_verified_shift_until(
         &mut self,
         x: i32,
         y: i32,
         expected_swapped: bool,
         deadline: std::time::Instant,
     ) -> Result<(), String> {
-        verified_mouse_pair(x, y, Button::Left, Some((expected_swapped, deadline)), true)
+        verified_mouse_pair(
+            x,
+            y,
+            Button::Left,
+            Some((expected_swapped, deadline)),
+            Some(NativeClickModifier::Shift),
+        )
     }
 
     fn button(&mut self, b: Button, d: Dir) -> Result<(), String> {
@@ -214,12 +231,35 @@ pub(crate) fn only_left_control_held() -> bool {
 }
 
 #[cfg(all(windows, feature = "semantic-hints"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NativeClickModifier {
+    Control,
+    Shift,
+}
+
+#[cfg(all(windows, feature = "semantic-hints"))]
+impl NativeClickModifier {
+    pub(crate) fn is_only_left_held(self) -> bool {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        match self {
+            Self::Control => only_left_control_held(),
+            Self::Shift => {
+                (unsafe { GetAsyncKeyState(0xa0) }) < 0
+                    && [0xa1, 0x11, 0x12, 0x5b, 0x5c]
+                        .iter()
+                        .all(|vk| unsafe { GetAsyncKeyState(*vk) } >= 0)
+            }
+        }
+    }
+}
+
+#[cfg(all(windows, feature = "semantic-hints"))]
 fn verified_mouse_pair(
     x: i32,
     y: i32,
     button: Button,
     limit: Option<(bool, std::time::Instant)>,
-    control_required: bool,
+    modifier: Option<NativeClickModifier>,
 ) -> Result<(), String> {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
@@ -254,8 +294,8 @@ fn verified_mouse_pair(
     {
         return Err("Verified click interrupted before injection".into());
     }
-    if if control_required {
-        !only_left_control_held()
+    if if let Some(modifier) = modifier {
+        !modifier.is_only_left_held()
     } else {
         [0x10, 0x11, 0x12, 0x5b, 0x5c]
             .iter()

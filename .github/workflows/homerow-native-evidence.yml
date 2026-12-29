@@ -2,7 +2,7 @@ name: Homerow native action evidence
 
 on:
   pull_request:
-    branches: [main, proof/homerow-native]
+    branches: [main, proof/homerow-native, proof/homerow-tutor-bypass]
     types: [opened, synchronize, reopened]
 
 permissions:
@@ -132,6 +132,62 @@ jobs:
         with:
           name: homerow-tutor-bypass-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/homerow-modern-evidence
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 7
+
+  native-shift-click:
+    name: Isolated Windows Shift and Control clicks
+    if: >-
+      github.repository == 'smresponsibilities/clickless' &&
+      github.event.pull_request.number > 46 &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.draft &&
+      github.head_ref == 'proof/homerow-shift-click' &&
+      github.base_ref == 'proof/homerow-tutor-bypass'
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - name: Check out exact test merge and ancestry
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Validate receipts and stage fixture-only build
+        id: fixture
+        shell: powershell
+        env:
+          CARGO_BUILD_JOBS: 2
+        run: |
+          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-homerow-stack.ps1" -SelfTest
+          cargo build --locked -p clickless --no-default-features --features semantic-hints,test-fixture-target
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot build the native semantic fixture' }
+          $source = "$env:GITHUB_WORKSPACE\target\debug\clickless.exe"
+          $directory = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\homerow-modifier-fixture-bin" -ErrorAction Stop
+          $target = Join-Path $directory.FullName 'clickless.exe'
+          $sha = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant()
+          Copy-Item -LiteralPath $source -Destination $target -ErrorAction Stop
+          if ((Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant() -cne $sha) {
+            throw 'Staged fixture bytes differ from the built image'
+          }
+          [IO.File]::AppendAllText($env:GITHUB_OUTPUT, "sha256=$sha`n", [Text.UTF8Encoding]::new($false))
+      - name: Run exact-image Shift and Control proof
+        id: proof
+        shell: powershell
+        env:
+          CLICKLESS_FIXTURE_SHA256: ${{ steps.fixture.outputs.sha256 }}
+          EXPECTED_PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          EXPECTED_PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-homerow-stack.ps1" -ShiftOnly -Executable "$env:RUNNER_TEMP\homerow-modifier-fixture-bin\clickless.exe" -Evidence "$env:RUNNER_TEMP\homerow-modifier-evidence" -ExpectedSha $env:GITHUB_SHA -ExpectedPrHead $env:EXPECTED_PR_HEAD -ExpectedPrBase $env:EXPECTED_PR_BASE
+      - name: Retain proof and first failure without the fixture binary
+        if: ${{ !cancelled() && (steps.proof.outcome == 'success' || steps.proof.outcome == 'failure') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: homerow-shift-control-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/homerow-modifier-evidence
           if-no-files-found: error
           overwrite: false
           retention-days: 7

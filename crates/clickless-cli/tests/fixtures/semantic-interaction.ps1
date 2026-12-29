@@ -10,17 +10,18 @@ param(
     [switch]$SearchFirstOnly,
     [switch]$DoubleClickOnly,
     [switch]$ControlClickOnly,
+    [switch]$ShiftClickOnly,
     [string]$ExpectedSha,
     [string]$ExpectedPrHead
 )
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true') { throw 'Interaction fixture requires an isolated GitHub Actions desktop' }
-$selectedLanes = @($ParityOnly, $MixedDpiOnly, $ClickFollowOnly, $DiscoverOnly, $DirectSearchOnly, $DoubleClickOnly, $ControlClickOnly, $ActivationBypassOnly, $SearchFirstOnly) |
+$selectedLanes = @($ParityOnly, $MixedDpiOnly, $ClickFollowOnly, $DiscoverOnly, $DirectSearchOnly, $DoubleClickOnly, $ControlClickOnly, $ShiftClickOnly, $ActivationBypassOnly, $SearchFirstOnly) |
     Where-Object { $_.IsPresent }
 if (@($selectedLanes).Count -gt 1) {
     throw 'Choose one isolated interaction lane'
 }
-if ($MixedDpiOnly -or $DiscoverOnly -or $DirectSearchOnly -or $DoubleClickOnly -or $ControlClickOnly -or $ActivationBypassOnly -or $SearchFirstOnly) {
+if ($MixedDpiOnly -or $DiscoverOnly -or $DirectSearchOnly -or $DoubleClickOnly -or $ControlClickOnly -or $ShiftClickOnly -or $ActivationBypassOnly -or $SearchFirstOnly) {
     if ($ExpectedSha -cnotmatch '^[a-f0-9]{40}$') { throw 'Selected lane requires the exact checkout SHA' }
     $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..\..\..')).Path
     $actualSha = git -C $repo rev-parse HEAD
@@ -59,7 +60,7 @@ Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 . (Join-Path $PSScriptRoot 'semantic-discover-evidence.ps1')
 if ($DiscoverOnly) { . (Join-Path $PSScriptRoot 'semantic-discover-benchmark.ps1') }
 if ($DoubleClickOnly) { . (Join-Path $PSScriptRoot 'semantic-double-click.ps1') }
-if ($ControlClickOnly) { . (Join-Path $PSScriptRoot 'semantic-control-click.ps1') }
+if ($ControlClickOnly -or $ShiftClickOnly) { . (Join-Path $PSScriptRoot 'semantic-control-click.ps1') }
 . (Join-Path $PSScriptRoot 'semantic-dpi-evidence.ps1')
 . (Join-Path $PSScriptRoot 'semantic-window-evidence.ps1')
 $oldDpi = [SemanticOracle]::SetThreadDpiAwarenessContext([IntPtr](-4))
@@ -72,7 +73,9 @@ $config = Join-Path $fixtureDir 'config.toml'
 $activationChoice = if ($SearchFirstOnly) { 'F8-search' } elseif ($DirectSearchOnly -or $ActivationBypassOnly) {
     'F8-hints-F9-search'
 } else { 'F8' }
-[IO.File]::WriteAllText($config, ('semantic_hotkey = "' + $activationChoice + '"'))
+$fixtureConfigText = 'semantic_hotkey = "' + $activationChoice + '"'
+if ($ShiftClickOnly) { $fixtureConfigText += "`n[settings]`nshift_tap_grid = true`n" }
+[IO.File]::WriteAllText($config, $fixtureConfigText)
 $nonce = [uint32](Get-Random -Minimum 1000000 -Maximum 2000000000)
 $form = $null
 $button = $null
@@ -605,9 +608,9 @@ try {
     $form.Show()
     # U+00E9 must match a plain 'test' query. Main move-only fixture remains unchanged.
     $targetText = if ($ParityOnly -or $DirectSearchOnly) { 'T' + [char]0x00e9 + 'st target' } else { 'Test target' }
-    $button = if ($DoubleClickOnly -or $ControlClickOnly) { $form.AddDoubleButton($targetText) } else { $form.AddButton($targetText) }
+    $button = if ($DoubleClickOnly -or $ControlClickOnly -or $ShiftClickOnly) { $form.AddDoubleButton($targetText) } else { $form.AddButton($targetText) }
     $button.SetBounds(120, 70, 200, 80)
-    if ($ParityOnly -or $ClickFollowOnly -or $DirectSearchOnly -or $DoubleClickOnly -or $ControlClickOnly) {
+    if ($ParityOnly -or $ClickFollowOnly -or $DirectSearchOnly -or $DoubleClickOnly -or $ControlClickOnly -or $ShiftClickOnly) {
         # U+0435 is Cyrillic, not an accented form of Latin e.
         $other = $form.AddButton('T' + [char]0x0435 + 'st decoy')
         $other.SetBounds(120, 165, 200, $(if ($ClickFollowOnly -or $DirectSearchOnly) { 66 } else { 65 }))
@@ -619,10 +622,10 @@ try {
     $env:CLICKLESS_SETTINGS_UI = 'native'
     $env:LOCALAPPDATA = $isolatedLocal
     $env:CLICKLESS_NO_DIALOG = '1'
-    if ($MixedDpiOnly -or $DiscoverOnly -or $DirectSearchOnly -or $DoubleClickOnly -or $ControlClickOnly -or $ActivationBypassOnly -or $SearchFirstOnly) {
+    if ($MixedDpiOnly -or $DiscoverOnly -or $DirectSearchOnly -or $DoubleClickOnly -or $ControlClickOnly -or $ShiftClickOnly -or $ActivationBypassOnly -or $SearchFirstOnly) {
         $executableHash = (Get-SemanticEvidenceSha256 $Executable).ToLowerInvariant()
     }
-    if (($DirectSearchOnly -or $DoubleClickOnly -or $ControlClickOnly -or $ActivationBypassOnly -or $SearchFirstOnly) -and $executableHash -cne $env:CLICKLESS_FIXTURE_SHA256) {
+    if (($DirectSearchOnly -or $DoubleClickOnly -or $ControlClickOnly -or $ShiftClickOnly -or $ActivationBypassOnly -or $SearchFirstOnly) -and $executableHash -cne $env:CLICKLESS_FIXTURE_SHA256) {
         throw 'Selected fixture does not match the immutable build output'
     }
     if ($ActivationBypassOnly) {
@@ -639,7 +642,7 @@ try {
         # Preserve an actual process handle for cleanup and running-image verification.
         try {
             $null = $process.Handle
-            if ($MixedDpiOnly -or $DiscoverOnly -or $DirectSearchOnly -or $DoubleClickOnly -or $ControlClickOnly -or $ActivationBypassOnly -or $SearchFirstOnly) {
+            if ($MixedDpiOnly -or $DiscoverOnly -or $DirectSearchOnly -or $DoubleClickOnly -or $ControlClickOnly -or $ShiftClickOnly -or $ActivationBypassOnly -or $SearchFirstOnly) {
                 $imagePath = [SemanticOracle]::ProcessImage($process.Handle)
                 if (-not [SemanticOracle]::SameFile((Resolve-Path -LiteralPath $Executable).Path, $imagePath) -or
                     (Get-SemanticEvidenceSha256 $imagePath).ToLowerInvariant() -cne $executableHash) {
@@ -857,8 +860,8 @@ try {
         return
     }
 
-    if ($ControlClickOnly) {
-        Invoke-SemanticControlClickFixture
+    if ($ControlClickOnly -or $ShiftClickOnly) {
+        Invoke-SemanticControlClickFixture -Shift:$ShiftClickOnly
         return
     }
 
