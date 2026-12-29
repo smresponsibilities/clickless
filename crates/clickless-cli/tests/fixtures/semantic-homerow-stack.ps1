@@ -2,7 +2,7 @@
 param(
     [switch]$SelfTest,
     [switch]$ScrollOnly,
-    [switch]$TutorAndBypass,
+    [switch]$DraftModes,
     [string]$Executable,
     [string]$Evidence,
     [string]$ExpectedSha,
@@ -11,7 +11,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-if ($ScrollOnly -and $TutorAndBypass) { throw 'Select one isolated evidence lane' }
+if ($ScrollOnly -and $DraftModes) { throw 'Select one isolated evidence lane' }
 $driver = 'nonce-tagged keybd_event in the isolated fixture executable (not a physical keyboard)'
 $scrollDriver = 'nonce-tagged synthetic keybd_event, not a physical keyboard'
 $required = [ordered]@{
@@ -70,6 +70,8 @@ $modernChecks = @{
         'no_actions_or_name_requests_in_tutor', 'returned_to_unarmed_unfocused_labels')
     bypass = @('configured_basename_matches_ignoring_case', 'near_match_basename_does_not_block',
         'allowed_f8_and_f9_after_restart')
+    'search-first' = @('one_editor_presentation_from_held_f8', 'one_return_from_held_f10',
+        'stale_f10_after_foreground_refused')
 }
 
 function Assert-ModernReceipt($Receipt, $Action, $Source, $Tree, $Head, $Hash, $Attempt) {
@@ -90,7 +92,21 @@ function Assert-ModernReceipt($Receipt, $Action, $Source, $Tree, $Head, $Hash, $
     if ($Receipt.checkout_sha -cne $Source -or $Receipt.checkout_tree -cne $Tree -or
         $Receipt.tested_pr_head -cne $Head -or $Receipt.fixture_image_sha256 -cne $Hash -or
         $Receipt.runner_attempt -cne $Attempt -or $Receipt.input_driver -cne 'nonce_tagged_os_synthetic_keybd_event') {
-        throw 'Stale or misattributed native bypass receipt'
+        throw "Stale or misattributed native $Action receipt"
+    }
+    if ($Action -ceq 'search-first') {
+        $f9 = @($Receipt.passed_through_f9)
+        $clicks = @($Receipt.click_messages)
+        $pointer = @($Receipt.pointer_delta)
+        foreach ($n in (@($Receipt.provider_name_reads) + $f9 + $clicks + $pointer)) {
+            if ($n -isnot [int] -and $n -isnot [long]) { throw 'Non-integer Search-first evidence' }
+        }
+        if ($Receipt.config -cne 'F8-search' -or $Receipt.provider_name_reads -ne 0 -or
+            ($f9 -join ',') -cne '1,1' -or ($clicks -join ',') -cne '0,0,0' -or
+            ($pointer -join ',') -cne '0,0') {
+            throw 'Search-first did not preserve native F9 or emitted unrequested effects'
+        }
+        return
     }
     $pairs = @($Receipt.bypass_key_messages)
     foreach ($n in (@($Receipt.schema, $Receipt.bypass_semantic_activations, $Receipt.pointer_delta, $Receipt.clicks) + $pairs)) {
@@ -197,15 +213,23 @@ if ($SelfTest) {
             $fields.fixture_image_sha256 = $hash
             $fields.runner_attempt = '1'
             $fields.input_driver = 'nonce_tagged_os_synthetic_keybd_event'
-            $fields.schema = 1
-            $fields.bypass_key_messages = @(1, 1, 1, 1)
-            $fields.bypass_semantic_activations = 0
-            $fields.pointer_delta = 0
-            $fields.clicks = 0
+            if ($action -ceq 'search-first') {
+                $fields.config = 'F8-search'
+                $fields.passed_through_f9 = @(1, 1)
+                $fields.provider_name_reads = 0
+                $fields.click_messages = @(0, 0, 0)
+                $fields.pointer_delta = @(0, 0)
+            } else {
+                $fields.schema = 1
+                $fields.bypass_key_messages = @(1, 1, 1, 1)
+                $fields.bypass_semantic_activations = 0
+                $fields.pointer_delta = 0
+                $fields.clicks = 0
+            }
         }
         [pscustomobject]$fields
     }
-    foreach ($action in 'tutor','bypass') {
+    foreach ($action in 'tutor','bypass','search-first') {
         Assert-ModernReceipt (Modern-Example $action) $action $source $tree $head $hash '1'
     }
     $badModern = @(
@@ -222,7 +246,21 @@ if ($SelfTest) {
         @('bypass', 'bypass_semantic_activations', 1),
         @('bypass', 'pointer_delta', 1),
         @('bypass', 'clicks', 1),
-        @('bypass', 'near_match_basename_does_not_block', $false)
+        @('bypass', 'near_match_basename_does_not_block', $false),
+        @('search-first', 'checkout_sha', ('f' * 40)),
+        @('search-first', 'tested_pr_head', ('f' * 40)),
+        @('search-first', 'fixture_image_sha256', ('f' * 64)),
+        @('search-first', 'runner_attempt', '2'),
+        @('search-first', 'input_driver', 'physical keyboard'),
+        @('search-first', 'config', 'F8'),
+        @('search-first', 'one_editor_presentation_from_held_f8', $false),
+        @('search-first', 'one_return_from_held_f10', $false),
+        @('search-first', 'stale_f10_after_foreground_refused', $null),
+        @('search-first', 'passed_through_f9', @(1,0)),
+        @('search-first', 'provider_name_reads', 1),
+        @('search-first', 'click_messages', @(0,1,0)),
+        @('search-first', 'pointer_delta', @(1,0)),
+        @('search-first', 'pointer_delta', @('0','0'))
     )
     foreach ($bad in $badModern) {
         $receipt = Modern-Example $bad[0]
@@ -232,7 +270,7 @@ if ($SelfTest) {
         catch { $rejected = $true }
         if (-not $rejected) { throw "Modern evidence mutation escaped: $($bad[0])/$($bad[1])" }
     }
-    Write-Output "Tutor/bypass receipts: 2 positive and $($badModern.Count) negative synthetic contracts; no native fixture ran."
+    Write-Output "Tutor/bypass/Search-first receipts: 3 positive and $($badModern.Count) negative synthetic contracts; no native fixture ran."
     $testRepo = Join-Path ([IO.Path]::GetTempPath()) ('homerow-ancestry-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $testRepo | Out-Null
     try {
@@ -294,6 +332,7 @@ $result = [ordered]@{
     keyboard_source = $driver; physical_keyboard = 'NOT RUN'
     drag_dispatch = 'NOT IMPLEMENTED'
     double = 'NOT RUN'; control = 'NOT RUN'; scroll = 'NOT RUN'; tutor = 'NOT RUN'; bypass = 'NOT RUN'
+    'search-first' = 'NOT RUN'
     failures = @()
 }
 $combined = Join-Path $run 'homerow-actions-result.json'
@@ -301,9 +340,9 @@ try {
     if ($env:GITHUB_EVENT_NAME -cne 'pull_request' -or $env:GITHUB_RUN_ID -cnotmatch '^[1-9][0-9]*$' -or
         $env:GITHUB_RUN_ATTEMPT -cnotmatch '^[1-9][0-9]*$') { throw 'Expected a uniquely identified hosted PR attempt' }
     $event = Get-Content -Raw -LiteralPath $env:GITHUB_EVENT_PATH | ConvertFrom-Json
-    $expectedRef = if ($TutorAndBypass) { 'proof/homerow-tutor-bypass' } else { 'proof/homerow-native' }
-    $expectedBaseRef = if ($TutorAndBypass) { 'proof/homerow-native' } else { 'main' }
-    $wrongPrNumber = if ($TutorAndBypass) { $event.pull_request.number -le 45 } else { $event.pull_request.number -ne 45 }
+    $expectedRef = if ($DraftModes) { 'proof/homerow-tutor-bypass' } else { 'proof/homerow-native' }
+    $expectedBaseRef = if ($DraftModes) { 'proof/homerow-native' } else { 'main' }
+    $wrongPrNumber = if ($DraftModes) { $event.pull_request.number -ne 46 } else { $event.pull_request.number -ne 45 }
     if ($env:GITHUB_REPOSITORY -cne 'smresponsibilities/clickless' -or $wrongPrNumber -or
         $event.pull_request.head.sha -cne $ExpectedPrHead -or $event.pull_request.base.sha -cne $ExpectedPrBase -or
         $event.pull_request.head.ref -cne $expectedRef -or $event.pull_request.base.ref -cne $expectedBaseRef -or
@@ -348,7 +387,7 @@ try {
 }
 $entry = Join-Path $PSScriptRoot 'semantic-interaction.ps1'
 
-$actions = if ($TutorAndBypass) { @('tutor','bypass') } elseif ($ScrollOnly) { @('scroll') } else { @('double','control') }
+$actions = if ($DraftModes) { @('tutor','bypass','search-first','control') } elseif ($ScrollOnly) { @('scroll') } else { @('double','control') }
 foreach ($action in $actions) {
     $folder = Join-Path $run $action
     try {
@@ -358,6 +397,9 @@ foreach ($action in $actions) {
         } elseif ($action -ceq 'bypass') {
             & $entry -Executable $binary -Evidence $folder -ActivationBypassOnly -ExpectedSha $ExpectedSha -ExpectedPrHead $ExpectedPrHead
             $path = Join-Path $folder 'activation-bypass-result.json'
+        } elseif ($action -ceq 'search-first') {
+            & $entry -Executable $binary -Evidence $folder -SearchFirstOnly -ExpectedSha $ExpectedSha -ExpectedPrHead $ExpectedPrHead
+            $path = Join-Path $folder 'search-first-result.json'
         } elseif ($action -ceq 'scroll') {
             & (Join-Path $PSScriptRoot 'semantic-scroll-chain.ps1') -Executable $binary -Evidence $folder -ShortcutsOnly -ExpectedSha $ExpectedSha
             $path = Join-Path $folder 'homerow-scroll-shortcuts-result.json'
@@ -370,7 +412,7 @@ foreach ($action in $actions) {
             $path = Join-Path $folder ($action + '-click-result.json')
         }
         $receipt = Get-Content -Raw -LiteralPath $path | ConvertFrom-Json
-        if ($TutorAndBypass) {
+        if ($modernChecks.ContainsKey($action)) {
             Assert-ModernReceipt $receipt $action $ExpectedSha $checkoutTree $ExpectedPrHead $hash $env:GITHUB_RUN_ATTEMPT
         } else {
             Assert-ExactHomerowReceipt $receipt $action $ExpectedSha $hash

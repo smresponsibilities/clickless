@@ -81,10 +81,10 @@ jobs:
           retention-days: 7
 
   native-tutor-bypass:
-    name: Isolated Windows Tutor and ignored apps
+    name: Isolated Windows Tutor, app bypass, Search-first and Control
     if: >-
       github.repository == 'smresponsibilities/clickless' &&
-      github.event.pull_request.number > 45 &&
+      github.event.pull_request.number == 46 &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.draft &&
       github.head_ref == 'proof/homerow-tutor-bypass' &&
@@ -117,7 +117,7 @@ jobs:
             throw 'Staged fixture bytes differ from the built image'
           }
           [IO.File]::AppendAllText($env:GITHUB_OUTPUT, "sha256=$sha`n", [Text.UTF8Encoding]::new($false))
-      - name: Run exact-image Tutor and ignored-app proof
+      - name: Run exact-image Tutor, bypass, Search-first and Control proof
         id: proof
         shell: powershell
         env:
@@ -125,7 +125,7 @@ jobs:
           EXPECTED_PR_HEAD: ${{ github.event.pull_request.head.sha }}
           EXPECTED_PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
-          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-homerow-stack.ps1" -TutorAndBypass -Executable "$env:RUNNER_TEMP\homerow-modern-fixture-bin\clickless.exe" -Evidence "$env:RUNNER_TEMP\homerow-modern-evidence" -ExpectedSha $env:GITHUB_SHA -ExpectedPrHead $env:EXPECTED_PR_HEAD -ExpectedPrBase $env:EXPECTED_PR_BASE
+          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-homerow-stack.ps1" -DraftModes -Executable "$env:RUNNER_TEMP\homerow-modern-fixture-bin\clickless.exe" -Evidence "$env:RUNNER_TEMP\homerow-modern-evidence" -ExpectedSha $env:GITHUB_SHA -ExpectedPrHead $env:EXPECTED_PR_HEAD -ExpectedPrBase $env:EXPECTED_PR_BASE
       - name: Retain proof and first failure without the fixture binary
         if: ${{ !cancelled() && (steps.proof.outcome == 'success' || steps.proof.outcome == 'failure') }}
         uses: actions/upload-artifact@v4

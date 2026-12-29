@@ -254,6 +254,34 @@ impl Controller {
         true
     }
 
+    /// Forget search filters, typed hint prefix, and any pending selection.
+    /// The already-verified name-free layout stays in the same live scope.
+    pub fn restore_ordinary_labels(&mut self, scope: Scope, now_ms: u64) -> Result<(), Failure> {
+        self.selected = None;
+        if !self.touch(scope, now_ms) {
+            return Err(Failure::Stale);
+        }
+        let active = self.active.as_mut().ok_or(Failure::Stale)?;
+        match HintSession::new_ergonomic(
+            active.snapshot.generation(),
+            active
+                .snapshot
+                .candidates()
+                .iter()
+                .map(|candidate| candidate.target)
+                .collect(),
+        ) {
+            Ok(session) => {
+                active.session = session;
+                Ok(())
+            }
+            Err(error) => {
+                self.cancel();
+                Err(Failure::InvalidSnapshot(error))
+            }
+        }
+    }
+
     pub fn snapshot(&self) -> Option<&DiscoverySnapshot> {
         self.active.as_ref().map(|a| &a.snapshot)
     }
@@ -495,6 +523,94 @@ mod tests {
             controller.selection().unwrap().generation,
             request.generation()
         );
+    }
+
+    #[test]
+    fn restoring_ordinary_labels_clears_filters_and_previously_selected_token() {
+        let mut controller = Controller::default();
+        let request = controller.begin(SCOPE, 0, 500, 100).unwrap();
+        let draft = snapshot(request, SCOPE);
+        let mut candidates = vec![CANDIDATE];
+        let mut other = CANDIDATE;
+        other.target.id = 2;
+        other.target.bounds.x += 40;
+        other.point.0 += 40;
+        candidates.push(other);
+        let layout = DiscoverySnapshot::new(
+            SCOPE.worker_epoch,
+            request.generation(),
+            SCOPE.window,
+            draft.coordinate_space(),
+            draft.monitors().to_vec(),
+            candidates,
+        )
+        .unwrap();
+        controller.accept(request, SCOPE, 1, layout).unwrap();
+        let all: Vec<_> = controller.visible().map(|hint| hint.target.id).collect();
+        assert_eq!(all.len(), 2);
+        assert!(controller.filter(&[other.target.id], SCOPE, 2));
+        assert_eq!(
+            controller
+                .visible()
+                .map(|hint| hint.target.id)
+                .collect::<Vec<_>>(),
+            [other.target.id],
+        );
+        assert_eq!(
+            controller.select_focused(CANDIDATE.target.id, SCOPE, 3),
+            Outcome::NoMatch,
+        );
+        controller.restore_ordinary_labels(SCOPE, 4).unwrap();
+        assert_eq!(
+            controller
+                .visible()
+                .map(|hint| hint.target.id)
+                .collect::<Vec<_>>(),
+            all,
+        );
+        assert!(controller.selection().is_none());
+        assert_eq!(
+            controller.snapshot().unwrap().generation(),
+            request.generation()
+        );
+        assert!(matches!(
+            controller.select_focused(CANDIDATE.target.id, SCOPE, 5),
+            Outcome::Selected { .. }
+        ));
+        assert!(controller.selection().is_some());
+        // A selected generation has already been consumed. Do not recreate
+        // it, even when the window is the same, or retain its one-shot token.
+        assert_eq!(
+            controller.restore_ordinary_labels(SCOPE, 6),
+            Err(Failure::Stale)
+        );
+        assert!(controller.selection().is_none());
+        assert_eq!(controller.visible().count(), 0);
+    }
+
+    #[test]
+    fn restoring_labels_cannot_revive_an_expired_or_replaced_foreground() {
+        let changed = Scope {
+            window: WindowIdentity {
+                revision: SCOPE.window.revision + 1,
+                ..SCOPE.window
+            },
+            ..SCOPE
+        };
+        for (scope, when) in [(changed, 2), (SCOPE, 101)] {
+            let mut controller = Controller::default();
+            let request = controller.begin(SCOPE, 0, 50, 100).unwrap();
+            controller
+                .accept(request, SCOPE, 1, snapshot(request, SCOPE))
+                .unwrap();
+            assert_eq!(
+                controller.restore_ordinary_labels(scope, when),
+                Err(Failure::Stale)
+            );
+            assert!(controller.snapshot().is_none());
+            assert!(controller.selection().is_none());
+            assert_eq!(controller.visible().count(), 0);
+        }
     }
 
     #[test]

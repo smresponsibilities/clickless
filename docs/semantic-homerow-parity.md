@@ -404,3 +404,38 @@ The staged-image direct-search fixture checks one modal
 presentation on held F3, zero output or provider-name reads, independent
 native overlay geometry, and return to unarmed labels. The tagged driver
 does not establish physical-keyboard proof.
+
+### Choose what F8 opens
+
+In standalone Windows Settings, choose **F8** for name-free labels first,
+or **F8 Search first** to open the empty name editor immediately. Save and
+restart Clickless as for other semantic shortcut changes. In TOML the new
+value is `semantic_hotkey = "F8-search"`. Off is still the default. Existing
+F8, F9 and the combined F8 Hints / F9 Search setting do not change. Opening
+Search does not read names or act on a control; Enter still submits an
+explicit query. In Search-first mode F9 belongs to the foreground app.
+
+### Return from name search to ordinary labels
+
+In the search editor, **F10 Labels** discards the draft (including undo and
+the Unicode composer) and returns to the name-free board in the current
+foreground window. From results, use **F7**, then **F10**. The revealed
+labels do not carry the old highlight, result filter, Follow, or click mode:
+a new selection is required, and the default action is Move. This switch
+does not ask for application text, use a cached search query, or extend
+the overall session. Escape still cancels, and F10 on the regular labels
+board retains its normal Focus binding.
+
+The Windows direct-search fixture checks the mode round trip using the
+staged fixture image, one activation, actual pointer/WinForms observations,
+and the provider-call count. It then reaches a previously filtered control
+only after a fresh Tab/Enter selection.
+
+The hosted-only native `semantic-interaction.ps1 -SearchFirstOnly` fixture
+uses the actual persisted config and a separately staged image. It checks
+one visible editor on held F8, one clean return on held F10, both F9 edges
+at the native app, and stale F10 after foreground loss. No provider names,
+pointer movement or button messages are allowed in this lane. The #46-only
+Windows job checks it beside Tutor, ignored-app bypass, and the established
+Left-Ctrl flow on one staged executable, under independent fixture sessions.
+Native execution of this updated candidate remains a separate gate.

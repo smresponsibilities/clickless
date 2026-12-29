@@ -200,7 +200,7 @@ pub mod win {
 
     const LAYOUT_TOKENS: [&str; 2] = ["dense", "simple"];
     const LAYOUT_LABELS: [&str; 2] = ["Dense", "Simple"];
-    const SEMANTIC_CHOICES: [(&str, &str); 4] =
+    const SEMANTIC_CHOICES: [(&str, &str); 5] =
         clickless_core::config::editor_controls::SEMANTIC_HOTKEY_OPTIONS;
 
     fn standalone_settings() -> bool {
@@ -2471,6 +2471,8 @@ pub mod win {
                     read_fields(window.hwnd).semantic_hotkey,
                     "F8-hints-F9-search"
                 );
+                set_combo(window.hwnd, ID_SEMANTIC_HOTKEY, "F8-search");
+                assert_eq!(read_fields(window.hwnd).semantic_hotkey, "F8-search");
                 set_combo(window.hwnd, ID_SEMANTIC_HOTKEY, "off");
                 assert_eq!(get_text(window.hwnd, ID_MOTION_LABEL), "General");
                 assert_eq!(get_text(window.hwnd, ID_APPEAR_LABEL), "Appearance");

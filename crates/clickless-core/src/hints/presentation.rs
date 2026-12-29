@@ -744,7 +744,7 @@ pub fn search_edit_frame(
             let preview = query_preview(&corrected);
             let mut frame = search_rows(
                 monitors,
-                "no matches / possible swap / esc",
+                "possible swap / f10 labels / esc",
                 Some((&preview, "tab edits draft / then enter")),
             )?;
             let row = frame.frame.cells[1].rect;
@@ -757,16 +757,16 @@ pub fn search_edit_frame(
         let help = format!("tab uses {corrected} / then enter");
         return search_rows(
             monitors,
-            "no matches / possible swap / esc",
+            "possible swap / f10 labels / esc",
             Some((&query_at_caret(draft), &help)),
         );
     }
     let title = if panel == SearchPanel::UnsupportedKey {
-        "no direct letter / f3 unicode / esc"
+        "no direct letter / f10 labels / esc"
     } else if panel == SearchPanel::NoMatches {
-        "no matches / esc"
+        "no matches / f10 labels / esc"
     } else {
-        "search / left right home end del / esc"
+        "search / f10 labels / esc"
     };
     let help = if draft.as_str().trim().is_empty() {
         "enter shows all / f4 undo f5 redo / f3 unicode"
@@ -815,7 +815,7 @@ pub fn unicode_entry_frame(
     search_rows(
         monitors,
         title,
-        Some((&text, "enter inserts / f3 returns / esc closes")),
+        Some((&text, "enter inserts / f3 edit / f10 labels / esc")),
     )
 }
 
@@ -891,6 +891,49 @@ mod tests {
         candidate.role = SemanticRole::Button;
         candidate.point_origin = PointOrigin::InferredCenter;
         assert!(label_tutor_frame(&[monitor], candidate).is_err());
+    }
+
+    #[test]
+    fn settled_search_routes_to_labels_without_painting_dispatchable_badges() {
+        let monitor = Rect::new(0, 0, 800, 320);
+        let mut draft = QueryDraft::default();
+        for letter in "wrold".chars() {
+            draft.insert(letter);
+        }
+        for panel in [
+            SearchPanel::Edit,
+            SearchPanel::UnsupportedKey,
+            SearchPanel::NoMatches,
+            SearchPanel::OfferSwap(1),
+        ] {
+            let frame = search_edit_frame(&[monitor], &draft, panel).unwrap();
+            assert!(frame.direct.is_empty());
+            assert!(
+                frame
+                    .frame()
+                    .cells
+                    .iter()
+                    .any(|cell| cell.label.contains("f10 labels"))
+            );
+        }
+        let pending = search_edit_frame(&[monitor], &draft, SearchPanel::Pending).unwrap();
+        assert!(pending.direct.is_empty());
+        assert!(
+            pending
+                .frame()
+                .cells
+                .iter()
+                .all(|cell| !cell.label.contains("f10 labels"))
+        );
+        let unicode = unicode_entry_frame(&[monitor], &UnicodeEntry::default()).unwrap();
+        assert!(unicode.direct.is_empty());
+        assert!(
+            unicode
+                .frame()
+                .cells
+                .iter()
+                .any(|cell| cell.label.contains("f10 labels"))
+        );
     }
 
     #[test]

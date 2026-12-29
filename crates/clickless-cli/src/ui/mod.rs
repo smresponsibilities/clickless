@@ -647,6 +647,7 @@ impl Settings {
                 .into_any_element(),
             Some(DraftValue::Choice(selected)) => div()
                 .flex()
+                .flex_wrap()
                 .gap_2()
                 .children(
                     choice_options(key)
@@ -658,9 +659,15 @@ impl Settings {
                                     (0, true) => "Semantic navigation: Off (selected)",
                                     (1, true) => "Semantic navigation: F8 (selected)",
                                     (2, true) => "Semantic navigation: F9 (selected)",
+                                    (3, true) => {
+                                        "Semantic navigation: F8 Hints / F9 Search (selected)"
+                                    }
+                                    (4, true) => "Semantic navigation: F8 Search first (selected)",
                                     (0, false) => "Semantic navigation: Off",
                                     (1, false) => "Semantic navigation: F8",
                                     (2, false) => "Semantic navigation: F9",
+                                    (3, false) => "Semantic navigation: F8 Hints / F9 Search",
+                                    (4, false) => "Semantic navigation: F8 Search first",
                                     _ => label,
                                 }
                             } else {

@@ -115,6 +115,7 @@ pub enum SemanticHotkey {
     F8,
     F9,
     F8HintsF9Search,
+    F8Search,
 }
 
 impl SemanticHotkey {
@@ -124,6 +125,7 @@ impl SemanticHotkey {
             "F8" => Ok(Some(Self::F8)),
             "F9" => Ok(Some(Self::F9)),
             "F8-hints-F9-search" => Ok(Some(Self::F8HintsF9Search)),
+            "F8-search" => Ok(Some(Self::F8Search)),
             _ => Err(ConfigError::InvalidSemanticHotkey),
         }
     }
@@ -133,6 +135,7 @@ impl SemanticHotkey {
             Self::F8 => "F8",
             Self::F9 => "F9",
             Self::F8HintsF9Search => "F8-hints-F9-search",
+            Self::F8Search => "F8-search",
         }
     }
 }
@@ -293,7 +296,7 @@ pub enum ConfigError {
     DuplicateBinding(String),
     #[error("Invalid theme value: {0}")]
     InvalidTheme(String),
-    #[error("Semantic hotkey must be off, F8, F9 or F8-hints-F9-search")]
+    #[error("Semantic hotkey must be off, F8, F9, F8-hints-F9-search or F8-search")]
     InvalidSemanticHotkey,
 }
 
@@ -1194,12 +1197,21 @@ esc = "initial"
             SemanticHotkey::F8,
             SemanticHotkey::F9,
             SemanticHotkey::F8HintsF9Search,
+            SemanticHotkey::F8Search,
         ] {
             let cfg = Config::parse(&format!("semantic_hotkey = \"{}\"", hotkey.name())).unwrap();
             assert_eq!(cfg.semantic_hotkey, Some(hotkey));
             assert_eq!(Config::parse(&cfg.to_toml()).unwrap(), cfg);
         }
-        for invalid in ["F12", "capslock", "a", "Ctrl+F8", ""] {
+        for invalid in [
+            "F12",
+            "capslock",
+            "a",
+            "Ctrl+F8",
+            "F9-search",
+            "f8-search",
+            "",
+        ] {
             assert_eq!(
                 Config::parse(&format!("semantic_hotkey = \"{invalid}\"")).unwrap_err(),
                 ConfigError::InvalidSemanticHotkey

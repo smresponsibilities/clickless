@@ -17,6 +17,12 @@ Native-open. The earlier two-target preview is already in the exact base, and it
 
 The native WinForms ignore case uses the fixture process's actual basename in different case, then swaps in two valid near-matches and restarts the same exact daemon image to verify normal F8 and F9 return. The Tutor case verifies protected/no-output presentation and a clean modal exit. Both native cases must still run on an authorized isolated Windows host; local tests, cross-compilation and PowerShell parsing do not satisfy that gate. No new CI or release action has been taken.
 
+## Windows Search-first default and return to labels
+
+Off and the existing activation values are unchanged. Standalone Settings can save F8 Search first (TOML `F8-search`) and apply it on restart; F9 remains available to the native app. Before this change the one-key F8 profile could only start with ordinary labels. Held F8 cannot activate twice; leaving Search with F10 discards draft and previous action state. Neither operation requests names, trusts expired scope or restores a selected token.
+
+The isolated `-SearchFirstOnly` fixture covers the persisted profile, held F8/F10, F9 passthrough and stale F10 after a real foreground change. Local CLI/config/lifecycle/receipt checks and Windows cross-checks are separate from this native fixture, which is not yet run. Keep the exact #46 head intact while this local stack is being prepared; no drag dispatch or new workflow was added.
+
 ## Ticket 028 follow-up: unreadable default profiles
 
 The normal startup path treated any false `Path::exists()` result as first run. A missing profile environment or dangling settings link therefore selected **unpaused** defaults. A broken parent-directory link also made the original `clicklessctl --check-config` exit 0. In a disposable Linux profile the rebuilt old CLI (0cfdcb2b) exited 0; the new CLI exited 1 on the identical link, preserving it.
