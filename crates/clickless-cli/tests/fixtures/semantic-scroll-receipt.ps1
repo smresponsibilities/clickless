@@ -39,6 +39,21 @@ public static class SemanticScrollReceipt {
 }
 '@
 
+# A judgment about half-pages uses one complete independent WPF snapshot.
+# Values are geometry [0..3], inner/outer/sibling DIP offsets [4..6], and viewport [7].
+function Assert-SemanticHalfPage([int[]]$from, [int[]]$to, [int]$direction) {
+    if ($from.Count -ne 8 -or $to.Count -ne 8 -or $direction -cnotin @(-1, 1)) {
+        throw 'Incomplete half-page measurement'
+    }
+    $delta = [long]$to[4] - [long]$from[4]
+    if ($from[7] -le 0 -or $to[7] -ne $from[7] -or
+        $to[5] -ne $from[5] -or $to[6] -ne $from[6] -or
+        $direction * $delta -le 0 -or [Math]::Abs(2 * $direction * $delta - $from[7]) -gt 3) {
+        throw ("Explicit half-page mismatch: direction={0}, before=[{1}], observed=[{2}]" -f
+            $direction, ($from -join ','), ($to -join ','))
+    }
+}
+
 function Test-SemanticScrollReceipt {
     $directory = Join-Path ([IO.Path]::GetTempPath()) ('clickless-scroll-receipt-' + [guid]::NewGuid().ToString('N'))
     [IO.Directory]::CreateDirectory($directory) | Out-Null
@@ -69,5 +84,23 @@ function Test-SemanticScrollReceipt {
         try { [void][SemanticScrollReceipt]::Read($path) } catch [IO.InvalidDataException] { $rejected = $true }
         if (-not $rejected) { throw 'Empty receipt was sampled' }
     } finally { [IO.Directory]::Delete($directory, $true) }
-    Write-Output 'WPF snapshot preflight passed (atomic replacement with open reader, absent/empty and access-denied controls)'
+    $first = @(10,20,250,170,16,0,0,150)
+    $second = @(10,20,250,170,91,0,0,150)
+    $third = @(10,20,272,170,166,0,0,150)
+    Assert-SemanticHalfPage $first $second 1
+    Assert-SemanticHalfPage $second $third 1
+    Assert-SemanticHalfPage $third $second -1
+    foreach ($bad in @(
+        @{ sample = $first; direction = 1 },
+        @{ sample = $second; direction = -1 },
+        @{ sample = @(10,20,250,170,91,1,0,150); direction = 1 },
+        @{ sample = @(10,20,250,170,90,0,0,160); direction = 1 },
+        @{ sample = @(10,20,250,170,89,0,0,150); direction = 1 }
+    )) {
+        $rejected = $false
+        try { Assert-SemanticHalfPage $first $bad.sample $bad.direction }
+        catch { if ($_.Exception.Message -notlike 'Explicit half-page mismatch:*') { throw }; $rejected = $true }
+        if (-not $rejected) { throw 'Invalid half-page measurement was accepted' }
+    }
+    Write-Output 'WPF snapshot and consecutive half-page receipt checks passed'
 }

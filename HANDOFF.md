@@ -182,3 +182,38 @@ binary SHA separately. The 20/20 validity, zero output and p95 gate is
 unchanged. Warmed local regression and cross-target checks are distinct from
 the still-open native Windows measurement; do not infer the historical
 cause from the API change alone.
+
+## #43: WPF half-page witness and native macOS prerequisites
+
+Held locally at the owner freeze. [52475312143](https://github.com/smresponsibilities/clickless/actions/runs/52475312143)
+tested merge checkout 0862cde against PR head 845f5ee. Discover passed
+20/20, 50 painted badges and no clicks, at 225.396 ms activation p95.
+The blocking RustSec check also passed. Neither gate was changed here.
+
+The [standalone WPF job](https://github.com/smresponsibilities/clickless/actions/runs/52475312143/job/162336776343)
+advanced its one-shot scroll and fresh focused badge to step 2, then rejected
+the measured half-page at the independent offset assertion. The lower-level
+provider test passed 16 → 91 → 16 and the same-binary combined journey
+passed 16 → 91 → 166. The standalone failure receipt did not retain the
+offsets or measured viewport, so it does not establish a stale percentage,
+wrong key, duplicate action, or rendering race. Runtime review found a
+consumed continuation anchor, a capped continuation budget, release-cleared
+key ownership and new live position reads for each half-page. None is being
+changed on an unproven diagnosis. The fixtures now retain offset/viewport
+measurements alongside the failure, prove a held Enter still gives one
+half-page across repaint, and exercise same-direction and reversed movement
+from new native snapshots at the changed region geometry. The no-output,
+no-other-region-motion and original half-page tolerance still apply.
+
+The [universal macOS job](https://github.com/smresponsibilities/clickless/actions/runs/52475312143/job/162340502238)
+found no native artifacts because the failed WPF gate skipped the whole
+matrix. Universal assembly now requires a successful matrix, both native
+slices, and the named ZIP with matching checksum and checkout/CPU proof for
+each architecture. Final certification still rejects skipped, cancelled
+or failed dependencies. Fix the independent WPF red before expecting a
+verified ARM64 and Intel pair; no missing artifact has been counted as a pass.
+
+Next native proof: run the unchanged acceptance itinerary on an interactive
+Windows desktop, establish the standalone WPF result and preserve its raw
+failure values if red; build and verify both native macOS inputs and the
+universal archive. No pushed candidate or new hosted run is claimed.

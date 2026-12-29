@@ -34,6 +34,7 @@ $script:starterOverlayObserved = $false
 $script:activationKeys = 0
 $script:keystrokes = 0
 $script:lastBlockedWitness = $null
+$script:halfPageWitness = $null
 $savedCursor = [SemanticOracle]::Cursor()
 $nonce = [uint32](Get-Random -Minimum 1000000 -Maximum 2000000000)
 $savedEnv = @{}
@@ -394,20 +395,36 @@ try {
     Wait-For 'D selected half-page down without dispatch' 1500 { (Paint-Count) -gt $paints }
     Assert-Offsets $first[4]
     if (-not (Inner-Focused)) { throw 'Direction changed a freshly verified scroll highlight' }
+    $script:halfPageWitness = @{ baseline = $before; first = $first; at_paint = $null; after_paint = $null }
     Send-Key 0x0d
     Wait-For 'explicit second effect and another fresh badge' 2000 {
         $now = @(Read-Numbers 'scroll-oracle' 8)
-        $now.Count -eq 8 -and $now[4] -gt $first[4] -and
+        if ($now.Count -eq 8 -and $now[4] -gt $first[4] -and
             (Has-Marker 'semantic fixture: new scroll labels presented step=2') -and
-            (Inner-Focused ($evidencePrefix + "-step2.png"))
+            (Inner-Focused ($evidencePrefix + "-step2.png"))) {
+            $script:halfPageWitness.at_paint = $now
+            return $true
+        }
+        return $false
     }
     $second = @(Read-Numbers 'scroll-oracle' 8)
-    if ([Math]::Abs(2 * ($second[4] - $first[4]) - $before[7]) -gt 3) {
-        throw 'Second explicit scroll did not move half the independent viewport'
+    $script:halfPageWitness.after_paint = $second
+    if ($first[7] -ne $before[7]) { throw 'Independent viewport changed before the second scroll' }
+    Assert-SemanticHalfPage $first $script:halfPageWitness.at_paint 1
+    Assert-SemanticHalfPage $first $second 1
+    if (($second -join ',') -cne ($script:halfPageWitness.at_paint -join ',')) {
+        throw 'Independent WPF snapshot changed after the second painted badge'
     }
     Assert-Offsets $second[4]
     if (-not (Inner-Focused)) { throw 'Second verified refresh lost the unchanged inner region' }
-    Send-Key 0x0d
+    if ($FromSearchFollow) {
+        Send-Key 0x0d
+    } else {
+        # One held Enter, four repeat key-downs, and one real release.
+        # Exactly one more half-page must land, even across repaint.
+        Assert-Foreground
+        [SemanticOracle]::RepeatKey($hwnd, 0x0d, $nonce)
+    }
     Wait-For 'third explicit effect, real geometry change and a newly painted board' 2000 {
         $now = @(Read-Numbers 'scroll-oracle' 8)
         $now.Count -eq 8 -and $now[4] -gt $second[4] -and $now[0] -eq $before[0] -and
@@ -417,6 +434,8 @@ try {
                 (Badge-Painted $before[0] $before[1] ($evidencePrefix + "-step3-changed-region.png")))
     }
     $changed = @(Read-Numbers 'scroll-oracle' 8)
+    $script:halfPageWitness.after_second_half_page = $changed
+    Assert-SemanticHalfPage $second $changed 1
     Assert-Offsets $changed[4]
     # If geometry changed before discovery the highlight must be dropped;
     # if it raced after paint, the independent live action guard must refuse.
@@ -494,6 +513,7 @@ try {
     @{
         stop_stage = $script:latestStage
         last_blocked_badge_witness = $script:lastBlockedWitness
+        half_page_witness = $script:halfPageWitness
         starter_overlay_observed = $script:starterOverlayObserved
         foreground_matches_fixture = ($hwnd -ne [IntPtr]::Zero -and [SemanticOracle]::GetForegroundWindow() -eq $hwnd)
     } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence "$evidencePrefix-failure.json")

@@ -71,6 +71,8 @@ jobs:
         run: python scripts/check_semantic_ci_gates.py --tier parity --self-test
       - name: Exercise the native Discover receipt contract
         run: python scripts/check_semantic_discover_benchmark.py --self-test
+      - name: Exercise the native macOS bundle contract
+        run: python scripts/check_native_macos_bundle.py self-test
 
   preflight-windows:
     name: Preflight / Windows fixture
@@ -459,6 +461,15 @@ jobs:
           mkdir -p "$RUNNER_TEMP/verify-zip"
           ditto -x -k "$zip_file" "$RUNNER_TEMP/verify-zip"
           codesign --verify --deep --strict "$RUNNER_TEMP/verify-zip/Clickless.app"
+          case "$RUNNER_ARCH" in
+            ARM64) binary_arch=arm64 ;;
+            X64) binary_arch=x86_64 ;;
+            *) echo "Unsupported native macOS architecture: $RUNNER_ARCH" >&2; exit 1 ;;
+          esac
+          for executable in Clickless clicklessctl clickless-settings; do
+            lipo "$RUNNER_TEMP/verify-zip/Clickless.app/Contents/MacOS/$executable" -verify_arch "$binary_arch"
+          done
+          python3 scripts/check_native_macos_bundle.py record target/release --arch "$RUNNER_ARCH" --source "$GITHUB_SHA"
           ruby -c "$GITHUB_WORKSPACE/Casks/clickless.rb"
           ruby -c "$GITHUB_WORKSPACE/Formula/clickless.rb"
           ruby -c "$GITHUB_WORKSPACE/packaging/homebrew-tap/Casks/clickless.rb"
@@ -838,6 +849,7 @@ jobs:
           path: |
             target/release/Clickless-macos.zip
             target/release/Clickless-macos.zip.sha256
+            target/release/native-proof.json
           if-no-files-found: error
 
       - name: Record matrix acceptance and blocked dependencies
@@ -861,7 +873,9 @@ jobs:
     concurrency:
       group: ${{ (github.repository == 'smresponsibilities/clickless' && github.event_name == 'pull_request' && github.event.pull_request.number == 43 && github.event.pull_request.draft == true && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'feat/semantic-word-navigation') && 'clickless-ci-draft-43-universal-mac' || format('ci-universal-mac-{0}', github.run_id) }}
       cancel-in-progress: false
-    if: ${{ !cancelled() }}
+    # A failed semantic preflight skips the matrix. Do not attempt to
+    # consume nonexistent artifacts or imply the macOS gate passed.
+    if: ${{ !cancelled() && needs.fmt.result == 'success' && needs.build-test.result == 'success' }}
     needs: [fmt, build-test]
     runs-on: macos-15-intel
     steps:
@@ -876,11 +890,7 @@ jobs:
           set -euo pipefail
           for arch in ARM64 X64; do
             folder="native/clickless-macos-native-$arch"
-            if [[ ! -f "$folder/Clickless-macos.zip" || ! -f "$folder/Clickless-macos.zip.sha256" ]]; then
-              printf '::error::Universal macOS prerequisite missing: verified native %s bundle/checksum artifact not available.\n' "$arch"
-              exit 1
-            fi
-            (cd "$folder" && shasum -a 256 -c Clickless-macos.zip.sha256)
+            python3 scripts/check_native_macos_bundle.py verify "$folder" --arch "$arch" --source "$GITHUB_SHA"
             ditto -x -k "$folder/Clickless-macos.zip" "$folder/extracted"
           done
           arm="native/clickless-macos-native-ARM64/extracted/Clickless.app"

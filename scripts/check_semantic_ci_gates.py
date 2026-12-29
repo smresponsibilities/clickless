@@ -185,6 +185,30 @@ def draft_job_queue_errors(source: str, jobs: dict[str, str]) -> list[str]:
     return errors
 
 
+
+def universal_mac_errors(matrix: str, universal: str) -> list[str]:
+    errors = []
+    header = universal.split("    steps:", 1)[0]
+    success = "!cancelled() && needs.fmt.result == 'success' && needs.build-test.result == 'success'"
+    if (f"    if: ${{{{ {success} }}}}" not in header
+            or "    needs: [fmt, build-test]" not in header):
+        errors.append("universal macOS must not run without a successful native matrix")
+    native_contract = (
+        "macos-latest", "macos-15-intel", "lipo", "-verify_arch",
+        "check_native_macos_bundle.py record", 'name: clickless-macos-native-${{ runner.arch }}',
+        "target/release/Clickless-macos.zip.sha256", "target/release/native-proof.json",
+    )
+    assemble_contract = (
+        "pattern: clickless-macos-native-*", "for arch in ARM64 X64", "ditto -x -k",
+        "check_native_macos_bundle.py verify", '"$GITHUB_SHA"', "lipo -create", "codesign --verify --deep --strict",
+    )
+    if any(needle not in matrix for needle in native_contract):
+        errors.append("native matrix must retain both architectures and actual archive checksum/provenance")
+    if any(needle not in universal for needle in assemble_contract):
+        errors.append("universal macOS must consume both exact-run native artifacts")
+    return errors
+
+
 def gate_errors(source: str, tier: str) -> list[str]:
     matches = list(re.finditer(r"(?m)^  ([a-z][\w-]+):\s*$", source))
     jobs = {
@@ -258,6 +282,7 @@ def gate_errors(source: str, tier: str) -> list[str]:
             or "throw 'Exact checkout Windows installer evidence is incomplete'" not in verifier[1]):
         errors.append("Windows installer receipts need independent exact-checkout verification before upload")
     if tier == "parity":
+        errors.extend(universal_mac_errors(matrix, jobs.get("universal-macos", "")))
         errors.extend(draft_job_queue_errors(source, jobs))
         errors.extend(production_diagnostic_errors(preflight))
         errors.extend(fixture_isolation_errors(preflight))
@@ -750,6 +775,16 @@ def main() -> None:
             if not gate_errors(source.replace(old, new, 1), args.tier):
                 raise ValueError(f"negative fixture failed to catch a weakened Discover gate: {old}")
         if args.tier == "parity":
+            for old, new, expected in (
+                (" && needs.build-test.result == 'success'", "", "successful native matrix"),
+                ("needs: [fmt, build-test]", "needs: [fmt]", "successful native matrix"),
+                ("target/release/native-proof.json", "target/release/unbound-proof.json", "retain both architectures"),
+                ("check_native_macos_bundle.py verify", "check_native_macos_bundle.py self-test",
+                 "consume both exact-run native artifacts"),
+            ):
+                mutant = source.replace(old, new, 1)
+                if mutant == source or not any(expected in err for err in gate_errors(mutant, args.tier)):
+                    raise ValueError(f"negative fixture failed to detect weakened Mac proof: {old}")
             removed = source.replace("      - name: Independent WPF nested-scroll native fixture",
                                      "      - name: Removed WPF gate", 1)
             if not gate_errors(removed, args.tier):
