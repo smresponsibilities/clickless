@@ -8,8 +8,10 @@ function Invoke-SemanticDiscoverColdReadiness {
     $daemonTrace = Join-Path $dir 'discover-daemon.v1'
     $providerTrace = Join-Path $dir 'discover-provider.v1'
     $proof = [ordered]@{
-        schema_version = 1
-        commit = $ExpectedSha
+        schema_version = 2
+        commit = $actualSha
+        checkout_tree = $discoverTree
+        pr_head = $discoverPrHead
         executable_sha256 = $executableHash
         fixture_controls = 1
         oracle_stage = 'verify-initial-foreground'
@@ -144,6 +146,7 @@ function Invoke-SemanticDiscoverBenchmark {
             $stage = 'fixture-ready'
             $visible = $null
             $move = $null
+            $overlayAfterMove = $null
             try {
                 Pump 800
                 Assert-Foreground
@@ -170,7 +173,17 @@ function Invoke-SemanticDiscoverBenchmark {
                 Assert-Foreground
                 Assert-Cursor $reported.X $reported.Y
                 Assert-NoFixtureMouseOutput
-                if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) { throw 'Benchmark overlay did not hide' }
+                if ([SemanticOracle]::VisibleOverlay($labelTitle, [uint32]$daemon.Id)) {
+                    # A fail-closed status uses the same window as the hints.
+                    # Preserve the strict no-overlay success gate for either frame.
+                    $overlayAfterMove = 'unclassified'
+                    try {
+                        $overlayAfterMove = if (Has-BenchmarkFrame) { 'original-badges' } else { 'non-benchmark-overlay' }
+                        Save-Fixture 'benchmark-50-failed-overlay.png'
+                    } catch { Write-Warning 'Cannot classify the failed overlay; primary oracle unchanged' }
+                    throw "Benchmark overlay did not hide ($overlayAfterMove)"
+                }
+                $overlayAfterMove = 'none'
                 $samples += [pscustomobject]@{
                     sample = $sample
                     activation_to_visible_ms = [Math]::Round($visible, 3)
@@ -193,6 +206,7 @@ function Invoke-SemanticDiscoverBenchmark {
                     oracle_stage = $stage
                     activation_to_visible_ms = if ($null -ne $visible) { [Math]::Round($visible, 3) } else { $null }
                     selection_to_move_ms = if ($null -ne $move) { [Math]::Round($move, 3) } else { $null }
+                    overlay_after_move = $overlayAfterMove
                     trace = $trace
                 }
             }
@@ -202,10 +216,12 @@ function Invoke-SemanticDiscoverBenchmark {
         Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
         $activationStats = Measure-Percentiles @($samples | ForEach-Object { $_.activation_to_visible_ms })
         $receipt = @{
-            schema_version = 1
+            schema_version = 2
             runner = $env:RUNNER_OS
             architecture = $env:RUNNER_ARCH
-            commit = $ExpectedSha
+            commit = $actualSha
+            checkout_tree = $discoverTree
+            pr_head = $discoverPrHead
             executable_sha256 = $executableHash
             fixture_controls = 50
             attempts_planned = 20

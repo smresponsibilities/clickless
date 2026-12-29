@@ -237,7 +237,9 @@ def gate_errors(source: str, tier: str) -> list[str]:
         "runs-on: windows-latest", "cargo build --release --locked", "Get-FileHash",
         "semantic-discover-bin", "steps.discover_fixture.outputs.sha256",
         "-DiscoverOnly -ExpectedSha", "check_semantic_discover_benchmark.py",
-        "--expected-binary $hash", "--cold-readiness", "windows-semantic-discover",
+        "'--expected-binary', $hash", "--cold-readiness", "windows-semantic-discover",
+        "'--expected-sha'", "'--expected-tree', $tree",
+        "github.event.pull_request.head.sha", "-ExpectedPrHead", "--expected-pr-head",
     )) or "continue-on-error:" in native_discover:
         errors.append("native Discover must build, launch and gate the exact optimized Windows fixture")
     if '--expected-source "$GITHUB_SHA"' not in certification:

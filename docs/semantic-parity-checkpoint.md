@@ -109,3 +109,16 @@ activation and selection timing separately, plus focused and clicked actions.
 The [a131f50 Windows semantic runtime](https://github.com/smresponsibilities/clickless/actions/runs/52347244865/job/161905784029) passed the repaired standalone WPF and WinForms Follow cases, the combined WPF case, Cyrillic correction, and saved-label relaunch. The [separate optimized cold timing job](https://github.com/smresponsibilities/clickless/actions/runs/52347244865/job/161905783995) did not reach the warm 50-control benchmark: one cold control reached the root-phase checkpoint in **0.921 ms**, but no traversal checkpoint or real badge arrived before the same 500 ms supervisor deadline. This bounds the fault to the root-resolution phase, not a proved individual hanging API or 50-control sample.
 
 Ordinary discovery now requests only protected-state and control type at the root. Structural roots skip five unneeded enabled/geometry/point/identity properties, without skipping the independent password boundary. If the root itself can be a hint, require its full same-scope evidence and reject role or protection drift before accepting a candidate. All child scans and scroll-root caches keep their existing complete evidence, and selection still revalidates the live target. No 500 ms budget, workload, cold rejection, hot timing threshold, provider-point validation, or receipt rule changes. The next optimized native run needs to prove both cold and warm acceptance again.
+
+### Next Windows witness: destination and closed hint frame
+
+The [e854d0c PR integration run](https://github.com/smresponsibilities/clickless/actions/runs/52377564755/job/162009802101)
+reached sample 8 before cursor readback was rejected. This was a failed
+journey, not an established warm timing overrun; seven complete samples do
+not establish a 20-sample p95. The patch requests a single native physical
+move and reads it in the same coordinate space. Wrong or unavailable
+readback still fails closed. If the hint window is visible after the move,
+the test keeps the failure while retaining the image and frame
+classification. The next run must check all 20 full samples (including all
+50 visible badges, exact movement, zero clicks and no leftover overlay) and
+report the PR commit and actual integration checkout separately.

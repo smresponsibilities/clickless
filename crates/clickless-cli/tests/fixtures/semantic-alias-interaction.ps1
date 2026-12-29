@@ -502,7 +502,7 @@ try {
         } catch { Write-Warning 'Owned alias evidence crop unavailable' }
     }
     if ($log -and (Test-Path -LiteralPath $log)) {
-        $pattern = '^semantic (fixture: (worker prepared|activation accepted|labels presented|[0-9]+ provider points of [0-9]+ candidates)|worker stage: ipc_kind=[0-9]+ ipc_us=[0-9]+ success=(true|false)|session cancelled: (Provider unavailable|Stale native selection|No active discovery generation|Foreground window changed; discarded scan.))$'
+        $pattern = '^semantic (fixture: (worker prepared|activation accepted|labels presented|[0-9]+ layout candidates, [0-9]+ cached provider points, [0-9]+ deferred points)|worker stage: ipc_kind=[0-9]+ ipc_us=[0-9]+ success=(true|false)|session cancelled: (Provider unavailable|Stale native selection|No active discovery generation|Foreground window changed; discarded scan.))$'
         @(Select-String -LiteralPath $log -Pattern $pattern | Select-Object -Last 80 | ForEach-Object Line) |
             Set-Content -LiteralPath (Join-Path $Evidence 'packaged-alias-bounded.log')
     }

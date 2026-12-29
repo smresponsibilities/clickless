@@ -309,13 +309,18 @@ jobs:
         shell: powershell
         env:
           DISCOVER_FIXTURE_SHA256: ${{ steps.discover_fixture.outputs.sha256 }}
+          DISCOVER_EVENT_PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           $binary = "$env:RUNNER_TEMP\semantic-discover-bin\clickless.exe"
           $hash = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($hash -cne $env:DISCOVER_FIXTURE_SHA256) { throw 'Wrong native Discover fixture binary' }
           $evidence = "$env:RUNNER_TEMP\semantic-discover-evidence"
-          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-interaction.ps1" -Executable $binary -Evidence $evidence -DiscoverOnly -ExpectedSha "$env:GITHUB_SHA"
-          python scripts/check_semantic_discover_benchmark.py "$evidence\benchmark-50-controls.json" --cold-readiness "$evidence\discover-cold-readiness.json" --expected-sha "$env:GITHUB_SHA" --expected-binary $hash
+          $tree = git --no-replace-objects rev-parse 'HEAD^{tree}'
+          if ($LASTEXITCODE -ne 0 -or $tree -cnotmatch '^[a-f0-9]{40}$') { throw 'Invalid Discover checkout tree' }
+          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-interaction.ps1" -Executable $binary -Evidence $evidence -DiscoverOnly -ExpectedSha "$env:GITHUB_SHA" -ExpectedPrHead "$env:DISCOVER_EVENT_PR_HEAD"
+          $provenance = @('--expected-sha', "$env:GITHUB_SHA", '--expected-tree', $tree, '--expected-binary', $hash)
+          if ($env:GITHUB_EVENT_NAME -ceq 'pull_request') { $provenance += @('--expected-pr-head', "$env:DISCOVER_EVENT_PR_HEAD") }
+          python scripts/check_semantic_discover_benchmark.py "$evidence\benchmark-50-controls.json" --cold-readiness "$evidence\discover-cold-readiness.json" @provenance
           if ($LASTEXITCODE -ne 0) { throw 'Native 50-control Discover gate failed' }
       - name: Retain complete or first-failure Discover evidence
         if: ${{ !cancelled() && steps.discover_fixture.outcome == 'success' }}

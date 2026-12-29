@@ -157,3 +157,28 @@ Native follow-up: run exact-head cold readiness and all 20 physical-pixel
 and selection latency; then check Hover→Click, Focus, Search and saved-label
 relaunch on the exact Windows build. Cross-checks alone do not close these
 gates. Mixed-DPI and new drag/modifier/double-click behavior were not widened.
+
+## #43: distinguish a rejected cursor read from a lingering badge
+
+The [first failure on the e854d0c PR test merge](https://github.com/smresponsibilities/clickless/actions/runs/52377564755/job/162009802101)
+was not a 500 ms overrun. The 50th badge had painted at 172.543 ms in sample
+8. The daemon rejected immediate cursor readback, the fixture later saw the
+exact point, and the no-overlay assertion failed. Only seven of 20 samples
+completed, all between 162.620 and 224.201 ms, with zero clicks. The job built
+merge checkout 23649df (tree 0deb0e17; only README differed from e854d0c's
+tree). The [native keyboard job](https://github.com/smresponsibilities/clickless/actions/runs/52377564755/job/162009801952)
+passed Search, Follow, nested WPF scrolling and the saved-label relaunch on
+that same integration checkout. This does not identify why the immediate
+reader disagreed and is not proof of a branch-head build or physical mixed DPI.
+
+Cursor output now uses a matched pair of Win32 physical-coordinate calls.
+One verified selection may issue one move; no missing, different, or late
+read becomes permission to move again or to click. Scope and the original
+deadline still apply after readback. The error stays visible but passive.
+The fixture distinguishes residual benchmark badges from another overlay on
+failure and retains a screenshot; both violate the no-overlay success gate.
+The receipt labels PR event head, actual integration checkout and tree, and
+binary SHA separately. The 20/20 validity, zero output and p95 gate is
+unchanged. Warmed local regression and cross-target checks are distinct from
+the still-open native Windows measurement; do not infer the historical
+cause from the API change alone.

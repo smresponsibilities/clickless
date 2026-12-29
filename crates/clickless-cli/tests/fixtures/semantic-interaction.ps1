@@ -6,7 +6,8 @@ param(
     [switch]$DiscoverOnly,
     [switch]$ClickFollowOnly,
     [switch]$DirectSearchOnly,
-    [string]$ExpectedSha
+    [string]$ExpectedSha,
+    [string]$ExpectedPrHead
 )
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true') { throw 'Interaction fixture requires an isolated GitHub Actions desktop' }
@@ -22,6 +23,31 @@ if ($MixedDpiOnly -or $DiscoverOnly -or $DirectSearchOnly) {
     if ($LASTEXITCODE -ne 0 -or $actualSha -cne $ExpectedSha) { throw 'Selected lane checkout does not match expected SHA' }
     $dirty = git -C $repo status --porcelain=v1 --untracked-files=no
     if ($LASTEXITCODE -ne 0 -or $dirty) { throw 'Selected lane requires an unchanged tracked checkout' }
+    if ($DiscoverOnly) {
+        $discoverTree = git --no-replace-objects -C $repo rev-parse 'HEAD^{tree}'
+        if ($LASTEXITCODE -ne 0 -or $discoverTree -cnotmatch '^[a-f0-9]{40}$') {
+            throw 'Cannot identify the native Discover checkout tree'
+        }
+        $discoverPrHead = $null
+        if ($env:GITHUB_EVENT_NAME -ceq 'pull_request') {
+            if ($ExpectedPrHead -cnotmatch '^[a-f0-9]{40}$') { throw 'Discover requires the event PR head' }
+            # Read the raw commit header; shallow checkout can omit the ancestors.
+            $commit = git --no-replace-objects -C $repo cat-file -p HEAD
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot read the Discover merge commit' }
+            $parents = @()
+            foreach ($line in $commit) {
+                if ($line -eq '') { break }
+                if ($line -cmatch '^parent ([a-f0-9]{40})$') { $parents += $Matches[1] }
+            }
+            if ($parents.Count -ne 2 -or $parents[1] -cne $ExpectedPrHead -or
+                $actualSha -ceq $ExpectedPrHead) {
+                throw 'Discover checkout is not a test merge of the event PR head'
+            }
+            $discoverPrHead = $parents[1]
+        } elseif ($ExpectedPrHead) {
+            throw 'Discover cannot attribute a non-PR checkout to a PR head'
+        }
+    }
 }
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 . (Join-Path $PSScriptRoot 'semantic-oracle-win32.ps1')

@@ -1241,6 +1241,12 @@ impl Runtime {
         if !lease.permits(self.watch.activation_stamp().ok(), Instant::now()) {
             return self.hide();
         }
+        #[cfg(feature = "test-fixture-target")]
+        if self.fixture_input.is_some() {
+            crate::gui_error::log_event(&format!(
+                "semantic fixture: non-interactive status presented ({status:?})"
+            ));
+        }
         self.capture.cancel();
         self.capture.cancelled = false;
         self.status_lease = Some(lease);
@@ -2535,9 +2541,16 @@ impl Runtime {
                 #[cfg(feature = "test-fixture-target")]
                 if self.fixture_input.is_some() {
                     crate::gui_error::log_event(&format!(
-                        "semantic fixture: {} provider points of {} candidates",
+                        "semantic fixture: {} layout candidates, {} cached provider points, {} deferred points",
                         candidates.len(),
-                        snapshot.candidates().len()
+                        candidates
+                            .iter()
+                            .filter(|c| c.point_origin == PointOrigin::ProviderPoint)
+                            .count(),
+                        candidates
+                            .iter()
+                            .filter(|c| c.point_origin == PointOrigin::NeedsProviderPoint)
+                            .count()
                     ));
                 }
                 if !boundary.permits(phase, Instant::now()) {
@@ -2781,6 +2794,9 @@ impl Runtime {
                 }
                 out.move_abs_physical(point.0, point.1)?;
                 self.watch.still_current(&session.local)?;
+                if !boundary.permits(phase, Instant::now()) {
+                    return Err("Semantic click preparation expired after the move".into());
+                }
                 session.click_positioned = true;
                 // Same original deadline; a second UIA check after hover.
                 session
@@ -2838,7 +2854,13 @@ impl Runtime {
                             return self.continue_after_click(clock);
                         }
                     }
-                    Action::Move => out.move_abs_physical(point.0, point.1)?,
+                    Action::Move => {
+                        out.move_abs_physical(point.0, point.1)?;
+                        self.watch.still_current(&session.local)?;
+                        if !boundary.permits(phase, Instant::now()) {
+                            return Err("Semantic move expired during native readback".into());
+                        }
+                    }
                     Action::Focus => return Err("Native focus needs an independent receipt".into()),
                 }
                 self.stop();
