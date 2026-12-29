@@ -36,18 +36,15 @@ On macOS, extract the app and open Clickless. The app is ad-hoc signed, not nota
 
 ## Package managers
 
-### Windows — WinGet (Microsoft community catalog)
-
-Clickless v0.1.3 was [approved and merged into Microsoft's WinGet manifest repository](https://github.com/microsoft/winget-pkgs/pull/502029) on December 28, 2026 (UTC). Catalog publication follows a separate indexing pipeline; if the search does not find it yet, retry after the catalog updates.
+### Windows — WinGet
 
 ```powershell
 winget source update
-winget search --id smresponsibilities.clickless --exact
-winget install --id smresponsibilities.clickless --exact --source winget
+winget search Clickless --source winget
+winget install --id smresponsibilities.Clickless --exact --source winget
 ```
 
-To remove it, run `winget uninstall --id smresponsibilities.clickless --exact`. WinGet uses the published package manifest and handles its declared dependencies. The [public-catalog acceptance workflow](.github/workflows/winget-catalog.yml) checks discovery, installation, CLI validation, and removal on Windows; it is separate from the existing local-manifest preflight and does not imply the catalog has already indexed the package.
-
+The [WinGet submission (#502029)](https://github.com/microsoft/winget-pkgs/pull/502029) has been approved. Catalog indexing may take time after approval; if the package is not yet discoverable, use the portable ZIP or Scoop installation below. Confirm the package identifier with `winget search` before installing.
 
 ### Windows — Scoop
 
@@ -89,7 +86,7 @@ sudo apt install ./clickless_0.1.3-1_amd64.deb
 clicklessctl --version
 ```
 
-The [public package acceptance run](https://github.com/smresponsibilities/clickless/actions/runs/48435716879) verified Scoop and both Homebrew installations, launches and removal. These are personal repositories, not official Scoop Extras or Homebrew core/cask catalog listings. WinGet submission [#502029](https://github.com/microsoft/winget-pkgs/pull/502029) is approved and merged; live catalog availability is verified separately by the public-catalog acceptance workflow.
+The [public package acceptance run](https://github.com/smresponsibilities/clickless/actions/runs/48435716879) verified Scoop and both Homebrew installations, launches and removal. These are personal repositories, not official Scoop Extras or Homebrew core/cask catalog listings. WinGet submission [#502029](https://github.com/microsoft/winget-pkgs/pull/502029) has been approved; availability in the public catalog depends on indexing.
 
 ## Quick start
 
