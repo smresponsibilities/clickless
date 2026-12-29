@@ -298,6 +298,34 @@ if ($SelfTest) {
     $testRepo = Join-Path ([IO.Path]::GetTempPath()) ('homerow-ancestry-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $testRepo | Out-Null
     try {
+        . (Join-Path $PSScriptRoot 'semantic-control-click.ps1')
+        # Exercise the real writer's finally without touching a Windows desktop.
+        # The same paths must be available to the combined reader after a failed fixture.
+        function Assert-ModifierFailureReceipt([bool]$Shift, [string]$Action, [string]$Other) {
+            $Evidence = (New-Item -ItemType Directory -Path (Join-Path $testRepo $Action)).FullName
+            $ExpectedSha = $source
+            $executableHash = $hash
+            function Assert-Foreground { throw 'intentional fixture precondition failure' }
+            try {
+                Invoke-SemanticControlClickFixture -Shift:$Shift
+                throw 'The modifier fixture swallowed its precondition failure'
+            } catch {
+                if ($_.Exception.Message -cne 'intentional fixture precondition failure') { throw }
+            }
+            $receipt = Get-Content -Raw -LiteralPath (Join-Path $Evidence "$Action-click-result.json") | ConvertFrom-Json
+            if ($receipt.stage -cne 'normal activation' -or $receipt.source_sha -cne $source -or
+                $receipt.fixture_sha256 -cne $hash -or
+                (Test-Path -LiteralPath (Join-Path $Evidence "$Other-click-result.json"))) {
+                throw "Missing or misattributed failed native $Action receipt"
+            }
+            $rejected = $false
+            try { Assert-ExactHomerowReceipt $receipt $Action $source $hash }
+            catch { $rejected = $true }
+            if (-not $rejected) { throw "Incomplete native $Action receipt passed" }
+        }
+        Assert-ModifierFailureReceipt $false 'control' 'shift'
+        Assert-ModifierFailureReceipt $true 'shift' 'control'
+        Write-Output 'Native modifier evidence routing: Ctrl and Shift writers tested; both partial receipts rejected.'
         git -C $testRepo init --quiet
         if ($LASTEXITCODE -ne 0) { throw 'Could not initialize isolated binding self-test' }
         $gitTree = git -C $testRepo write-tree

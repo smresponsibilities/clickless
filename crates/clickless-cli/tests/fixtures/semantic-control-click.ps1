@@ -1,4 +1,4 @@
-# Observe native MK_CONTROL from a real Win32 mouse message. The keyboard driver here is
+# Observe native MK_CONTROL or MK_SHIFT from a real Win32 mouse message. The keyboard driver here is
 # the test-only nonce-tagged keybd_event injector, not a physical keyboard.
 function Invoke-SemanticControlClickFixture {
     param([switch]$Shift)
@@ -200,6 +200,7 @@ function Invoke-SemanticControlClickFixture {
         $proof.no_stuck_inputs = $true
         $proof.stage = 'done'
     } finally {
-        $proof | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence 'control-click-result.json')
+        $fileName = if ($Shift) { 'shift-click-result.json' } else { 'control-click-result.json' }
+        $proof | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence $fileName)
     }
 }
