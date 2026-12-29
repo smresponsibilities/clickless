@@ -289,3 +289,82 @@ fn checks_editable_semantic_alias_file_without_starting_input_or_echoing_selecto
     assert!(String::from_utf8_lossy(&conflicting.stderr).contains("Usage:"));
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn refuses_mixed_alias_preview_without_reading_the_native_desktop() {
+    let bad = Command::new(ctl())
+        .args(["--preview-semantic-aliases", "--settings"])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad.stderr)
+            .contains("Usage: clicklessctl --preview-semantic-aliases")
+    );
+    assert!(bad.stdout.is_empty());
+}
+
+#[test]
+fn alias_check_reports_original_rule_ordinals_without_echoing_contents() {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "clickless-alias-locator-{}-{nonce}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("private-filename.toml");
+    let inputs = [
+        (
+            r#"version = 1
+[[labels]]
+scope = { app = "OtherApp", profile = "lab", build = "Build" }
+route = ["GoldenRoot", "DifferentAppControl"]
+role = "button"
+label = "a"
+[[labels]]
+scope = { app = "SecretApp", profile = "lab", build = "Build" }
+route = ["PrivateRoot", "CustomerIdentifier"]
+role = "button"
+label = "d"
+[[labels]]
+scope = { app = "SecretApp", profile = "lab", build = "Build" }
+route = ["PrivateRoot", "PrivateAction"]
+role = "button"
+label = "ds"
+"#,
+            "LabelConflict (rules 2 and 3)",
+        ),
+        (
+            "version = 1\n# PrivateRoot\nlabels = [ { route = [\"CustomerIdentifier\" } ]\n",
+            "BadFormat (line 3)",
+        ),
+    ];
+    for (draft, expected) in inputs {
+        std::fs::write(&path, draft).unwrap();
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_clicklessctl"))
+            .arg("--check-semantic-aliases")
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        let report = String::from_utf8(out.stderr).unwrap();
+        assert!(report.contains(expected), "{report}");
+        assert!(
+            ![
+                "private-filename",
+                "SecretApp",
+                "CustomerIdentifier",
+                "PrivateRoot"
+            ]
+            .iter()
+            .any(|secret| report.contains(secret)),
+            "{report}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), draft.as_bytes());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

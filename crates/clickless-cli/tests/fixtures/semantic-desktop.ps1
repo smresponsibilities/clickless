@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory=$true)][ValidateSet('native','native-scroll','edge','edge-virtual','edge-interaction')][string]$Mode,
-    [Parameter(Mandatory=$true)][string]$Directory
+    [Parameter(Mandatory=$true)][string]$Directory,
+    [switch]$ObserveScrollStarterAction
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition @'
@@ -46,6 +47,7 @@ function Publish-Window([IntPtr]$Window) {
     return $false
 }
 if ($Mode -eq 'native-scroll') {
+    . (Join-Path $PSScriptRoot 'semantic-scroll-receipt.ps1')
     Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
     $window = New-Object Windows.Window
     $window.Title = $token
@@ -68,7 +70,9 @@ if ($Mode -eq 'native-scroll') {
     $outerBody = New-Object Windows.Controls.StackPanel
     $inner = New-ScrollRegion 'Inner fixture' 240 150
     $inner.HorizontalAlignment = 'Left'
-    $inner.Margin = New-Object Windows.Thickness(12,20,0,0)
+    # Leave a full badge-height gap from the outer region in the
+    # independent pixel oracle even at the desktop's default DPI.
+    $inner.Margin = New-Object Windows.Thickness(12,65,0,0)
     $innerContent = New-Object Windows.Controls.StackPanel
     foreach ($i in 1..24) {
         $text = New-Object Windows.Controls.TextBlock
@@ -77,6 +81,13 @@ if ($Mode -eq 'native-scroll') {
         [void]$innerContent.Children.Add($text)
     }
     $inner.Content = $innerContent
+    # The third confirmed inner action changes this same region's geometry
+    # without changing the top-level HWND or the region's logical identity.
+    $inner.Add_ScrollChanged({
+        if ($inner.VerticalOffset -ge 120 -and $inner.Width -eq 240) {
+            $inner.Width = 262
+        }
+    })
     [void]$outerBody.Children.Add($inner)
     $spacer = New-Object Windows.Controls.Border
     $spacer.Height = 700
@@ -92,10 +103,41 @@ if ($Mode -eq 'native-scroll') {
     [Windows.Controls.Canvas]::SetTop($sibling, 30)
     [void]$layout.Children.Add($outer)
     [void]$layout.Children.Add($sibling)
+    # A non-scroll control allows the real runtime to enter its initial
+    # Move hints before F6. It has no effect on the nested-scroll oracle.
+    $starter = New-Object Windows.Controls.Button
+    $starter.Content = 'Scroll fixture starter'
+    $starter.Width = 160
+    $starter.Height = 28
+    $script:scrollStarterClicks = 0
+    $starter.Add_Click({ $script:scrollStarterClicks++ })
+    $script:scrollStarterDowns = 0
+    $script:scrollStarterUps = 0
+    $script:scrollStarterOtherButtons = 0
+    if ($ObserveScrollStarterAction) {
+        [Windows.Automation.AutomationProperties]::SetAutomationId($starter, 'ClicklessFixtureScrollStarter')
+        $starter.AddHandler([Windows.Input.Mouse]::PreviewMouseDownEvent,
+            [Windows.Input.MouseButtonEventHandler]{
+                param($sender, $eventArgs)
+                if ($eventArgs.ChangedButton -eq 'Left') { $script:scrollStarterDowns++ }
+                else { $script:scrollStarterOtherButtons++ }
+            }, $true)
+        $starter.AddHandler([Windows.Input.Mouse]::PreviewMouseUpEvent,
+            [Windows.Input.MouseButtonEventHandler]{
+                param($sender, $eventArgs)
+                if ($eventArgs.ChangedButton -eq 'Left') { $script:scrollStarterUps++ }
+                else { $script:scrollStarterOtherButtons++ }
+            }, $true)
+    }
+    [Windows.Controls.Canvas]::SetLeft($starter, 20)
+    [Windows.Controls.Canvas]::SetTop($starter, 335)
+    [void]$layout.Children.Add($starter)
     $timer = New-Object Windows.Threading.DispatcherTimer
     $timer.Interval = [TimeSpan]::FromMilliseconds(100)
     $end = [DateTime]::UtcNow.AddSeconds(45)
     $oraclePath = Join-Path $Directory 'scroll-oracle'
+    $starterOracle = Join-Path $Directory 'scroll-starter-oracle'
+    $starterActionOracle = Join-Path $Directory 'scroll-starter-action-oracle'
     $timer.Add_Tick({
         if ((Test-Path -LiteralPath $stop) -or [DateTime]::UtcNow -ge $end) {
             $timer.Stop()
@@ -114,8 +156,14 @@ if ($Mode -eq 'native-scroll') {
         $values = @([int]$a.X,[int]$a.Y,[int]$z.X,[int]$z.Y,
             [int]$inner.VerticalOffset,[int]$outer.VerticalOffset,[int]$sibling.VerticalOffset,
             [int]$inner.ViewportHeight)
-        [IO.File]::WriteAllText($oraclePath + '.tmp', ($values -join ' '))
-        Move-Item -LiteralPath ($oraclePath + '.tmp') -Destination $oraclePath -Force
+        [SemanticScrollReceipt]::Publish($oraclePath, ($values -join ' '))
+        $p = $starter.PointToScreen([Windows.Point]::new(0,0))
+        [SemanticScrollReceipt]::Publish($starterOracle, (@([int]$p.X, [int]$p.Y, $script:scrollStarterClicks) -join ' '))
+        if ($ObserveScrollStarterAction) {
+            [SemanticScrollReceipt]::Publish($starterActionOracle,
+                (@($script:scrollStarterDowns,$script:scrollStarterUps,$script:scrollStarterClicks,
+                   $script:scrollStarterOtherButtons) -join ' '))
+        }
     })
     $timer.Start()
     try { [void]$window.ShowDialog() } finally { $timer.Stop() }

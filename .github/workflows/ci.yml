@@ -11,11 +11,12 @@ on:
 # Forks, tags, protected branches and manual runs remain isolated.
 # Preserve active semantic certification runs; newer revisions queue instead.
 # Main and release pushes use run-id groups so each gate runs independently.
-# Preserve active parity certification as well: a superseded fmt runner
-# can remain in cancellation and indefinitely block later parity CI.
+# The exact owner draft #43 uses separate job queues below. Its new Windows
+# work must not sit behind another run's macOS jobs, and an active native job
+# must not lose its artifact when a new commit is pushed.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}-${{ (github.ref_type == 'tag' || github.ref_protected || (github.head_ref || github.ref_name) == 'main' || (github.head_ref || github.ref_name) == 'master' || startsWith(github.head_ref || github.ref_name, 'release') || (github.head_ref || github.ref_name) == 'feat/semantic-homerow-parity') && github.run_id || 'branch' }}
-  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' && github.ref_type != 'tag' && !github.ref_protected && (github.head_ref || github.ref_name) != 'main' && (github.head_ref || github.ref_name) != 'master' && !startsWith(github.head_ref || github.ref_name, 'release') && (github.head_ref || github.ref_name) != 'feat/semantic-element-hints' && (github.head_ref || github.ref_name) != 'feat/semantic-windows-mvp' && (github.head_ref || github.ref_name) != 'feat/semantic-homerow-parity' }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}-${{ (github.ref_type == 'tag' || github.ref_protected || (github.head_ref || github.ref_name) == 'main' || (github.head_ref || github.ref_name) == 'master' || startsWith(github.head_ref || github.ref_name, 'release') || (github.head_ref || github.ref_name) == 'feat/semantic-homerow-parity' || (github.repository == 'smresponsibilities/clickless' && github.event_name == 'pull_request' && github.event.pull_request.number == 43 && github.event.pull_request.draft == true && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'feat/semantic-word-navigation')) && github.run_id || 'branch' }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' && github.ref_type != 'tag' && !github.ref_protected && (github.head_ref || github.ref_name) != 'main' && (github.head_ref || github.ref_name) != 'master' && !startsWith(github.head_ref || github.ref_name, 'release') && (github.head_ref || github.ref_name) != 'feat/semantic-element-hints' && (github.head_ref || github.ref_name) != 'feat/semantic-windows-mvp' && (github.head_ref || github.ref_name) != 'feat/semantic-homerow-parity' && !(github.repository == 'smresponsibilities/clickless' && github.event_name == 'pull_request' && github.event.pull_request.number == 43 && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'feat/semantic-word-navigation') }}
 
 env:
   CARGO_BUILD_JOBS: 2
@@ -68,6 +69,10 @@ jobs:
         run: python scripts/test_retain_cargo_test.py
       - name: Check required semantic CI gates
         run: python scripts/check_semantic_ci_gates.py --tier parity --self-test
+      - name: Exercise the native Discover receipt contract
+        run: python scripts/check_semantic_discover_benchmark.py --self-test
+      - name: Exercise the native macOS bundle contract
+        run: python scripts/check_native_macos_bundle.py self-test
 
   preflight-windows:
     name: Preflight / Windows fixture
@@ -85,6 +90,9 @@ jobs:
   # Retain the independent Windows and Edge oracle, and separately test
   # the production worker without fixture-input authority.
   preflight-semantic:
+    concurrency:
+      group: ${{ (github.repository == 'smresponsibilities/clickless' && github.event_name == 'pull_request' && github.event.pull_request.number == 43 && github.event.pull_request.draft == true && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'feat/semantic-word-navigation') && 'clickless-ci-draft-43-native-win' || format('ci-native-{0}', github.run_id) }}
+      cancel-in-progress: false
     name: Preflight / Windows semantic runtime
     outputs:
       fixture_build_outcome: ${{ steps.semantic_fixture_build.outcome }}
@@ -94,16 +102,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - name: Check native CLI and test targets before linking
         id: semantic_cli_check
         run: cargo check -p clickless --no-default-features --features semantic-hints,test-fixture-target --all-targets --locked
       - name: Early Windows semantic compile gate
         id: semantic_platform_check
         run: cargo check -p clickless-platform --no-default-features --features semantic-hints,test-fixture-target --locked
+      - name: Lint native CLI and test targets before linking
+        run: cargo clippy -p clickless --no-default-features --features semantic-hints,test-fixture-target --all-targets --locked -- -D warnings
       - name: Run native semantic phase and settings lifecycle regressions
         shell: pwsh
         run: |
           cargo test -p clickless-platform --locked --no-default-features --features semantic-hints,test-fixture-target --lib semantic_runtime::tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p clickless-platform --locked --no-default-features --features semantic-hints,test-fixture-target --lib scroll_resume_native_tests -- --nocapture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p clickless-platform --locked --no-default-features --features semantic-hints --lib lifecycle::tests
 
@@ -114,12 +128,29 @@ jobs:
         run: |
           cargo build -p clickless --no-default-features --features semantic-hints,test-fixture-target --locked
           if ($LASTEXITCODE -ne 0) { throw 'Semantic fixture build failed' }
+          # A later production Cargo build uses a different feature set
+          # and can overwrite target/debug/clickless.exe in place.
+          $sourceDir = "$env:GITHUB_WORKSPACE\target\debug"
+          $dir = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\semantic-fixture-bin" -ErrorAction Stop
+          $hashes = @{}
+          # The ranked WinForms fixture also invokes its colocated CLI.
+          foreach ($name in @('clickless.exe','clicklessctl.exe')) {
+            $source = Join-Path $sourceDir $name
+            $fixture = Join-Path $dir.FullName $name
+            $hashes[$name] = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant()
+            Copy-Item -LiteralPath $source -Destination $fixture -ErrorAction Stop
+            if ((Get-FileHash -LiteralPath $fixture -Algorithm SHA256).Hash.ToLowerInvariant() -cne $hashes[$name]) {
+              throw 'Staged semantic fixture bytes do not match the fixture build'
+            }
+          }
+          $sha = $hashes['clickless.exe']
+          [IO.File]::AppendAllText($env:GITHUB_OUTPUT, "sha256=$sha`n", [Text.UTF8Encoding]::new($false))
 
       - name: Windows semantic hook interaction oracle
         if: ${{ !cancelled() && steps.semantic_fixture_build.outcome == 'success' }}
         shell: powershell
         run: |
-          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-interaction.ps1" -Executable "$env:GITHUB_WORKSPACE\target\debug\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence"
+          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-interaction.ps1" -Executable "$env:RUNNER_TEMP\semantic-fixture-bin\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence"
 
       - name: Native hung-provider containment and recovery
         if: ${{ !cancelled() && steps.semantic_fixture_build.outcome == 'success' }}
@@ -129,7 +160,21 @@ jobs:
         if: ${{ !cancelled() && steps.semantic_fixture_build.outcome == 'success' }}
         shell: powershell
         run: |
-          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-interaction.ps1" -Executable "$env:GITHUB_WORKSPACE\target\debug\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence" -ParityOnly
+          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-interaction.ps1" -Executable "$env:RUNNER_TEMP\semantic-fixture-bin\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence" -ParityOnly
+
+      - name: Independent direct Search and Hints activation fixture
+        if: ${{ !cancelled() && steps.semantic_fixture_build.outcome == 'success' }}
+        shell: powershell
+        env:
+          CLICKLESS_FIXTURE_SHA256: ${{ steps.semantic_fixture_build.outputs.sha256 }}
+        run: |
+          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-interaction.ps1" -Executable "$env:RUNNER_TEMP\semantic-fixture-bin\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence" -DirectSearchOnly -ExpectedSha (git rev-parse HEAD)
+
+      - name: Independent same-window click follow-through fixture
+        if: ${{ !cancelled() && steps.semantic_fixture_build.outcome == 'success' }}
+        shell: powershell
+        run: |
+          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-interaction.ps1" -Executable "$env:RUNNER_TEMP\semantic-fixture-bin\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence" -ClickFollowOnly
 
       - name: Independent WPF nested-scroll native fixture
         if: ${{ !cancelled() && steps.semantic_fixture_build.outcome == 'success' }}
@@ -137,15 +182,35 @@ jobs:
         run: |
           cargo test -p clickless --no-default-features --features semantic-hints,test-fixture-target --locked --test semantic_worker native_nested_scroll_changes_only_selected_region -- --exact --ignored --show-output
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          powershell.exe -NoProfile -STA -File "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-scroll-chain.ps1" -Executable "$env:RUNNER_TEMP\semantic-fixture-bin\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: One-activation WPF Search Follow scoped-scroll journey
+        if: ${{ !cancelled() && steps.semantic_fixture_build.outcome == 'success' }}
+        shell: powershell
+        env:
+          CLICKLESS_FIXTURE_SHA256: ${{ steps.semantic_fixture_build.outputs.sha256 }}
+        run: |
+          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-scroll-chain.ps1" -Executable "$env:RUNNER_TEMP\semantic-fixture-bin\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence" -FromSearchFollow -ExpectedSha (git rev-parse HEAD)
 
       - name: Edge semantic hook interaction oracle
         if: ${{ !cancelled() && steps.semantic_fixture_build.outcome == 'success' }}
         shell: powershell
         run: |
-          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-edge-interaction.ps1" -Executable "$env:GITHUB_WORKSPACE\target\debug\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence"
+          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-edge-interaction.ps1" -Executable "$env:RUNNER_TEMP\semantic-fixture-bin\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence"
 
+      # On the two owner drafts only, collect independent production
+      # evidence after a different fixture failed. The failed job/merge
+      # gate is unchanged; no artifact or release is published here.
       - name: Windows semantic build without fixture input
-        if: ${{ !cancelled() && steps.semantic_cli_check.outcome == 'success' && steps.semantic_platform_check.outcome == 'success' && (success() || (github.repository == 'smresponsibilities/clickless' && github.event_name == 'pull_request' && github.event.pull_request.number == 22 && github.event.pull_request.draft == true && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'feat/semantic-homerow-parity')) }}
+        if: >-
+          ${{ !cancelled() && steps.semantic_cli_check.outcome == 'success' &&
+              steps.semantic_platform_check.outcome == 'success' &&
+              (success() || (github.repository == 'smresponsibilities/clickless' &&
+              github.event_name == 'pull_request' && github.event.pull_request.draft == true &&
+              github.event.pull_request.head.repo.full_name == github.repository &&
+              ((github.event.pull_request.number == 22 && github.event.pull_request.head.ref == 'feat/semantic-homerow-parity') ||
+               (github.event.pull_request.number == 43 && github.event.pull_request.head.ref == 'feat/semantic-word-navigation')))) }}
         run: |
           cargo test -p clickless --no-default-features --features semantic-hints --locked --test semantic_worker packaged_gui_worker_authenticates_and_replies_twice
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -153,12 +218,56 @@ jobs:
         shell: pwsh
 
       - name: Stage and launch production semantic binaries
-        if: ${{ !cancelled() && steps.semantic_cli_check.outcome == 'success' && steps.semantic_platform_check.outcome == 'success' && (success() || (github.repository == 'smresponsibilities/clickless' && github.event_name == 'pull_request' && github.event.pull_request.number == 22 && github.event.pull_request.draft == true && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'feat/semantic-homerow-parity')) }}
+        if: >-
+          ${{ !cancelled() && steps.semantic_cli_check.outcome == 'success' &&
+              steps.semantic_platform_check.outcome == 'success' &&
+              (success() || (github.repository == 'smresponsibilities/clickless' &&
+              github.event_name == 'pull_request' && github.event.pull_request.draft == true &&
+              github.event.pull_request.head.repo.full_name == github.repository &&
+              ((github.event.pull_request.number == 22 && github.event.pull_request.head.ref == 'feat/semantic-homerow-parity') ||
+               (github.event.pull_request.number == 43 && github.event.pull_request.head.ref == 'feat/semantic-word-navigation')))) }}
         shell: powershell
         run: |
           cargo build -p clickless --no-default-features --features semantic-hints --bins --locked
           if ($LASTEXITCODE -ne 0) { throw 'Production semantic build failed' }
           & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-production-launch.ps1" -BinaryDirectory "$env:GITHUB_WORKSPACE\target\debug" -Evidence "$env:RUNNER_TEMP\semantic-evidence"
+
+      - name: Packaged Windows saved-label relaunch and edit
+        if: >-
+          ${{ !cancelled() && steps.semantic_fixture_build.outcome == 'success' &&
+              github.event_name == 'pull_request' &&
+              github.repository == 'smresponsibilities/clickless' &&
+              github.event.pull_request.number == 43 && github.event.pull_request.draft == true &&
+              github.event.pull_request.head.repo.full_name == github.repository &&
+              github.event.pull_request.head.ref == 'feat/semantic-word-navigation' }}
+        shell: powershell
+        env:
+          CLICKLESS_FIXTURE_SHA256: ${{ steps.semantic_fixture_build.outputs.sha256 }}
+        run: |
+          $binary = "$env:RUNNER_TEMP\semantic-fixture-bin\clickless.exe"
+          $sha256 = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($sha256 -cne $env:CLICKLESS_FIXTURE_SHA256) { throw 'Wrong native binary for packaged alias proof' }
+          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-alias-interaction.ps1" -Executable $binary -Evidence "$env:RUNNER_TEMP\semantic-evidence" -ExpectedSha "$env:GITHUB_SHA"
+
+      - name: Observe genuine Windows mixed-DPI topology
+        if: >-
+          ${{ !cancelled() && steps.semantic_fixture_build.outcome == 'success' &&
+              github.event_name == 'pull_request' &&
+              github.repository == 'smresponsibilities/clickless' &&
+              github.event.pull_request.number == 43 && github.event.pull_request.draft == true &&
+              github.event.pull_request.head.repo.full_name == github.repository &&
+              github.event.pull_request.head.ref == 'feat/semantic-word-navigation' }}
+        shell: powershell
+        env:
+          CLICKLESS_FIXTURE_SHA256: ${{ steps.semantic_fixture_build.outputs.sha256 }}
+        run: |
+          $binary = "$env:RUNNER_TEMP\semantic-fixture-bin\clickless.exe"
+          $sha256 = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($sha256 -cne $env:CLICKLESS_FIXTURE_SHA256) { throw 'Wrong native binary for mixed-DPI proof' }
+          $path = "$env:RUNNER_TEMP\semantic-evidence\mixed-dpi"
+          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-interaction.ps1" -Executable $binary -Evidence $path -MixedDpiOnly -ExpectedSha "$env:GITHUB_SHA"
+          python scripts/check_semantic_mixed_dpi.py "$path\mixed-dpi-result.json" --expected-sha "$env:GITHUB_SHA" --expected-binary $sha256 --allow-observed-prerequisite-absence
+          if ($LASTEXITCODE -ne 0) { throw 'Invalid native mixed-DPI receipt' }
 
       - name: Retain Windows semantic interaction evidence
         if: always()
@@ -168,7 +277,65 @@ jobs:
           path: ${{ runner.temp }}/semantic-evidence
           if-no-files-found: warn
 
+  preflight-discover:
+    name: Windows / native 50-control Discover timing
+    concurrency:
+      group: ${{ (github.repository == 'smresponsibilities/clickless' && github.event_name == 'pull_request' && github.event.pull_request.number == 43 && github.event.pull_request.draft == true && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'feat/semantic-word-navigation') && 'clickless-ci-draft-43-native-discover' || format('ci-discover-{0}', github.run_id) }}
+      cancel-in-progress: false
+    needs: [fmt, preflight-core, preflight-windows]
+    runs-on: windows-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build optimized Discover fixture
+        id: discover_fixture
+        shell: powershell
+        run: |
+          cargo build --release --locked -p clickless --bin clickless --no-default-features --features semantic-hints,test-fixture-target
+          if ($LASTEXITCODE -ne 0) { throw 'Optimized Discover fixture build failed' }
+          $source = "$env:GITHUB_WORKSPACE\target\release\clickless.exe"
+          $dir = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\semantic-discover-bin" -ErrorAction Stop
+          $binary = Join-Path $dir.FullName 'clickless.exe'
+          $hash = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant()
+          Copy-Item -LiteralPath $source -Destination $binary -ErrorAction Stop
+          if ((Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant() -cne $hash) {
+            throw 'Staged Discover fixture differs from the built binary'
+          }
+          [IO.File]::AppendAllText($env:GITHUB_OUTPUT, "sha256=$hash`n", [Text.UTF8Encoding]::new($false))
+      - name: Run native Discover and enforce the exact timing receipt
+        shell: powershell
+        env:
+          DISCOVER_FIXTURE_SHA256: ${{ steps.discover_fixture.outputs.sha256 }}
+          DISCOVER_EVENT_PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          $binary = "$env:RUNNER_TEMP\semantic-discover-bin\clickless.exe"
+          $hash = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -cne $env:DISCOVER_FIXTURE_SHA256) { throw 'Wrong native Discover fixture binary' }
+          $evidence = "$env:RUNNER_TEMP\semantic-discover-evidence"
+          $tree = git --no-replace-objects rev-parse 'HEAD^{tree}'
+          if ($LASTEXITCODE -ne 0 -or $tree -cnotmatch '^[a-f0-9]{40}$') { throw 'Invalid Discover checkout tree' }
+          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-interaction.ps1" -Executable $binary -Evidence $evidence -DiscoverOnly -ExpectedSha "$env:GITHUB_SHA" -ExpectedPrHead "$env:DISCOVER_EVENT_PR_HEAD"
+          $provenance = @('--expected-sha', "$env:GITHUB_SHA", '--expected-tree', $tree, '--expected-binary', $hash)
+          if ($env:GITHUB_EVENT_NAME -ceq 'pull_request') { $provenance += @('--expected-pr-head', "$env:DISCOVER_EVENT_PR_HEAD") }
+          python scripts/check_semantic_discover_benchmark.py "$evidence\benchmark-50-controls.json" --cold-readiness "$evidence\discover-cold-readiness.json" @provenance
+          if ($LASTEXITCODE -ne 0) { throw 'Native 50-control Discover gate failed' }
+      - name: Retain complete or first-failure Discover evidence
+        if: ${{ !cancelled() && steps.discover_fixture.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-semantic-discover
+          path: ${{ runner.temp }}/semantic-discover-evidence
+          if-no-files-found: error
+
   build-test:
+    concurrency:
+      group: ${{ (github.repository == 'smresponsibilities/clickless' && github.event_name == 'pull_request' && github.event.pull_request.number == 43 && github.event.pull_request.draft == true && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'feat/semantic-word-navigation') && format('clickless-ci-draft-43-platform-{0}', matrix.os) || format('ci-matrix-{0}-{1}', github.run_id, matrix.os) }}
+      cancel-in-progress: false
     # Only the known same-repository draft can gather package diagnostics after
     # a real native preflight failure. This does not alter final certification.
     needs: [fmt, preflight-core, preflight-windows, preflight-semantic]
@@ -185,7 +352,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-latest, macos-latest, macos-15-intel]
+        # Pin the native Arm64 image instead of following macos-latest.
+        os: [ubuntu-24.04, windows-latest, macos-15, macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -294,10 +462,99 @@ jobs:
           mkdir -p "$RUNNER_TEMP/verify-zip"
           ditto -x -k "$zip_file" "$RUNNER_TEMP/verify-zip"
           codesign --verify --deep --strict "$RUNNER_TEMP/verify-zip/Clickless.app"
+          case "$RUNNER_ARCH" in
+            ARM64) binary_arch=arm64 ;;
+            X64) binary_arch=x86_64 ;;
+            *) echo "Unsupported native macOS architecture: $RUNNER_ARCH" >&2; exit 1 ;;
+          esac
+          for executable in Clickless clicklessctl clickless-settings; do
+            lipo "$RUNNER_TEMP/verify-zip/Clickless.app/Contents/MacOS/$executable" -verify_arch "$binary_arch"
+          done
+          python3 scripts/check_native_macos_bundle.py record target/release --arch "$RUNNER_ARCH" --source "$GITHUB_SHA"
           ruby -c "$GITHUB_WORKSPACE/Casks/clickless.rb"
           ruby -c "$GITHUB_WORKSPACE/Formula/clickless.rb"
           ruby -c "$GITHUB_WORKSPACE/packaging/homebrew-tap/Casks/clickless.rb"
           ruby -c "$GITHUB_WORKSPACE/packaging/homebrew-tap/Formula/clickless.rb"
+      # Keep real installer evidence ahead of the slow all-feature debug fuzz
+      # and later release tests. All independent test steps still run.
+      - name: Build feature-enabled Windows release archive and test extracted binaries
+        id: semantic_archive
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.checkout.outcome == 'success' && steps.rust.outcome == 'success' && steps.windows_runtime.outcome == 'success' }}
+        timeout-minutes: 35
+        shell: powershell
+        run: |
+          cargo build --release --locked -p clickless --bins --features semantic-hints
+          if ($LASTEXITCODE -ne 0) { throw 'Semantic release candidate build failed' }
+          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-release-archive.ps1" -BinaryDirectory "$env:GITHUB_WORKSPACE\target\release" -Evidence "$env:RUNNER_TEMP\semantic-release-evidence"
+
+      - name: Verify WinUI and GPUI settings through independent UI Automation
+        id: semantic_ui
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.semantic_archive.outcome == 'success' }}
+        timeout-minutes: 8
+        shell: powershell
+        run: |
+          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-settings-hosts.ps1" -BinaryDirectory "$env:GITHUB_WORKSPACE\target\release" -Evidence "$env:RUNNER_TEMP\semantic-release-evidence"
+
+      - name: Audit release PE dependencies and verify archive checksum
+        id: semantic_pe_audit
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.semantic_archive.outcome == 'success' }}
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          python -m pip install pefile==2024.8.26
+          if ($LASTEXITCODE -ne 0) { throw 'PE audit dependency install failed' }
+          python scripts/test_audit_windows_package.py
+          if ($LASTEXITCODE -ne 0) { throw 'PE audit unit tests failed' }
+          $evidence = Join-Path $env:RUNNER_TEMP 'semantic-release-evidence'
+          $archive = Join-Path $evidence 'Clickless-windows-x64-semantic-candidate.zip'
+          python scripts/audit_windows_package.py $archive "$archive.sha256" --prerequisites-doc README.md --report "$evidence/windows-dependencies.json"
+          if ($LASTEXITCODE -ne 0) { throw 'Semantic release dependency audit failed' }
+
+      - name: Install and uninstall audited candidate via isolated Scoop
+        id: semantic_scoop
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.semantic_pe_audit.outcome == 'success' }}
+        timeout-minutes: 12
+        shell: pwsh
+        run: |
+          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-scoop-install.ps1" -Evidence "$env:RUNNER_TEMP\semantic-release-evidence"
+
+      - name: Install and uninstall audited candidate via local WinGet manifest
+        id: semantic_winget
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.semantic_pe_audit.outcome == 'success' }}
+        timeout-minutes: 12
+        shell: pwsh
+        run: |
+          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-winget-install.ps1" -Evidence "$env:RUNNER_TEMP\semantic-release-evidence"
+
+      - name: Retain WinGet failure diagnostics
+        id: winget_diagnostics
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.semantic_winget.outcome == 'failure' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-winget-acceptance-diagnostics
+          path: |
+            ${{ runner.temp }}/semantic-release-evidence/semantic-winget-result.json
+            ${{ runner.temp }}/semantic-release-evidence/winget-production-launch-*
+            ${{ runner.temp }}/semantic-release-evidence/winget-launch/installed-launch-progress.log
+          if-no-files-found: error
+
+      - name: Verify Windows installer receipts before artifact publication
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.semantic_archive.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          python scripts/check_semantic_ci_gates.py --verify-artifact "$env:RUNNER_TEMP/semantic-release-evidence" --expected-source "$env:GITHUB_SHA"
+          if ($LASTEXITCODE -ne 0) { throw 'Exact checkout Windows installer evidence is incomplete' }
+          Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY 'Windows semantic release ZIP and local Scoop/WinGet receipts verified for this checkout. This does not certify mixed DPI, public package distribution, or another platform.'
+
+      - name: Retain semantic release candidate and acceptance evidence
+        id: semantic_evidence
+        if: always() && runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-semantic-release-candidate
+          path: ${{ runner.temp }}/semantic-release-evidence
+          if-no-files-found: warn
+
       - name: Test
         id: test
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.rust.outcome == 'success' && (runner.os != 'Linux' || steps.linux_setup.outcome == 'success') }}
@@ -360,82 +617,10 @@ jobs:
         if: ${{ !cancelled() && runner.os != 'Windows' && steps.checkout.outcome == 'success' && steps.rust.outcome == 'success' && (runner.os != 'Linux' || steps.linux_setup.outcome == 'success') }}
         run: cargo test --locked --release --workspace -- bfs_covers_canonical_states seeded_fuzz_reports_every_failure
 
-      - name: Build feature-enabled Windows release archive and test extracted binaries
-        id: semantic_archive
-        if: ${{ !cancelled() && runner.os == 'Windows' && steps.checkout.outcome == 'success' && steps.rust.outcome == 'success' && steps.windows_runtime.outcome == 'success' }}
-        timeout-minutes: 35
-        shell: powershell
-        run: |
-          cargo build --release --locked -p clickless --bins --features semantic-hints
-          if ($LASTEXITCODE -ne 0) { throw 'Semantic release candidate build failed' }
-          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-release-archive.ps1" -BinaryDirectory "$env:GITHUB_WORKSPACE\target\release" -Evidence "$env:RUNNER_TEMP\semantic-release-evidence"
-
-      - name: Verify WinUI and GPUI settings through independent UI Automation
-        id: semantic_ui
-        if: ${{ !cancelled() && runner.os == 'Windows' && steps.semantic_archive.outcome == 'success' }}
-        timeout-minutes: 8
-        shell: powershell
-        run: |
-          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-settings-hosts.ps1" -BinaryDirectory "$env:GITHUB_WORKSPACE\target\release" -Evidence "$env:RUNNER_TEMP\semantic-release-evidence"
-
-      - name: Audit release PE dependencies and verify archive checksum
-        id: semantic_pe_audit
-        if: ${{ !cancelled() && runner.os == 'Windows' && steps.semantic_archive.outcome == 'success' }}
-        timeout-minutes: 5
-        shell: pwsh
-        run: |
-          python -m pip install pefile==2024.8.26
-          if ($LASTEXITCODE -ne 0) { throw 'PE audit dependency install failed' }
-          python scripts/test_audit_windows_package.py
-          if ($LASTEXITCODE -ne 0) { throw 'PE audit unit tests failed' }
-          $evidence = Join-Path $env:RUNNER_TEMP 'semantic-release-evidence'
-          $archive = Join-Path $evidence 'Clickless-windows-x64-semantic-candidate.zip'
-          python scripts/audit_windows_package.py $archive "$archive.sha256" --prerequisites-doc README.md --report "$evidence/windows-dependencies.json"
-          if ($LASTEXITCODE -ne 0) { throw 'Semantic release dependency audit failed' }
-
-      - name: Install and uninstall audited candidate via isolated Scoop
-        id: semantic_scoop
-        if: ${{ !cancelled() && runner.os == 'Windows' && steps.semantic_pe_audit.outcome == 'success' }}
-        timeout-minutes: 12
-        shell: pwsh
-        run: |
-          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-scoop-install.ps1" -Evidence "$env:RUNNER_TEMP\semantic-release-evidence"
-
-      - name: Install and uninstall audited candidate via local WinGet manifest
-        id: semantic_winget
-        if: ${{ !cancelled() && runner.os == 'Windows' && steps.semantic_pe_audit.outcome == 'success' }}
-        timeout-minutes: 12
-        shell: pwsh
-        run: |
-          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-winget-install.ps1" -Evidence "$env:RUNNER_TEMP\semantic-release-evidence"
-
-      - name: Retain WinGet failure diagnostics
-        id: winget_diagnostics
-        if: ${{ !cancelled() && runner.os == 'Windows' && steps.semantic_winget.outcome == 'failure' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-winget-acceptance-diagnostics
-          path: |
-            ${{ runner.temp }}/semantic-release-evidence/semantic-winget-result.json
-            ${{ runner.temp }}/semantic-release-evidence/winget-production-launch-*
-            ${{ runner.temp }}/semantic-release-evidence/winget-launch/installed-launch-progress.log
-          if-no-files-found: error
-
-      # Run the previously late WinGet/Scoop acceptance before the expensive
-      # canonical fuzz suite, without dropping that suite from Windows CI.
       - name: Slow canonical state and fuzz tests in release mode (Windows)
         id: fuzz_windows
         if: ${{ !cancelled() && runner.os == 'Windows' && steps.checkout.outcome == 'success' && steps.rust.outcome == 'success' }}
         run: cargo test --locked --release --workspace -- bfs_covers_canonical_states seeded_fuzz_reports_every_failure
-
-      - name: Retain semantic release candidate and acceptance evidence
-        id: semantic_evidence
-        if: always() && runner.os == 'Windows'
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-semantic-release-candidate
-          path: ${{ runner.temp }}/semantic-release-evidence
-          if-no-files-found: warn
 
       - name: Build and package Windows portable archive
         id: windows_package
@@ -665,6 +850,7 @@ jobs:
           path: |
             target/release/Clickless-macos.zip
             target/release/Clickless-macos.zip.sha256
+            target/release/native-proof.json
           if-no-files-found: error
 
       - name: Record matrix acceptance and blocked dependencies
@@ -685,7 +871,12 @@ jobs:
           if-no-files-found: error
 
   universal-macos:
-    if: ${{ !cancelled() }}
+    concurrency:
+      group: ${{ (github.repository == 'smresponsibilities/clickless' && github.event_name == 'pull_request' && github.event.pull_request.number == 43 && github.event.pull_request.draft == true && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'feat/semantic-word-navigation') && 'clickless-ci-draft-43-universal-mac' || format('ci-universal-mac-{0}', github.run_id) }}
+      cancel-in-progress: false
+    # A failed semantic preflight skips the matrix. Do not attempt to
+    # consume nonexistent artifacts or imply the macOS gate passed.
+    if: ${{ !cancelled() && needs.fmt.result == 'success' && needs.build-test.result == 'success' }}
     needs: [fmt, build-test]
     runs-on: macos-15-intel
     steps:
@@ -700,11 +891,7 @@ jobs:
           set -euo pipefail
           for arch in ARM64 X64; do
             folder="native/clickless-macos-native-$arch"
-            if [[ ! -f "$folder/Clickless-macos.zip" || ! -f "$folder/Clickless-macos.zip.sha256" ]]; then
-              printf '::error::Universal macOS prerequisite missing: verified native %s bundle/checksum artifact not available.\n' "$arch"
-              exit 1
-            fi
-            (cd "$folder" && shasum -a 256 -c Clickless-macos.zip.sha256)
+            python3 scripts/check_native_macos_bundle.py verify "$folder" --arch "$arch" --source "$GITHUB_SHA"
             ditto -x -k "$folder/Clickless-macos.zip" "$folder/extracted"
           done
           arm="native/clickless-macos-native-ARM64/extracted/Clickless.app"
@@ -752,7 +939,7 @@ jobs:
   certify-semantic-gates:
     name: Exact-head semantic CI and release acceptance
     if: always()
-    needs: [fmt, preflight-core, preflight-windows, preflight-semantic, build-test, universal-macos, security-audit]
+    needs: [fmt, preflight-core, preflight-windows, preflight-semantic, preflight-discover, build-test, universal-macos, security-audit]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -767,7 +954,7 @@ jobs:
           path: ${{ runner.temp }}/semantic-release
       - name: Verify semantic release ZIP and evidence
         if: ${{ !cancelled() && steps.acceptance_evidence.outcome == 'success' }}
-        run: python scripts/check_semantic_ci_gates.py --verify-artifact "${{ runner.temp }}/semantic-release"
+        run: python scripts/check_semantic_ci_gates.py --verify-artifact "${{ runner.temp }}/semantic-release" --expected-source "$GITHUB_SHA"
       - name: Enforce all required CI job conclusions
         if: ${{ !cancelled() }}
         env:

@@ -1848,7 +1848,11 @@ mod tests {
     #[test]
     fn semantic_choice_round_trips_and_rejects_invalid_index() {
         let base = fields_from_config(&Config::default());
-        for (index, token) in ["off", "F8", "F9"].into_iter().enumerate() {
+        for (index, &(_, token)) in
+            clickless_core::config::editor_controls::choice_options("semantic_hotkey")
+                .iter()
+                .enumerate()
+        {
             let mut values = BTreeMap::new();
             values.insert("semantic_hotkey", DraftValue::Choice(index));
             let fields = fields_with_draft(&base, &values).expect("semantic choice");
@@ -1859,7 +1863,12 @@ mod tests {
             assert_eq!(fields_from_config(applied).semantic_hotkey, token);
         }
         let mut invalid = BTreeMap::new();
-        invalid.insert("semantic_hotkey", DraftValue::Choice(3));
+        invalid.insert(
+            "semantic_hotkey",
+            DraftValue::Choice(
+                clickless_core::config::editor_controls::choice_options("semantic_hotkey").len(),
+            ),
+        );
         assert!(fields_with_draft(&base, &invalid).is_err());
     }
 

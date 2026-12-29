@@ -1,5 +1,7 @@
 #![cfg(all(windows, feature = "semantic-hints"))]
 
+use clickless_core::hints::wire::payload::SelectionSource;
+
 // Independent process-level test: the shipped GUI executable must enter
 // worker mode before tray/single-instance initialization.
 #[test]
@@ -197,7 +199,11 @@ fn discover_fixture(mode: &str) {
     let verify_started = Instant::now();
     assert_eq!(
         worker
-            .verify(token, verify_started + Duration::from_secs(5))
+            .verify(
+                token,
+                SelectionSource::Labels,
+                verify_started + Duration::from_secs(5)
+            )
             .unwrap(),
         token
     );
@@ -311,7 +317,11 @@ fn edge_virtual_controls_verify_and_unrelated_tie_is_rejected() {
         };
         assert_eq!(
             worker
-                .verify(token, Instant::now() + Duration::from_secs(5))
+                .verify(
+                    token,
+                    SelectionSource::Labels,
+                    Instant::now() + Duration::from_secs(5)
+                )
                 .unwrap(),
             token
         );
@@ -362,7 +372,7 @@ fn native_nested_scroll_changes_only_selected_region() {
     let until = Instant::now() + Duration::from_secs(5);
     let mut worker = Worker::spawn(executable, 1, until).expect("authenticated worker");
     worker.prepare(until).expect("prepared UIA worker");
-    let scroll = |worker: &mut Worker, generation, direction| {
+    let scroll = |worker: &mut Worker, generation, direction, geometry: &[i64; 8]| {
         let snapshot = worker
             .discover_scroll(generation, Instant::now() + Duration::from_secs(5))
             .expect("discover actual scroll regions");
@@ -373,10 +383,10 @@ fn native_nested_scroll_changes_only_selected_region() {
             .filter(|candidate| {
                 let bounds = candidate.target.bounds;
                 candidate.role == SemanticRole::Other
-                    && (bounds.x - before[0]).abs() <= 2
-                    && (bounds.y - before[1]).abs() <= 2
-                    && (bounds.x + bounds.width - before[2]).abs() <= 2
-                    && (bounds.y + bounds.height - before[3]).abs() <= 2
+                    && (bounds.x - geometry[0]).abs() <= 2
+                    && (bounds.y - geometry[1]).abs() <= 2
+                    && (bounds.x + bounds.width - geometry[2]).abs() <= 2
+                    && (bounds.y + bounds.height - geometry[3]).abs() <= 2
             })
             .collect();
         assert_eq!(regions.len(), 1, "inner region identity ambiguous");
@@ -393,9 +403,10 @@ fn native_nested_scroll_changes_only_selected_region() {
                 Instant::now() + Duration::from_millis(500),
             )
             .expect("one explicit native scroll");
-        assert_eq!(receipt, token);
+        assert_eq!(receipt.token, token);
+        assert_eq!(receipt.blocked, None);
     };
-    scroll(&mut worker, 1, ScrollDirection::Down);
+    scroll(&mut worker, 1, ScrollDirection::Down, &before);
     let until = Instant::now() + Duration::from_secs(2);
     let after = loop {
         if let Some(values) = read_oracle() {
@@ -412,40 +423,60 @@ fn native_nested_scroll_changes_only_selected_region() {
         &before[4..],
         &after[4..]
     );
-    let changed_offset = |previous| {
+    let changed = |previous: [i64; 8], geometry_must_widen: bool| {
         let until = Instant::now() + Duration::from_secs(2);
         loop {
             if let Some(values) = read_oracle() {
                 assert_eq!(&values[5..7], &before[5..7], "unselected region scrolled");
                 assert_eq!(values[7], before[7], "inner viewport changed");
-                if values[4] != previous {
-                    return values[4];
+                if values[4] != previous[4] && (!geometry_must_widen || values[2] > previous[2]) {
+                    return values;
                 }
             }
             assert!(
                 Instant::now() < until,
-                "half-page action did not change the selected region"
+                "half-page action did not update the selected region as expected: before={previous:?}"
             );
             std::thread::sleep(Duration::from_millis(50));
         }
     };
-    scroll(&mut worker, 2, ScrollDirection::HalfPageDown);
-    let down = changed_offset(after[4]);
+    let assert_half_page = |from: [i64; 8], to: [i64; 8], sign: i64| {
+        let signed_delta = sign * (to[4] - from[4]);
+        assert!(
+            signed_delta > 0 && (signed_delta * 2 - before[7]).abs() <= 3,
+            "wrong live half-page magnitude: direction={sign} before={from:?} after={to:?}"
+        );
+    };
+    scroll(&mut worker, 2, ScrollDirection::HalfPageDown, &after);
+    let down = changed(after, false);
+    assert_half_page(after, down, 1);
+    scroll(&mut worker, 3, ScrollDirection::HalfPageUp, &down);
+    let up = changed(down, false);
+    assert_half_page(down, up, -1);
     assert!(
-        ((down - after[4]) * 2 - before[7]).abs() <= 3,
-        "half-page down moved {} DIP, viewport {}",
-        down - after[4],
-        before[7]
+        (up[4] - after[4]).abs() <= 2,
+        "reverse did not undo the half-page"
     );
-    scroll(&mut worker, 3, ScrollDirection::HalfPageUp);
-    let up = changed_offset(down);
+
+    // The second down uses a fresh position, not the first action's old
+    // percentage. WPF widens this same region on crossing 120 DIP, so
+    // the reverse also needs a newly discovered, independently located hit.
+    scroll(&mut worker, 4, ScrollDirection::HalfPageDown, &up);
+    let first_down = changed(up, false);
+    assert_half_page(up, first_down, 1);
+    scroll(&mut worker, 5, ScrollDirection::HalfPageDown, &first_down);
+    let second_down = changed(first_down, true);
+    assert_half_page(first_down, second_down, 1);
+    scroll(&mut worker, 6, ScrollDirection::HalfPageUp, &second_down);
+    let reversed = changed(second_down, false);
+    assert_half_page(second_down, reversed, -1);
     assert!(
-        (up - after[4]).abs() <= 2,
-        "half-page up did not undo the displacement"
+        (reversed[4] - first_down[4]).abs() <= 2,
+        "reverse did not use the fresh position"
     );
     eprintln!(
-        "native half-page viewport={} small={} half_down={} half_up={}",
-        before[7], after[4], down, up
+        "native half-page viewport={} small={} down={} up={} consecutive=[{}, {}] reversed={}",
+        before[7], after[4], down[4], up[4], first_down[4], second_down[4], reversed[4]
     );
     worker
         .shutdown(Instant::now() + Duration::from_secs(2))

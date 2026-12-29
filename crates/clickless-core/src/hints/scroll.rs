@@ -14,6 +14,192 @@ pub enum ScrollDirection {
     HalfPageDown = 10,
 }
 
+/// Vim direction selection on an acknowledged, undirected scroll board.
+/// Callers own key down/up, reject modifiers except an owned Shift+G,
+/// and clear a pending prefix on cancellation, other keys or new boards.
+/// No direction here authorizes a scroll or chooses a region.
+#[derive(Default, Debug)]
+pub struct ScrollDirectionKeys {
+    first_g: bool,
+}
+
+impl ScrollDirectionKeys {
+    pub fn clear(&mut self) {
+        self.first_g = false;
+    }
+
+    pub fn press(&mut self, key: char) -> Option<ScrollDirection> {
+        use ScrollDirection::*;
+        let was_g = self.first_g;
+        self.first_g = key == 'g' && !was_g;
+        match key {
+            'h' => Some(Left),
+            'j' => Some(Down),
+            'k' => Some(Up),
+            'l' => Some(Right),
+            'u' => Some(HalfPageUp),
+            'd' => Some(HalfPageDown),
+            'g' if was_g => Some(Top),
+            'G' => Some(Bottom),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod keyboard_direction_tests {
+    use super::*;
+    #[test]
+    fn direction_chords_select_only_one_direction_and_never_reuse_a_stale_g() {
+        use ScrollDirection::*;
+        let mut keys = ScrollDirectionKeys::default();
+        for (k, dir) in [
+            ('h', Left),
+            ('j', Down),
+            ('k', Up),
+            ('l', Right),
+            ('u', HalfPageUp),
+            ('d', HalfPageDown),
+            ('G', Bottom),
+        ] {
+            assert_eq!(keys.press('g'), None);
+            assert_eq!(keys.press(k), Some(dir));
+        }
+        assert_eq!(keys.press('g'), None);
+        keys.clear();
+        assert_eq!(keys.press('g'), None);
+        assert_eq!(keys.press('x'), None);
+        assert_eq!(keys.press('g'), None);
+        assert_eq!(keys.press('g'), Some(Top));
+        assert_eq!(keys.press('g'), None);
+    }
+}
+
+/// A verified pre-dispatch no-op. Uncertainty and malformed provider
+/// responses are never in this category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ScrollBlock {
+    AxisUnavailable = 1,
+    ReachedEdge = 2,
+}
+
+impl ScrollBlock {
+    pub(crate) fn decode(value: u8) -> Option<Self> {
+        match value {
+            1 => Some(Self::AxisUnavailable),
+            2 => Some(Self::ReachedEdge),
+            _ => None,
+        }
+    }
+
+    pub fn caption(self) -> &'static str {
+        match self {
+            Self::AxisUnavailable => "axis unavailable",
+            Self::ReachedEdge => "region edge",
+        }
+    }
+}
+
+/// A correlated successful operation or a proved pre-dispatch no-op.
+/// Native errors and uncertain effects are represented outside this type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScrollReceipt {
+    pub token: super::snapshot::SelectionToken,
+    pub blocked: Option<ScrollBlock>,
+}
+
+/// A proposed visual continuation, not a selection or action token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScrollResume {
+    pub previous_generation: u64,
+    pub target_id: u64,
+}
+
+impl ScrollResume {
+    pub fn candidate(
+        self,
+        snapshot: &super::snapshot::DiscoverySnapshot,
+    ) -> Option<&super::snapshot::Candidate> {
+        use super::snapshot::{PointOrigin, SemanticRole};
+        if self.previous_generation == 0
+            || self.previous_generation.checked_add(1) != Some(snapshot.generation())
+            || self.target_id == 0
+            || snapshot.truncated()
+        {
+            return None;
+        }
+        snapshot.candidates().iter().find(|row| {
+            row.target.id == self.target_id
+                && row.role == SemanticRole::Other
+                && row.point_origin == PointOrigin::InferredCenter
+                && !row.is_password
+        })
+    }
+}
+
+/// Time reserved inside the existing supervisor deadline for the optional,
+/// non-mutating native continuation checks. Integer ticks are shared across
+/// Windows processes; the worker never grants a fresh 500 ms on receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScrollResumeBudget(u64);
+
+impl ScrollResumeBudget {
+    pub const DISCOVERY_MS: u64 = 500;
+    // UIAutomationCore has been observed to reject timeouts below 50 ms.
+    // The worker also verifies what the OS actually accepted before probing.
+    pub const RPC_TIMEOUT_MS: u32 = 50;
+    const PER_CHECK_MS: u64 = 2 * Self::RPC_TIMEOUT_MS as u64;
+    const PRESENT_MS: u64 = 50;
+
+    pub fn from_deadline(now: u64, deadline: u64) -> Option<Self> {
+        (deadline > now && deadline - now <= Self::DISCOVERY_MS).then_some(Self(deadline))
+    }
+
+    pub fn has_room(self, now: u64, pending_checks: u8) -> bool {
+        pending_checks <= 2
+            && self.0.saturating_sub(now)
+                > Self::PRESENT_MS + Self::PER_CHECK_MS * u64::from(pending_checks)
+    }
+}
+
+pub struct ScrollDiscovery {
+    pub snapshot: super::snapshot::DiscoverySnapshot,
+    pub resume: Option<ScrollResume>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScrollResumeAnchor {
+    pub worker_epoch: u64,
+    pub generation: u64,
+    pub window: super::snapshot::WindowIdentity,
+    pub region: crate::grid::Rect,
+}
+
+impl ScrollResumeAnchor {
+    pub fn from_token(token: super::snapshot::SelectionToken) -> Self {
+        Self {
+            worker_epoch: token.worker_epoch,
+            generation: token.generation,
+            window: token.window,
+            region: token.candidate.target.bounds,
+        }
+    }
+
+    pub fn accepts(
+        self,
+        snapshot: &super::snapshot::DiscoverySnapshot,
+        resume: ScrollResume,
+    ) -> bool {
+        self.worker_epoch == snapshot.worker_epoch()
+            && self.window == snapshot.window()
+            && self.generation == resume.previous_generation
+            && resume
+                .candidate(snapshot)
+                .is_some_and(|candidate| candidate.target.bounds == self.region)
+    }
+}
+
 impl ScrollDirection {
     pub fn decode(value: u8) -> Option<Self> {
         match value {
@@ -77,19 +263,46 @@ impl ScrollDirection {
         }
     }
 
+    pub fn name(self) -> &'static str {
+        self.captions().0
+    }
+
     pub fn status(self) -> &'static str {
-        match self {
-            Self::Up => "scroll up / label / esc",
-            Self::Down => "scroll down / label / esc",
-            Self::Left => "scroll left / label / esc",
-            Self::Right => "scroll right / label / esc",
-            Self::PageUp => "page up / label / esc",
-            Self::PageDown => "page down / label / esc",
-            Self::Top => "top / label / esc",
-            Self::Bottom => "bottom / label / esc",
-            Self::HalfPageUp => "half page up / label / esc",
-            Self::HalfPageDown => "half page down / label / esc",
+        self.captions().1
+    }
+
+    fn captions(self) -> (&'static str, &'static str) {
+        macro_rules! caption {
+            ($label:literal) => {
+                ($label, concat!($label, " / label / esc"))
+            };
         }
+        match self {
+            Self::Up => caption!("scroll up"),
+            Self::Down => caption!("scroll down"),
+            Self::Left => caption!("scroll left"),
+            Self::Right => caption!("scroll right"),
+            Self::PageUp => caption!("page up"),
+            Self::PageDown => caption!("page down"),
+            Self::Top => caption!("top"),
+            Self::Bottom => caption!("bottom"),
+            Self::HalfPageUp => caption!("half page up"),
+            Self::HalfPageDown => caption!("half page down"),
+        }
+    }
+
+    pub fn availability(
+        self,
+        scrollable: bool,
+        position: f64,
+    ) -> Result<Option<ScrollBlock>, &'static str> {
+        if !scrollable && position == -1.0 {
+            return Ok(Some(ScrollBlock::AxisUnavailable));
+        }
+        if !scrollable || !(0.0..=100.0).contains(&position) {
+            return Err("Scroll axis exhausted or unavailable");
+        }
+        Ok((!self.can_scroll(true, position)).then_some(ScrollBlock::ReachedEdge))
     }
 
     /// Unknown, unsupported, and exhausted axes never authorize scrolling.
@@ -145,6 +358,151 @@ mod tests {
         }
         for invalid in [-1.0, 101.0, f64::INFINITY, f64::NAN] {
             assert_eq!(HalfPageDown.half_page_destination(invalid, 30.0), None);
+        }
+    }
+
+    #[test]
+    fn scroll_continuation_budgets_optional_probes_against_the_original_deadline() {
+        assert!(ScrollResumeBudget::from_deadline(1_000, 1_501).is_none());
+        assert!(ScrollResumeBudget::from_deadline(1_000, 1_000).is_none());
+        assert!(ScrollResumeBudget::from_deadline(1_000, 999).is_none());
+        let budget = ScrollResumeBudget::from_deadline(1_000, 1_500).unwrap();
+        // Exact WPF receipt: the ordinary refresh took 151.911 ms, so
+        // the former "before 100 ms from start" gate discarded the offer.
+        assert!(budget.has_room(1_152, 2));
+        assert!(!budget.has_room(1_152, 3));
+        assert!(budget.has_room(1_157, 2)); // Latest failed native scan: 157.289 ms.
+        assert!(budget.has_room(1_249, 2));
+        assert!(!budget.has_room(1_250, 2));
+        assert!(budget.has_room(1_349, 1));
+        assert!(!budget.has_room(1_350, 1));
+        assert!(budget.has_room(1_449, 0));
+        assert!(!budget.has_room(1_450, 0));
+        assert!(!budget.has_room(1_501, 0));
+    }
+
+    #[test]
+    fn scroll_continuation_needs_new_scope_correlated_candidate_and_exact_geometry() {
+        use crate::grid::Rect;
+        use crate::hints::{
+            Target,
+            snapshot::{
+                Candidate, CoordinateSpace, DiscoverySnapshot, Monitor, PointOrigin, SemanticRole,
+                WindowIdentity,
+            },
+        };
+        let rect = Rect::new(8, 30, 40, 40);
+        let window = WindowIdentity {
+            token: 1,
+            process_id: 4,
+            process_creation: 2,
+            revision: 3,
+        };
+        let anchor = ScrollResumeAnchor {
+            worker_epoch: 7,
+            generation: 9,
+            window,
+            region: rect,
+        };
+        let offer = ScrollResume {
+            previous_generation: 9,
+            target_id: 99,
+        };
+        let snapshot =
+            |epoch, generation, window, bounds: Rect, role, point_origin, candidate_id| {
+                DiscoverySnapshot::new(
+                    epoch,
+                    generation,
+                    window,
+                    CoordinateSpace::WindowsPhysicalPixels,
+                    vec![Monitor {
+                        bounds: Rect::new(0, 0, 180, 160),
+                        scale_percent: 100,
+                    }],
+                    vec![Candidate {
+                        target: Target {
+                            id: candidate_id,
+                            bounds,
+                        },
+                        point: (bounds.x + 2, bounds.y + 2),
+                        point_origin,
+                        role,
+                        is_password: false,
+                    }],
+                )
+                .unwrap()
+            };
+        let scroller = |epoch, generation, window, bounds, candidate_id| {
+            snapshot(
+                epoch,
+                generation,
+                window,
+                bounds,
+                SemanticRole::Other,
+                PointOrigin::InferredCenter,
+                candidate_id,
+            )
+        };
+        let fresh = scroller(7, 10, window, rect, 99);
+        assert!(anchor.accepts(&fresh, offer));
+        assert!(!anchor.accepts(
+            &fresh,
+            ScrollResume {
+                previous_generation: 8,
+                ..offer
+            }
+        ));
+        assert!(!anchor.accepts(
+            &scroller(7, 10, window, rect, 99).with_truncated(true),
+            offer
+        ));
+        assert!(!anchor.accepts(&scroller(7, 9, window, rect, 99), offer));
+        assert!(!anchor.accepts(&scroller(7, 11, window, rect, 99), offer));
+        assert!(!anchor.accepts(&scroller(8, 10, window, rect, 99), offer));
+        assert!(!anchor.accepts(
+            &scroller(
+                7,
+                10,
+                WindowIdentity {
+                    revision: 4,
+                    ..window
+                },
+                rect,
+                99
+            ),
+            offer
+        ));
+        assert!(!anchor.accepts(
+            &scroller(7, 10, window, Rect::new(9, 30, 40, 40), 99),
+            offer
+        ));
+        assert!(!anchor.accepts(&scroller(7, 10, window, rect, 3), offer));
+        let non_scroll = snapshot(
+            7,
+            10,
+            window,
+            rect,
+            SemanticRole::Button,
+            PointOrigin::ProviderPoint,
+            99,
+        );
+        assert!(!anchor.accepts(&non_scroll, offer));
+    }
+
+    #[test]
+    fn scroll_recovery_accepts_only_exact_native_noop_evidence() {
+        use ScrollBlock::*;
+        use ScrollDirection::*;
+        assert_eq!(Left.availability(false, -1.0), Ok(Some(AxisUnavailable)));
+        assert_eq!(Up.availability(true, 0.0), Ok(Some(ReachedEdge)));
+        assert_eq!(Bottom.availability(true, 100.0), Ok(Some(ReachedEdge)));
+        assert_eq!(Down.availability(true, 0.0), Ok(None));
+        assert_eq!(Left.availability(true, 100.0), Ok(None));
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 100.01] {
+            assert!(Down.availability(true, invalid).is_err());
+        }
+        for invalid in [f64::NAN, f64::INFINITY, -1.01, 0.0, 100.0] {
+            assert!(Left.availability(false, invalid).is_err());
         }
     }
 

@@ -1,6 +1,8 @@
 //! Process-local foreground revision, with a real Win32 message pump.
 //! No COM, input injection, or application names in the callback.
+use super::foreground_journal::{Continuity, Event, Journal, Owner};
 use std::ptr::null_mut;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::thread::JoinHandle;
@@ -9,25 +11,68 @@ use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW,
-    PostThreadMessageW, WINEVENT_OUTOFCONTEXT, WM_QUIT,
+    DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GA_ROOT, GetAncestor, GetMessageW,
+    GetWindowThreadProcessId, IsWindowVisible, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
+    WINEVENT_OUTOFCONTEXT, WM_QUIT,
 };
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static REVISION: AtomicU64 = AtomicU64::new(1);
+static JOURNAL: Mutex<Journal> = Mutex::new(Journal::new());
 
 unsafe extern "system" fn changed(
     _hook: HWINEVENTHOOK,
     _event: u32,
-    _window: HWND,
-    _object: i32,
-    _child: i32,
-    _thread: u32,
+    window: HWND,
+    object: i32,
+    child: i32,
+    generator_thread: u32,
     _time: u32,
 ) {
-    let _ = REVISION.try_update(Ordering::SeqCst, Ordering::SeqCst, |r| {
-        Some(r.saturating_add(1))
+    // Preserve the immediate, lock-free invalidation used by every
+    // pre-dispatch check. A reader who sees the revision before its
+    // corresponding entry must treat the receipt as incomplete.
+    let Ok(previous) = REVISION.try_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
+        Some(value.saturating_add(1))
+    }) else {
+        return;
+    };
+    // WINEVENTPROC gives the generating thread, not the HWND owner.
+    // Read the owning thread/PID before locking. These are retained only
+    // in the bounded process-local journal, never in the receipt/log.
+    let mut pid = 0;
+    let thread = if window.is_null() {
+        0
+    } else {
+        unsafe { GetWindowThreadProcessId(window, &mut pid) }
+    };
+    // Dedicated event pump, never the low-level input callback. No
+    // Win32/UIA calls while holding the small terminal-receipt journal.
+    let Ok(mut journal) = JOURNAL.lock() else {
+        REVISION.store(u64::MAX, Ordering::SeqCst);
+        return;
+    };
+    journal.record(Event {
+        revision: previous.saturating_add(1),
+        hwnd: window as usize,
+        owner: Owner { thread, pid },
+        generator_thread,
+        object,
+        child,
     });
+}
+
+pub(super) fn owned_focus_hit(root: HWND, hit: HWND, owner: Owner) -> bool {
+    let mut pid = 0;
+    !root.is_null()
+        && !hit.is_null()
+        && hit != root
+        && unsafe {
+            IsWindowVisible(hit) != 0
+                && GetAncestor(hit, GA_ROOT) == root
+                && GetWindowThreadProcessId(hit, &mut pid) == owner.thread
+                && pid == owner.pid
+        }
 }
 
 pub(super) struct Watch {
@@ -100,6 +145,40 @@ impl Watch {
             return Err("Foreground revision unavailable".into());
         }
         Ok(revision)
+    }
+
+    /// Allow only exact scope notifications in the interval after a
+    /// previously strict Focus check. No gap, overflow or foreign event.
+    pub(super) fn focus_event_history(
+        &self,
+        hwnd: usize,
+        owner: Owner,
+        start: u64,
+        end: u64,
+        selected_hit: Option<usize>,
+    ) -> Result<Continuity, String> {
+        let journal = JOURNAL
+            .lock()
+            .map_err(|_| "Foreground revision unavailable")?;
+        if self.revision()? != end {
+            return Ok(Continuity::InvalidInterval);
+        }
+        Ok(journal.continuity(start, end, hwnd, owner, selected_hit))
+    }
+    pub(super) fn terminal_focus_history(
+        &self,
+        root: usize,
+        hit: usize,
+        owner: Owner,
+        start: u64,
+        end: u64,
+        require_hit: bool,
+    ) -> Result<bool, String> {
+        let journal = JOURNAL
+            .lock()
+            .map_err(|_| "Foreground revision unavailable")?;
+        Ok(self.revision()? == end
+            && journal.terminal_focus_history(start, end, root, hit, owner, require_hit))
     }
 }
 

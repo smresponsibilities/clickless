@@ -39,6 +39,58 @@ fn map_dir(d: Dir) -> EnigoDirection {
     }
 }
 
+#[cfg(any(test, all(windows, feature = "semantic-hints")))]
+fn physical_mouse_button(logical: Button, swapped: bool) -> Button {
+    match (logical, swapped) {
+        (Button::Left, true) => Button::Right,
+        (Button::Right, true) => Button::Left,
+        _ => logical,
+    }
+}
+
+#[cfg(any(test, all(windows, feature = "semantic-hints")))]
+fn submit_verified_pair<T>(pair: [T; 2], mut send: impl FnMut(&[T]) -> u32) -> Result<(), String> {
+    match send(&pair) {
+        2 => Ok(()),
+        // Only release the exact button known to have gone down. Never
+        // retry the down event or send another button, even on failure.
+        1 if send(&pair[1..]) == 1 => {
+            Err("Semantic click partial delivery; release attempted successfully".into())
+        }
+        1 => Err("Semantic click partial delivery; release unconfirmed".into()),
+        _ => Err("Semantic click delivery failed".into()),
+    }
+}
+
+#[cfg(any(test, all(windows, feature = "semantic-hints")))]
+fn submit_verified_move(
+    target: (i32, i32),
+    move_once: impl FnOnce() -> Result<(), i32>,
+    read_once: impl FnOnce() -> Result<(i32, i32), i32>,
+) -> Result<(), String> {
+    move_once().map_err(|code| format!("Physical pointer move failed (Win32 {code})"))?;
+    // A different observed point can mean clipping or intervening user input.
+    // Do not overwrite it, retry the move, or authorize a follow-up click.
+    match read_once() {
+        Ok(observed) if observed == target => Ok(()),
+        Ok(_) => Err("Physical pointer did not reach the verified point".into()),
+        Err(code) => Err(format!("Physical pointer readback failed (Win32 {code})")),
+    }
+}
+
+#[cfg(all(windows, feature = "semantic-hints"))]
+fn read_physical_pointer() -> Result<(i32, i32), i32> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetPhysicalCursorPos;
+
+    let mut point = POINT::default();
+    if unsafe { GetPhysicalCursorPos(&mut point) } != 0 {
+        Ok((point.x, point.y))
+    } else {
+        Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
+    }
+}
+
 impl OutputBackend for EnigoAdapter {
     fn move_rel(&mut self, dx: i32, dy: i32) -> Result<(), String> {
         self.enigo
@@ -56,7 +108,7 @@ impl OutputBackend for EnigoAdapter {
     fn move_abs_physical(&mut self, x: i32, y: i32) -> Result<(), String> {
         use windows_sys::Win32::Foundation::RECT;
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{GetClipCursor, SetCursorPos};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetClipCursor, SetPhysicalCursorPos};
 
         // A move while any physical mouse button is down can be a drag.
         // Reject clipped points rather than letting Windows clamp them.
@@ -72,33 +124,46 @@ impl OutputBackend for EnigoAdapter {
         {
             return Err("Physical pointer is clipped or a button is held".into());
         }
-        // Enigo 0.6.1 normalizes against SM_CXSCREEN/SM_CYSCREEN without
-        // VIRTUALDESK. SetCursorPos uses signed virtual-screen coordinates.
-        // The daemon has already checked the input desktop and native hit.
-        if unsafe { SetCursorPos(x, y) } == 0 {
-            return Err("Physical pointer move failed".into());
-        }
-        Ok(())
+        // UIA verification produces signed, physical screen coordinates.
+        // Keep the same coordinate space at the actual Windows API boundary
+        // rather than depending on the caller's effective awareness context.
+        submit_verified_move(
+            (x, y),
+            || {
+                if unsafe { SetPhysicalCursorPos(x, y) } != 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
+                }
+            },
+            read_physical_pointer,
+        )
     }
 
     #[cfg(all(windows, feature = "semantic-hints"))]
     fn click_verified_physical(&mut self, x: i32, y: i32) -> Result<(), String> {
-        use windows_sys::Win32::Foundation::POINT;
+        self.click_verified_physical_button(x, y, Button::Left)
+    }
+
+    #[cfg(all(windows, feature = "semantic-hints"))]
+    fn click_verified_physical_button(
+        &mut self,
+        x: i32,
+        y: i32,
+        button: Button,
+    ) -> Result<(), String> {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
             GetAsyncKeyState, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN,
-            MOUSEEVENTF_LEFTUP, MOUSEINPUT, SendInput,
+            MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+            MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEINPUT, SendInput,
         };
-        use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
-
-        let mut point = POINT::default();
-        if unsafe { GetCursorPos(&mut point) } == 0
-            || (point.x, point.y) != (x, y)
-            || [1, 2, 4, 5, 6, 0x10, 0x11, 0x12, 0x5b, 0x5c]
-                .iter()
-                .any(|vk| unsafe { GetAsyncKeyState(*vk) } < 0)
-        {
-            return Err("Verified click interrupted before injection".into());
-        }
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+        let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+        let (down, up) = match physical_mouse_button(button, swapped) {
+            Button::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+            Button::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+            Button::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+        };
         let make = |flags| INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
@@ -108,22 +173,19 @@ impl OutputBackend for EnigoAdapter {
                 },
             },
         };
-        let pair = [make(MOUSEEVENTF_LEFTDOWN), make(MOUSEEVENTF_LEFTUP)];
+        let pair = [make(down), make(up)];
+        if read_physical_pointer() != Ok((x, y))
+            || [1, 2, 4, 5, 6, 0x10, 0x11, 0x12, 0x5b, 0x5c]
+                .iter()
+                .any(|vk| unsafe { GetAsyncKeyState(*vk) } < 0)
+            || (unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0) != swapped
+        {
+            return Err("Verified click interrupted before injection".into());
+        }
         let size = std::mem::size_of::<INPUT>() as i32;
-        let sent = unsafe { SendInput(2, pair.as_ptr(), size) };
-        if sent == 2 {
-            return Ok(());
-        }
-        // Only release a down event known to have been inserted. Never
-        // retry a click or substitute another action after partial delivery.
-        if sent == 1 {
-            let released = unsafe { SendInput(1, &pair[1], size) };
-            if released != 1 {
-                return Err("Semantic click partial delivery; release unconfirmed".into());
-            }
-            return Err("Semantic click partial delivery; release attempted successfully".into());
-        }
-        Err("Semantic click delivery failed".into())
+        submit_verified_pair(pair, |events| unsafe {
+            SendInput(events.len() as u32, events.as_ptr(), size)
+        })
     }
 
     fn button(&mut self, b: Button, d: Dir) -> Result<(), String> {
@@ -151,6 +213,109 @@ impl OutputBackend for EnigoAdapter {
 mod tests {
     use super::*;
     use clickless_core::backend::OutputBackend;
+
+    #[test]
+    fn semantic_move_does_not_replay_or_authorize_an_unobserved_destination() {
+        for (set, observation, expected) in [
+            (Ok(()), Ok((-200, 50)), Ok(())),
+            (
+                Ok(()),
+                Ok((-199, 50)),
+                Err("Physical pointer did not reach the verified point".into()),
+            ),
+            (
+                Ok(()),
+                Err(5),
+                Err("Physical pointer readback failed (Win32 5)".into()),
+            ),
+            (
+                Err(5),
+                Ok((-200, 50)),
+                Err("Physical pointer move failed (Win32 5)".into()),
+            ),
+        ] {
+            let (mut moves, mut reads) = (0, 0);
+            let actual = submit_verified_move(
+                (-200, 50),
+                || {
+                    moves += 1;
+                    set
+                },
+                || {
+                    reads += 1;
+                    observation
+                },
+            );
+            assert_eq!(actual, expected);
+            assert_eq!(moves, 1);
+            assert_eq!(reads, u8::from(set.is_ok()));
+        }
+    }
+
+    #[test]
+    fn semantic_move_never_uses_a_later_target_read_to_override_failure() {
+        use std::cell::Cell;
+
+        let reads = Cell::new(0);
+        let result = submit_verified_move(
+            (-200, 50),
+            || Ok(()),
+            || {
+                reads.set(reads.get() + 1);
+                if reads.get() == 1 {
+                    Ok((-199, 50))
+                } else {
+                    Ok((-200, 50))
+                }
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(reads.get(), 1);
+    }
+
+    #[test]
+    fn semantic_click_respects_logical_primary_secondary_and_middle() {
+        for (button, when_swapped) in [
+            (Button::Left, Button::Right),
+            (Button::Right, Button::Left),
+            (Button::Middle, Button::Middle),
+        ] {
+            assert_eq!(physical_mouse_button(button, false), button);
+            assert_eq!(physical_mouse_button(button, true), when_swapped);
+        }
+    }
+
+    #[test]
+    fn semantic_click_only_repairs_the_exact_partially_sent_pair() {
+        for (first, repair, expected) in [
+            (2, 0, None),
+            (0, 0, Some("delivery failed")),
+            (1, 1, Some("release attempted successfully")),
+            (1, 0, Some("release unconfirmed")),
+        ] {
+            let mut sent = Vec::new();
+            let result = submit_verified_pair(
+                [(Button::Right, Dir::Down), (Button::Right, Dir::Up)],
+                |batch| {
+                    sent.push(batch.to_vec());
+                    if sent.len() == 1 { first } else { repair }
+                },
+            );
+            assert_eq!(
+                sent[0],
+                [(Button::Right, Dir::Down), (Button::Right, Dir::Up)]
+            );
+            assert_eq!(sent.len(), if first == 1 { 2 } else { 1 });
+            if first == 1 {
+                assert_eq!(sent[1], [(Button::Right, Dir::Up)]);
+            }
+            if let Some(expected) = expected {
+                assert!(result.unwrap_err().contains(expected));
+            } else {
+                assert_eq!(result, Ok(()));
+            }
+        }
+    }
 
     #[test]
     fn t01_adapter_compiles_with_trait() {

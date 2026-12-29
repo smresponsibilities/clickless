@@ -51,6 +51,15 @@ pub trait OutputBackend {
     fn click_verified_physical(&mut self, _x: i32, _y: i32) -> Result<(), String> {
         Err("Verified physical click unavailable".into())
     }
+    /// One explicitly armed semantic button pair. Backends that only know
+    /// the original primary-click operation must reject other buttons;
+    /// ordinary click() cannot be used as a fallback.
+    fn click_verified_physical_button(&mut self, x: i32, y: i32, b: Button) -> Result<(), String> {
+        match b {
+            Button::Left => self.click_verified_physical(x, y),
+            Button::Right | Button::Middle => Err("Verified alternate button unavailable".into()),
+        }
+    }
     fn button(&mut self, b: Button, d: Dir) -> Result<(), String>;
     fn click(&mut self, b: Button) -> Result<(), String> {
         self.button(b, Dir::Down)?;
@@ -74,6 +83,10 @@ impl<T: OutputBackend + ?Sized> OutputBackend for Box<T> {
 
     fn click_verified_physical(&mut self, x: i32, y: i32) -> Result<(), String> {
         (**self).click_verified_physical(x, y)
+    }
+
+    fn click_verified_physical_button(&mut self, x: i32, y: i32, b: Button) -> Result<(), String> {
+        (**self).click_verified_physical_button(x, y, b)
     }
 
     fn button(&mut self, b: Button, d: Dir) -> Result<(), String> {
@@ -155,6 +168,16 @@ mod tests {
         let mut backend: Box<dyn OutputBackend> = Box::new(MockBackend::new());
         assert!(backend.move_abs_physical(-10, 20).is_err());
         assert!(backend.click_verified_physical(-10, 20).is_err());
+        for b in [Button::Left, Button::Right, Button::Middle] {
+            assert!(backend.click_verified_physical_button(-10, 20, b).is_err());
+        }
+        let mut legacy = Box::new(MockBackend::new());
+        assert!(
+            legacy
+                .click_verified_physical_button(-10, 20, Button::Right)
+                .is_err()
+        );
+        assert!(legacy.buttons.is_empty());
     }
 
     #[test]

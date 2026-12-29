@@ -1,5 +1,7 @@
 //! UI Automation discovery and verification. Diagnostic discovery remains read-only.
-//! Explicit search reads bounded transient names; scoped scroll is the only provider action.
+//! Explicit search reads bounded transient names; only scoped scroll and focus may call native provider actions.
+#[cfg(feature = "test-fixture-target")]
+use super::discover_evidence::{Counts, Phase, Trace, sampled_call};
 use ::windows::Win32::Foundation::{HWND, POINT};
 use ::windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
@@ -17,31 +19,48 @@ use ::windows::Win32::UI::Accessibility::{
     ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement, ScrollAmount_NoAmount,
     ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement, TreeScope_Children,
     TreeScope_Element, UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId,
-    UIA_CheckBoxControlTypeId, UIA_ClickablePointPropertyId, UIA_ComboBoxControlTypeId,
-    UIA_ControlTypePropertyId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
-    UIA_GroupControlTypeId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId,
-    UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
-    UIA_IsScrollPatternAvailablePropertyId, UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId,
+    UIA_CONTROLTYPE_ID, UIA_CheckBoxControlTypeId, UIA_ClickablePointPropertyId,
+    UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId,
+    UIA_EditControlTypeId, UIA_GroupControlTypeId, UIA_HyperlinkControlTypeId,
+    UIA_ImageControlTypeId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId,
+    UIA_IsPasswordPropertyId, UIA_IsScrollPatternAvailablePropertyId, UIA_ListItemControlTypeId,
+    UIA_MenuItemControlTypeId, UIA_PROPERTY_ID, UIA_ProcessIdPropertyId,
     UIA_RadioButtonControlTypeId, UIA_RuntimeIdPropertyId, UIA_ScrollPatternId,
     UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TreeItemControlTypeId,
 };
 use ::windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use clickless_core::grid::Rect;
-use clickless_core::hints::geometry::{provisional_center, visible_bounds};
-use clickless_core::hints::scroll::ScrollDirection;
+use clickless_core::hints::alias_book::{
+    AliasPreview, AliasPreviewReport, AliasRouteStatus, ResolvedLabels,
+};
+use clickless_core::hints::geometry::{provisional_center, reported_point_bounds, visible_bounds};
+use clickless_core::hints::scroll::{
+    ScrollDirection, ScrollDiscovery, ScrollReceipt, ScrollResume, ScrollResumeAnchor,
+    ScrollResumeBudget,
+};
+use clickless_core::hints::search::{MAX_NAME_BYTES, SearchAnswer};
+use clickless_core::hints::search_policy::{POLICY_UNAVAILABLE, SearchPolicy};
+use clickless_core::hints::search_witness::{NAME_CHANGED, SearchWitnesses};
 use clickless_core::hints::snapshot::{
     Candidate, CoordinateSpace, DiscoverySnapshot, Monitor, PointOrigin, SelectionToken,
     SemanticRole, WindowIdentity as SnapshotWindow,
 };
+use clickless_core::hints::wire::{action_tick_is_current, payload::SelectionSource};
 use clickless_core::hints::{MAX_TARGETS, Target};
 use std::collections::{HashMap, HashSet};
 pub mod daemon_scope;
 #[cfg(feature = "test-fixture-target")]
 #[doc(hidden)]
 pub mod fixture_validation;
+mod focus_scope;
 mod foreground;
+mod foreground_journal;
 mod integrity;
+mod keyboard_layout;
 mod occlusion;
+mod profile_file;
+mod saved_labels;
+mod search_policy;
 pub mod transport;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, RECT};
@@ -61,7 +80,22 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 const MAX_NODES: usize = 2048;
 const MAX_PROVIDER_CHILDREN: usize = 20_000;
 const MAX_DEPTH: usize = 40;
+// The native foreground root commonly represents a Window or Pane, not
+// an action target. Retain protection and role before walking descendants
+// but avoid opening unnecessary root geometry/point/identity properties.
+const ORDINARY_ROOT_PROBE: [UIA_PROPERTY_ID; 2] =
+    [UIA_ControlTypePropertyId, UIA_IsPasswordPropertyId];
+const CANDIDATE_PROPERTIES: [UIA_PROPERTY_ID; 7] = [
+    UIA_ControlTypePropertyId,
+    UIA_IsEnabledPropertyId,
+    UIA_IsOffscreenPropertyId,
+    UIA_IsPasswordPropertyId,
+    UIA_BoundingRectanglePropertyId,
+    UIA_ClickablePointPropertyId,
+    UIA_RuntimeIdPropertyId,
+];
 const BUDGET: Duration = Duration::from_secs(5);
+pub(super) const FOCUS_TERMINAL_DELIVERED: &str = focus_scope::TERMINAL_DELIVERED;
 
 #[derive(Debug)]
 pub struct ProbeStats {
@@ -170,6 +204,17 @@ impl WindowIdentity {
     }
 }
 
+fn current_element_bounds(element: &IUIAutomationElement) -> Result<Rect, String> {
+    let live =
+        unsafe { element.CurrentBoundingRectangle() }.map_err(|_| "Native bounds unavailable")?;
+    Ok(Rect::new(
+        i64::from(live.left),
+        i64::from(live.top),
+        i64::from(live.right) - i64::from(live.left),
+        i64::from(live.bottom) - i64::from(live.top),
+    ))
+}
+
 fn window_bounds(window: HWND) -> Result<Rect, String> {
     let mut rect = RECT::default();
     if unsafe { GetWindowRect(window.0, &mut rect) } == 0 {
@@ -192,14 +237,18 @@ fn guard(
     started: Instant,
     watch: &foreground::Watch,
     revision: u64,
+    focus_phase: Option<focus_scope::Phase>,
 ) -> Result<(), String> {
     if started.elapsed() >= BUDGET {
         return Err("UIA scan exceeded its cooperative time budget.".into());
     }
-    if unsafe { GetForegroundWindow() } != window || watch.revision()? != revision {
-        return Err("Foreground window changed; discarded scan.".into());
-    }
-    Ok(())
+    focus_scope::check(
+        window.0 as usize,
+        unsafe { GetForegroundWindow() }.0 as usize,
+        revision,
+        || watch.revision(),
+        focus_phase,
+    )
 }
 
 // UIA returns S_OK plus NULL at a leaf or final sibling. windows-core
@@ -319,9 +368,52 @@ fn password_status(element: &IUIAutomationElement) -> Option<bool> {
     bool::try_from(&value).ok()
 }
 
-fn semantic_role(
-    role: ::windows::Win32::UI::Accessibility::UIA_CONTROLTYPE_ID,
-) -> Option<SemanticRole> {
+fn live_password_status(element: &IUIAutomationElement) -> Option<bool> {
+    let value =
+        unsafe { element.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true) }.ok()?;
+    if value.vt() != VT_BOOL {
+        return None;
+    }
+    bool::try_from(&value).ok()
+}
+
+fn live_search_name(element: &IUIAutomationElement) -> Option<String> {
+    // Reject lossy conversion: different provider strings must not compare
+    // equal because a malformed UTF-16 sequence became a replacement glyph.
+    // The supervisor still bounds the RPC before BSTR size can be checked.
+    let name = unsafe { element.CurrentName() }.ok()?;
+    if name.is_empty() || name.len() > MAX_NAME_BYTES {
+        return None;
+    }
+    String::try_from(&name)
+        .ok()
+        .filter(|text| text.len() <= MAX_NAME_BYTES)
+}
+
+fn cached_search_eligibility(parts: [Option<bool>; 4]) -> Option<bool> {
+    if parts.contains(&Some(false)) {
+        Some(false)
+    } else if parts.into_iter().all(|part| part == Some(true)) {
+        Some(true)
+    } else {
+        None // Unsupported/incomplete. Only this case gets current-property fallback.
+    }
+}
+
+fn with_unprotected_search_name<T>(
+    current: impl Fn() -> Result<(), String>,
+    protected: impl FnOnce() -> Option<bool>,
+    name: impl FnOnce() -> Option<T>,
+) -> Result<Option<T>, String> {
+    current()?;
+    if protected() != Some(false) {
+        return Ok(None);
+    }
+    current()?;
+    Ok(name())
+}
+
+fn semantic_role(role: UIA_CONTROLTYPE_ID) -> Option<SemanticRole> {
     let roles = [
         (UIA_ButtonControlTypeId, SemanticRole::Button),
         (UIA_CheckBoxControlTypeId, SemanticRole::Toggle),
@@ -341,6 +433,17 @@ fn semantic_role(
         .map(|(_, role)| *role)
 }
 
+fn ordinary_root_needs_candidate_cache(role: UIA_CONTROLTYPE_ID) -> bool {
+    semantic_role(role).is_some()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CandidateMode {
+    Ordinary,
+    Scroll,
+    Diagnostic,
+}
+
 fn candidate(
     element: &IUIAutomationElement,
     window: Rect,
@@ -348,13 +451,13 @@ fn candidate(
     occluders: &[Rect],
     id: u64,
     is_password: bool,
-    scroll_mode: bool,
-) -> Option<Candidate> {
+    mode: CandidateMode,
+) -> Option<(Candidate, Rect)> {
     // All untrusted provider failures here mean omission, not permission
     // to dispatch an action. Only conservative control types are sampled.
     unsafe {
         let role = element.CachedControlType().ok()?;
-        let role = if scroll_mode {
+        let role = if mode == CandidateMode::Scroll {
             if is_password || [UIA_EditControlTypeId, UIA_ComboBoxControlTypeId].contains(&role) {
                 return None;
             }
@@ -382,7 +485,7 @@ fn candidate(
         if bounds.width <= 0 || bounds.height <= 0 {
             return None;
         }
-        let provider_point = if scroll_mode {
+        let provider_point = if mode == CandidateMode::Scroll {
             None // Geometry for a badge only, never pointer output.
         } else {
             element
@@ -395,21 +498,33 @@ fn candidate(
             Some(point) => (point, PointOrigin::ProviderPoint),
             None => (
                 provisional_center(bounds, window, monitors)?,
-                PointOrigin::InferredCenter,
+                if mode == CandidateMode::Ordinary {
+                    PointOrigin::NeedsProviderPoint
+                } else {
+                    PointOrigin::InferredCenter
+                },
             ),
         };
-        let bounds = visible_bounds(bounds, window, monitors, (x, y))?;
+        let visible = visible_bounds(bounds, window, monitors, (x, y))?;
         // Provisional discovery only. Do not issue per-target hit-test RPCs.
         if occluders.iter().any(|rect| rect.contains(x, y)) {
             return None;
         }
-        Some(Candidate {
-            target: Target { id, bounds },
-            point: (x, y),
-            point_origin,
-            role,
-            is_password,
-        })
+        Some((
+            Candidate {
+                target: Target {
+                    id,
+                    bounds: visible,
+                },
+                point: (x, y),
+                point_origin,
+                role,
+                is_password,
+            },
+            // Preserve the original control extent if the provider's
+            // later physical point belongs to another monitor segment.
+            bounds,
+        ))
     }
 }
 
@@ -430,6 +545,73 @@ struct RetainedCandidate {
     candidate: Candidate,
     element: IUIAutomationElement,
     runtime_id: Vec<i32>,
+    deferred_bounds: Option<Rect>,
+    protection: Option<bool>,
+}
+
+// Short-lived, local evidence of an applied one-shot scroll. Carries no
+// selection token, can never act, and is spent on the next discovery only.
+struct ScrollWitness {
+    anchor: ScrollResumeAnchor,
+    element: IUIAutomationElement,
+    runtime_id: Vec<i32>,
+    native_role: ::windows::Win32::UI::Accessibility::UIA_CONTROLTYPE_ID,
+    live_rect: Rect,
+    window_bounds: Rect,
+    displays: Vec<super::display::Display>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScrollResumeOutcome {
+    MissingWitness,
+    ChangedScope,
+    NoTime,
+    AmbiguousIdentity,
+    ChangedRoleOrBounds,
+    DeadlineSetting,
+    OldBounds,
+    ElementCompare,
+    Offered,
+}
+
+/// Set both UIA timeouts for just the optional calls. If this Windows build
+/// rejects or silently clamps a value above the reserved budget, decline
+/// continuation. On restore failure no subsequent action uses this worker.
+fn with_scroll_resume_timeouts<T>(
+    automation: &IUIAutomation2,
+    probe: impl FnOnce() -> T,
+) -> Result<Option<T>, String> {
+    let (Ok(connection), Ok(transaction)) = (unsafe { automation.ConnectionTimeout() }, unsafe {
+        automation.TransactionTimeout()
+    }) else {
+        return Ok(None);
+    };
+    let cap = ScrollResumeBudget::RPC_TIMEOUT_MS;
+    let configure = || unsafe {
+        automation.SetConnectionTimeout(connection.min(cap))?;
+        automation.SetTransactionTimeout(transaction.min(cap))?;
+        Ok::<_, ::windows::core::Error>((
+            automation.ConnectionTimeout()?,
+            automation.TransactionTimeout()?,
+        ))
+    };
+    let result = configure()
+        .ok()
+        .filter(|&(connect, transaction)| {
+            (1..=cap).contains(&connect) && (1..=cap).contains(&transaction)
+        })
+        .map(|_| probe());
+    // Attempt both restores even after partial setup or a read error.
+    let restored_connection = unsafe { automation.SetConnectionTimeout(connection) };
+    let restored_transaction = unsafe { automation.SetTransactionTimeout(transaction) };
+    if restored_connection.is_err()
+        || restored_transaction.is_err()
+        || unsafe { automation.ConnectionTimeout() }.ok() != Some(connection)
+        || unsafe { automation.TransactionTimeout() }.ok() != Some(transaction)
+    {
+        return Err("Cannot restore native provider timeouts".into());
+    }
+    Ok(result)
 }
 
 struct RetainedGeneration {
@@ -442,13 +624,26 @@ struct RetainedGeneration {
     displays: Vec<super::display::Display>,
     candidates: HashMap<u64, RetainedCandidate>,
     scroll_mode: bool,
-    click_prepared: bool,
+    truncated: bool,
+    saved_labels: Option<saved_labels::ActiveLabels>,
+    click_prepared: Option<(SelectionToken, SelectionSource)>,
+    resolved_point: Option<SelectionToken>,
+    search_witnesses: SearchWitnesses,
+    search_policy: Option<SearchPolicy>,
 }
 
-/// Thread-affine, read-only provider session. COM references are dropped
-/// before the apartment. No method can inject input.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VerifyMode {
+    ReadOnly,
+    PrepareClick,
+    Focus(u64),
+}
+
+/// Thread-affine provider session. COM references are dropped before the
+/// apartment. No method can inject pointer or keyboard input.
 pub struct ProbeSession {
     retained: Option<RetainedGeneration>,
+    last_scroll: Option<ScrollWitness>,
     fixture: Option<(HWND, WindowIdentity)>,
     automation: IUIAutomation2,
     watch: foreground::Watch,
@@ -498,6 +693,7 @@ impl ProbeSession {
         }
         Ok(Self {
             retained: None,
+            last_scroll: None,
             fixture,
             automation,
             watch,
@@ -533,7 +729,7 @@ impl ProbeSession {
             }
             return Ok(());
         }
-        guard(window, started, &self.watch, revision)
+        guard(window, started, &self.watch, revision, None)
     }
 
     fn check_fixture_scope(&self, window: HWND) -> Result<(), String> {
@@ -547,6 +743,7 @@ impl ProbeSession {
 
     pub fn cancel(&mut self) {
         self.retained = None;
+        self.last_scroll = None;
     }
 
     pub fn discover(
@@ -554,6 +751,7 @@ impl ProbeSession {
         epoch: u64,
         generation: u64,
     ) -> Result<(DiscoverySnapshot, usize), String> {
+        self.last_scroll = None;
         self.discover_mode(epoch, generation, false)
     }
 
@@ -561,8 +759,128 @@ impl ProbeSession {
         &mut self,
         epoch: u64,
         generation: u64,
-    ) -> Result<(DiscoverySnapshot, usize), String> {
-        self.discover_mode(epoch, generation, true)
+        request: Option<(u64, u64)>,
+    ) -> Result<ScrollDiscovery, String> {
+        use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+        let budget = request.and_then(|(_, deadline)| {
+            ScrollResumeBudget::from_deadline(unsafe { GetTickCount64() }, deadline)
+        });
+        let witness = self.last_scroll.take();
+        let started = Instant::now();
+        let (snapshot, _) = self.discover_mode(epoch, generation, true)?;
+        let mut resume = None;
+        if let Some((previous, _)) = request {
+            let mut outcome = ScrollResumeOutcome::MissingWitness;
+            if let Some((witness, fresh)) = witness.as_ref().zip(self.retained.as_ref()) {
+                let support = witness.anchor;
+                let revision = fresh.snapshot_window.revision;
+                if snapshot.truncated()
+                    || previous != support.generation
+                    || support.worker_epoch != epoch
+                    || support.window != snapshot.window()
+                    || support.generation.checked_add(1) != Some(generation)
+                    || witness.window_bounds != fresh.window_bounds
+                    || witness.displays != fresh.displays
+                {
+                    outcome = ScrollResumeOutcome::ChangedScope;
+                } else if let Some(budget) =
+                    budget.filter(|budget| budget.has_room(unsafe { GetTickCount64() }, 2))
+                {
+                    let mut matched = fresh
+                        .candidates
+                        .values()
+                        .filter(|candidate| candidate.runtime_id == witness.runtime_id);
+                    outcome = ScrollResumeOutcome::AmbiguousIdentity;
+                    if let (Some(candidate), None) = (matched.next(), matched.next()) {
+                        let offered = ScrollResume {
+                            previous_generation: support.generation,
+                            target_id: candidate.candidate.target.id,
+                        };
+                        outcome = ScrollResumeOutcome::ChangedRoleOrBounds;
+                        if support.accepts(&snapshot, offered)
+                            && unsafe { candidate.element.CachedControlType() }.ok()
+                                == Some(witness.native_role)
+                        {
+                            self.guard(fresh.window, started, revision)?;
+                            outcome = self.confirm_scroll_resume(witness, candidate, budget)?;
+                            if outcome == ScrollResumeOutcome::Offered {
+                                resume = Some(offered);
+                            }
+                            self.guard(fresh.window, started, revision)?;
+                            if WindowIdentity::capture(fresh.window)? != fresh.identity
+                                || window_bounds(fresh.window)? != fresh.window_bounds
+                                || super::display::displays() != fresh.displays
+                            {
+                                return Err("Native window or display identity changed".into());
+                            }
+                        }
+                    }
+                } else {
+                    outcome = ScrollResumeOutcome::NoTime;
+                }
+            }
+            #[cfg(feature = "test-fixture-target")]
+            if std::env::var_os("CLICKLESS_SEMANTIC_TEST_INPUT").is_some() {
+                crate::gui_error::log_event(&format!(
+                    "semantic fixture: scroll continuation {outcome:?}"
+                ));
+            }
+            #[cfg(not(feature = "test-fixture-target"))]
+            let _ = outcome;
+        }
+        Ok(ScrollDiscovery { snapshot, resume })
+    }
+
+    fn confirm_scroll_resume(
+        &self,
+        witness: &ScrollWitness,
+        candidate: &RetainedCandidate,
+        budget: ScrollResumeBudget,
+    ) -> Result<ScrollResumeOutcome, String> {
+        use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+        let tick = || unsafe { GetTickCount64() };
+        if !budget.has_room(tick(), 2) {
+            return Ok(ScrollResumeOutcome::NoTime);
+        }
+        Ok(with_scroll_resume_timeouts(&self.automation, || {
+            if !budget.has_room(tick(), 2) {
+                return ScrollResumeOutcome::NoTime;
+            }
+            // The old provider object must still answer for this exact
+            // rectangle. A recycled RuntimeId is not enough.
+            let old_live = unsafe { witness.element.CurrentBoundingRectangle() }
+                .ok()
+                .map(|rect| {
+                    Rect::new(
+                        i64::from(rect.left),
+                        i64::from(rect.top),
+                        i64::from(rect.right) - i64::from(rect.left),
+                        i64::from(rect.bottom) - i64::from(rect.top),
+                    )
+                });
+            if old_live != Some(witness.live_rect) {
+                return ScrollResumeOutcome::OldBounds;
+            }
+            if !budget.has_room(tick(), 1) {
+                return ScrollResumeOutcome::NoTime;
+            }
+            if !unsafe {
+                self.automation
+                    .CompareElements(&witness.element, &candidate.element)
+            }
+            .is_ok_and(|same| same.as_bool())
+            {
+                return ScrollResumeOutcome::ElementCompare;
+            }
+            ScrollResumeOutcome::Offered
+        })?
+        .map_or(ScrollResumeOutcome::DeadlineSetting, |outcome| {
+            if budget.has_room(tick(), 0) {
+                outcome
+            } else {
+                ScrollResumeOutcome::NoTime
+            }
+        }))
     }
 
     fn discover_mode(
@@ -573,6 +891,16 @@ impl ProbeSession {
     ) -> Result<(DiscoverySnapshot, usize), String> {
         self.cancel();
         let started = Instant::now();
+        #[cfg(feature = "test-fixture-target")]
+        let trace = (!scroll_mode
+            && self.fixture.is_none()
+            && std::env::var_os("CLICKLESS_SEMANTIC_TEST_INPUT").is_some())
+        .then(|| Trace::open(true, generation, started))
+        .flatten();
+        #[cfg(feature = "test-fixture-target")]
+        if let Some(trace) = &trace {
+            trace.mark(Phase::Scope, &Counts::default());
+        }
         let (window, revision) = if let Some((window, _)) = self.fixture {
             (window, 1)
         } else {
@@ -595,22 +923,14 @@ impl ProbeSession {
         let automation = &self.automation;
         let cache = unsafe { automation.CreateCacheRequest() }
             .map_err(|_| "Cannot create UIA cache request")?;
-        // Cache only the root, then fetch direct children in batches.
-        // No subtree query, names, values, or patterns. Live references
-        // remain local to this apartment for strict hit testing.
+        // Fetch direct children in batches. No subtree query, names,
+        // values, or patterns. Live references remain local to this
+        // apartment for strict hit testing.
         unsafe {
             cache
                 .SetTreeScope(TreeScope_Element)
                 .map_err(|_| "Cannot configure UIA cache scope")?;
-            for property in [
-                UIA_ControlTypePropertyId,
-                UIA_IsEnabledPropertyId,
-                UIA_IsOffscreenPropertyId,
-                UIA_IsPasswordPropertyId,
-                UIA_BoundingRectanglePropertyId,
-                UIA_ClickablePointPropertyId,
-                UIA_RuntimeIdPropertyId,
-            ] {
+            for property in CANDIDATE_PROPERTIES {
                 cache
                     .AddProperty(property)
                     .map_err(|_| "Cannot configure UIA cached property")?;
@@ -621,6 +941,25 @@ impl ProbeSession {
                     .map_err(|_| "Cannot configure scroll cache")?;
             }
         }
+        let ordinary_root_cache = (!scroll_mode)
+            .then(|| {
+                let root = unsafe { automation.CreateCacheRequest() }
+                    .map_err(|_| "Cannot create native root cache")?;
+                unsafe {
+                    root.SetTreeScope(TreeScope_Element)
+                        .map_err(|_| "Cannot configure native root cache scope")?;
+                    for property in ORDINARY_ROOT_PROBE {
+                        root.AddProperty(property)
+                            .map_err(|_| "Cannot configure native root metadata")?;
+                    }
+                }
+                Ok::<_, &str>(root)
+            })
+            .transpose()?;
+        let initial_cache = ordinary_root_cache.as_ref().unwrap_or(&cache);
+        // Scroll roots might themselves be regions and still use the
+        // unchanged full scroll request. Every child still has the full
+        // candidate cache, as does any actionable ordinary root.
         // Some UIA providers fail the combined cache request, or resolve the
         // element but fail its cache build, while the foreground window is
         // still registering its provider. Retry the identical same-HWND
@@ -633,6 +972,10 @@ impl ProbeSession {
         let mut cache_update_us = 0_u128;
         #[cfg(feature = "test-fixture-target")]
         let mut root_attempts = 0_u64;
+        #[cfg(feature = "test-fixture-target")]
+        if let Some(trace) = &trace {
+            trace.mark(Phase::Root, &Counts::default());
+        }
         let root = loop {
             #[cfg(feature = "test-fixture-target")]
             {
@@ -641,7 +984,7 @@ impl ProbeSession {
             self.guard(window, started, revision)?;
             #[cfg(feature = "test-fixture-target")]
             let root_started = Instant::now();
-            match unsafe { automation.ElementFromHandleBuildCache(window, &cache) } {
+            match unsafe { automation.ElementFromHandleBuildCache(window, initial_cache) } {
                 Ok(cached) => {
                     #[cfg(feature = "test-fixture-target")]
                     {
@@ -658,7 +1001,7 @@ impl ProbeSession {
                         self.guard(window, started, revision)?;
                         #[cfg(feature = "test-fixture-target")]
                         let cache_started = Instant::now();
-                        let cache_result = unsafe { element.BuildUpdatedCache(&cache) };
+                        let cache_result = unsafe { element.BuildUpdatedCache(initial_cache) };
                         #[cfg(feature = "test-fixture-target")]
                         {
                             cache_update_us += cache_started.elapsed().as_micros();
@@ -682,6 +1025,33 @@ impl ProbeSession {
                 },
             }
         };
+        let root = if ordinary_root_cache.is_some() {
+            self.guard(window, started, revision)?;
+            let role = unsafe { root.CachedControlType() }
+                .map_err(|_| "Cannot determine native root control role")?;
+            if ordinary_root_needs_candidate_cache(role) {
+                let protection = password_status(&root);
+                #[cfg(feature = "test-fixture-target")]
+                let cache_started = Instant::now();
+                let expanded = unsafe { root.BuildUpdatedCache(&cache) }
+                    .map_err(|_| "Cannot cache actionable root evidence")?;
+                #[cfg(feature = "test-fixture-target")]
+                {
+                    cache_update_us += cache_started.elapsed().as_micros();
+                }
+                self.guard(window, started, revision)?;
+                if unsafe { expanded.CachedControlType() }.ok() != Some(role)
+                    || password_status(&expanded) != protection
+                {
+                    return Err("Native root role or protection changed during discovery".into());
+                }
+                expanded
+            } else {
+                root
+            }
+        } else {
+            root
+        };
         unsafe {
             cache
                 .SetTreeScope(TreeScope_Children)
@@ -691,19 +1061,39 @@ impl ProbeSession {
         // the root's siblings, and never ask for an entire subtree.
         #[cfg(feature = "test-fixture-target")]
         let traversal_started = Instant::now();
-        #[cfg(feature = "test-fixture-target")]
-        let mut live_point_rpc_us = 0_u128;
         let mut stack = vec![(root, 0, Vec::<u64>::new())];
         let mut visited = 0;
         let mut points = HashMap::new();
         let mut retained = HashMap::new();
         let mut found = 0;
-        // Cap optional live point RPCs independently of the node limit.
-        // The existing cumulative supervisor deadline remains unchanged.
-        let mut live_point_budget = 64;
+        #[cfg(feature = "test-fixture-target")]
+        let mut missing_id = 0_usize;
         let mut truncated = false;
         #[cfg(feature = "test-fixture-target")]
         let mut child_fetches = 0_usize;
+        #[cfg(feature = "test-fixture-target")]
+        let mut child_cache_us = 0_u128;
+        #[cfg(feature = "test-fixture-target")]
+        macro_rules! mark_discover {
+            ($phase:ident) => {
+                if let Some(trace) = &trace {
+                    trace.mark(
+                        Phase::$phase,
+                        &Counts {
+                            visited,
+                            point_calls: 0,
+                            point_us: 0,
+                            child_calls: child_fetches,
+                            child_us: child_cache_us,
+                            root_us: root_lookup_us,
+                            root_cache_us: cache_update_us,
+                        },
+                    );
+                }
+            };
+        }
+        #[cfg(feature = "test-fixture-target")]
+        mark_discover!(Walk);
         while let Some((element, depth, ancestors)) = stack.pop() {
             self.guard(window, started, revision)?;
             if visited >= MAX_NODES || depth > MAX_DEPTH {
@@ -723,53 +1113,45 @@ impl ProbeSession {
             ]
             .contains(&role);
             let is_password = status.unwrap_or(text_bearing);
-            if let Some(mut candidate) = candidate(
+            if let Some((candidate, original_bounds)) = candidate(
                 &element,
                 bounds,
                 &monitors,
                 &occluders,
                 visited as u64,
                 is_password,
-                scroll_mode,
+                if scroll_mode {
+                    CandidateMode::Scroll
+                } else if self.fixture.is_none() {
+                    CandidateMode::Ordinary
+                } else {
+                    CandidateMode::Diagnostic
+                },
             ) {
                 if found >= MAX_TARGETS {
                     truncated = true;
                     break;
                 }
                 found += 1;
-                if !scroll_mode
-                    && self.fixture.is_none()
-                    && candidate.point_origin == PointOrigin::InferredCenter
-                {
-                    if live_point_budget == 0 {
-                        truncated = true;
-                    } else {
-                        live_point_budget -= 1;
-                        self.guard(window, started, revision)?;
-                        #[cfg(feature = "test-fixture-target")]
-                        let point_started = Instant::now();
-                        let live_point = live_clickable_point(&element);
-                        #[cfg(feature = "test-fixture-target")]
-                        {
-                            live_point_rpc_us += point_started.elapsed().as_micros();
-                        }
-                        if let Some((x, y)) = live_point
-                            && candidate.target.bounds.contains(x, y)
-                            && !occluders.iter().any(|rect| rect.contains(x, y))
-                        {
-                            candidate.point = (x, y);
-                            candidate.point_origin = PointOrigin::ProviderPoint;
-                        }
-                        self.guard(window, started, revision)?;
+                let runtime_id = cached_runtime_id(&element);
+                if runtime_id.is_none() {
+                    truncated = true;
+                    #[cfg(feature = "test-fixture-target")]
+                    {
+                        missing_id += 1;
                     }
                 }
-                if let Some(runtime_id) = cached_runtime_id(&element) {
+                if let Some(runtime_id) = runtime_id {
                     retained.insert(
                         candidate.target.id,
                         RetainedCandidate {
                             candidate,
                             element: element.clone(),
                             runtime_id,
+                            deferred_bounds: (candidate.point_origin
+                                == PointOrigin::NeedsProviderPoint)
+                                .then_some(original_bounds),
+                            protection: status,
                         },
                     );
                     points
@@ -797,9 +1179,19 @@ impl ProbeSession {
             #[cfg(feature = "test-fixture-target")]
             {
                 child_fetches += 1;
+                if trace.is_some() && sampled_call(child_fetches) {
+                    mark_discover!(ChildCache);
+                    self.guard(window, started, revision)?;
+                }
             }
-            let parent = unsafe { element.BuildUpdatedCache(&cache) }
-                .map_err(|_| "UIA tree traversal failed")?;
+            #[cfg(feature = "test-fixture-target")]
+            let child_started = trace.as_ref().map(|_| Instant::now());
+            let parent = unsafe { element.BuildUpdatedCache(&cache) };
+            #[cfg(feature = "test-fixture-target")]
+            if let Some(child_started) = child_started {
+                child_cache_us += child_started.elapsed().as_micros();
+            }
+            let parent = parent.map_err(|_| "UIA tree traversal failed")?;
             self.guard(window, started, revision)?;
             let children = match unsafe { parent.GetCachedChildren() } {
                 Ok(children) => children,
@@ -822,6 +1214,8 @@ impl ProbeSession {
                 stack.push((child, depth + 1, path.clone()));
             }
         }
+        #[cfg(feature = "test-fixture-target")]
+        mark_discover!(Validate);
         self.guard(window, started, revision)?;
         if super::display::displays() != displays
             || WindowIdentity::capture(window)? != identity
@@ -870,12 +1264,13 @@ impl ProbeSession {
         #[cfg(feature = "test-fixture-target")]
         if std::env::var_os("CLICKLESS_SEMANTIC_TEST_INPUT").is_some() {
             crate::gui_error::log_event(&format!(
-                "semantic provider metrics: visited={visited} child_fetches={child_fetches} live_point_calls={} root_lookup_us={root_lookup_us} cache_update_us={cache_update_us} root_attempts={root_attempts} traversal_us={} live_point_rpc_us={live_point_rpc_us} elapsed_us={}",
-                64 - live_point_budget,
+                "semantic provider metrics: visited={visited} child_fetches={child_fetches} live_point_calls=0 skipped_missing_runtime_id={missing_id} root_lookup_us={root_lookup_us} cache_update_us={cache_update_us} root_attempts={root_attempts} traversal_us={} live_point_rpc_us=0 elapsed_us={}",
                 traversal_started.elapsed().as_micros(),
                 started.elapsed().as_micros()
             ));
         }
+        #[cfg(feature = "test-fixture-target")]
+        mark_discover!(Complete);
         self.retained = Some(RetainedGeneration {
             epoch,
             generation,
@@ -886,79 +1281,263 @@ impl ProbeSession {
             displays,
             candidates: retained,
             scroll_mode,
-            click_prepared: false,
+            truncated,
+            saved_labels: None,
+            click_prepared: None,
+            resolved_point: None,
+            search_witnesses: SearchWitnesses::default(),
+            search_policy: None,
         });
         Ok((snapshot, visited))
+    }
+
+    fn take_label_generation(&mut self, epoch: u64, id: u64) -> Result<RetainedGeneration, String> {
+        let generation = self
+            .retained
+            .take()
+            .ok_or("No active discovery generation")?;
+        if generation.scroll_mode
+            || generation.click_prepared.is_some()
+            || generation.resolved_point.is_some()
+            || generation.saved_labels.is_some()
+            || generation.epoch != epoch
+            || generation.generation != id
+            || self.fixture.is_some()
+        {
+            return Err("Provider unavailable".into());
+        }
+        Ok(generation)
+    }
+
+    fn resolve_saved_labels(
+        &self,
+        generation: &RetainedGeneration,
+    ) -> Result<saved_labels::Resolution, String> {
+        let started = Instant::now();
+        let current = || {
+            self.guard(
+                generation.window,
+                started,
+                generation.snapshot_window.revision,
+            )
+        };
+        let scope = || -> Result<(), String> {
+            current()?;
+            if WindowIdentity::capture(generation.window)? != generation.identity {
+                return Err("Stale native selection".into());
+            }
+            Ok(())
+        };
+        integrity::check_window(generation.window.0).map_err(|error| error.to_string())?;
+        scope()?;
+        let result = if generation.truncated {
+            saved_labels::Resolution::Rejected(AliasPreview::IncompleteDiscovery)
+        } else {
+            saved_labels::ActiveLabels::resolve(&self.automation, generation, &current)?
+        };
+        scope()?;
+        Ok(result)
+    }
+
+    pub fn open_saved_labels(&mut self, epoch: u64, id: u64) -> Result<ResolvedLabels, String> {
+        let mut generation = self.take_label_generation(epoch, id)?;
+        match self.resolve_saved_labels(&generation)? {
+            saved_labels::Resolution::Resolved {
+                board,
+                labels,
+                rows,
+            } if !labels.is_empty()
+                && !rows
+                    .iter()
+                    .any(|row| row.status == AliasRouteStatus::Incomplete) =>
+            {
+                generation.saved_labels = Some(board);
+                self.retained = Some(generation);
+                Ok(labels)
+            }
+            _ => Err("Provider unavailable".into()),
+        }
+    }
+
+    /// The dedicated preview permanently consumes its native generation.
+    /// A query reply never retains an action or the resolved control IDs.
+    pub fn preview_saved_labels(
+        &mut self,
+        epoch: u64,
+        id: u64,
+    ) -> Result<AliasPreviewReport, String> {
+        let generation = self.take_label_generation(epoch, id)?;
+        match self.resolve_saved_labels(&generation)? {
+            saved_labels::Resolution::Rejected(reason) => {
+                Ok(AliasPreviewReport::summary_only(reason))
+            }
+            saved_labels::Resolution::Resolved { rows, .. } => AliasPreviewReport::from_rows(rows)
+                .ok_or_else(|| "Invalid saved label preview".into()),
+        }
     }
 
     /// Explicit query only: names stay inside the authenticated worker.
     /// Default discovery still reads no names. Unknown protection is denied
     /// before calling CurrentName, and text-bearing roles are excluded.
-    pub fn search(&self, epoch: u64, generation_id: u64, query: &str) -> Result<Vec<u64>, String> {
-        use clickless_core::hints::search::{MAX_NAME_BYTES, MAX_QUERY_BYTES, rank};
+    pub fn search(
+        &mut self,
+        epoch: u64,
+        generation_id: u64,
+        query: &str,
+    ) -> Result<SearchAnswer, String> {
+        use clickless_core::hints::search::{MAX_QUERY_BYTES, rank_or_offer};
 
         if query.trim().is_empty() || query.len() > MAX_QUERY_BYTES {
             return Err("Invalid semantic search".into());
         }
         let generation = self
             .retained
-            .as_ref()
+            .as_mut()
             .ok_or("No active discovery generation")?;
+        // Invalidate any previous results before starting a new query, even
+        // when collection stops early or produces only a text-only suggestion.
+        generation.search_witnesses = SearchWitnesses::default();
+        generation.search_policy = None;
         if generation.scroll_mode
+            || generation.click_prepared.is_some()
+            || generation.resolved_point.is_some()
+            || generation.saved_labels.is_some()
             || generation.epoch != epoch
             || generation.generation != generation_id
         {
             return Err("Stale native selection".into());
         }
+        let generation = self
+            .retained
+            .as_ref()
+            .ok_or("No active discovery generation")?;
         let started = Instant::now();
         let window = generation.window;
         let revision = generation.snapshot_window.revision;
         self.check_fixture_scope(window)?;
         integrity::check_window(window.0).map_err(|error| error.to_string())?;
+        self.guard(window, started, revision)?;
+        if WindowIdentity::capture(window)? != generation.identity {
+            return Err("Native window or display identity changed".into());
+        }
+        // The first name (including an eventual typo witness) is forbidden
+        // until this independent worker has accepted the live app policy.
+        let policy = search_policy::authorize(generation.identity)?;
+        self.guard(window, started, revision)?;
+        // Fresh single-element batch for non-sensitive eligibility only.
+        // Names and values are never cached, including on default discovery.
+        let cache = unsafe { self.automation.CreateCacheRequest() }
+            .map_err(|_| "Cannot create UIA cache request")?;
+        unsafe {
+            cache
+                .SetTreeScope(TreeScope_Element)
+                .map_err(|_| "Cannot configure UIA cache scope")?;
+            for property in [
+                UIA_RuntimeIdPropertyId,
+                UIA_ControlTypePropertyId,
+                UIA_IsEnabledPropertyId,
+                UIA_IsOffscreenPropertyId,
+            ] {
+                cache
+                    .AddProperty(property)
+                    .map_err(|_| "Cannot configure UIA cached property")?;
+            }
+            if policy.needs_identity() {
+                cache
+                    .AddProperty(UIA_ProcessIdPropertyId)
+                    .map_err(|_| "Cannot configure UIA cached property")?;
+            }
+        }
+        let current = || self.guard(window, started, revision);
         let mut names = Vec::new();
+        #[cfg(feature = "test-fixture-target")]
+        let (mut metadata_batches, mut metadata_fallbacks, mut protection_checks, mut name_reads) =
+            (0, 0, 0, 0);
         for retained in generation.candidates.values() {
-            self.guard(window, started, revision)?;
+            current()?;
             let c = retained.candidate;
-            if c.prohibits_future_name_index()
-                || c.point_origin != PointOrigin::ProviderPoint
-                || !matches!(
-                    c.role,
-                    SemanticRole::Button
-                        | SemanticRole::Link
-                        | SemanticRole::Toggle
-                        | SemanticRole::MenuItem
-                        | SemanticRole::Tab
-                )
-            {
+            if !clickless_core::hints::alias_book::can_label(&c) {
                 continue;
             }
             let element = &retained.element;
-            let password =
-                unsafe { element.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true) };
-            if !password.is_ok_and(|value| {
-                value.vt() == VT_BOOL && bool::try_from(&value).ok() == Some(false)
-            }) {
-                continue;
-            }
-            if live_runtime_id(element).as_ref() != Some(&retained.runtime_id)
-                || !unsafe { element.CurrentIsEnabled() }.is_ok_and(|v| v.as_bool())
-                || !unsafe { element.CurrentIsOffscreen() }.is_ok_and(|v| !v.as_bool())
-                || unsafe { element.CurrentControlType() }
-                    .ok()
-                    .and_then(semantic_role)
-                    != Some(c.role)
+            #[cfg(feature = "test-fixture-target")]
             {
+                metadata_batches += 1;
+            }
+            let cached = unsafe { element.BuildUpdatedCache(&cache) }.ok();
+            let cached_flag = |fresh: &IUIAutomationElement, property| {
+                let value = unsafe { fresh.GetCachedPropertyValueEx(property, true) }.ok()?;
+                if value.vt() != VT_BOOL {
+                    return None;
+                }
+                bool::try_from(&value).ok()
+            };
+            let evidence = cached.as_ref().and_then(|fresh| {
+                cached_search_eligibility([
+                    cached_runtime_id(fresh).map(|id| id == retained.runtime_id),
+                    cached_flag(fresh, UIA_IsEnabledPropertyId),
+                    cached_flag(fresh, UIA_IsOffscreenPropertyId).map(|v| !v),
+                    unsafe { fresh.CachedControlType() }
+                        .ok()
+                        .map(|role| semantic_role(role) == Some(c.role)),
+                ])
+            });
+            let eligible = if let Some(eligible) = evidence {
+                eligible // Contradictory evidence is final, even when another field is missing.
+            } else {
+                // Some providers cannot construct a fresh cache for an
+                // existing element. Keep the old current-metadata checks,
+                // never rely on stale discovery values or read Name earlier.
+                #[cfg(feature = "test-fixture-target")]
+                {
+                    metadata_fallbacks += 1;
+                }
+                current()?;
+                live_runtime_id(element).as_ref() == Some(&retained.runtime_id)
+                    && unsafe { element.CurrentIsEnabled() }.is_ok_and(|v| v.as_bool())
+                    && unsafe { element.CurrentIsOffscreen() }.is_ok_and(|v| !v.as_bool())
+                    && unsafe { element.CurrentControlType() }
+                        .ok()
+                        .and_then(semantic_role)
+                        == Some(c.role)
+            };
+            if !eligible {
                 continue;
             }
-            if let Ok(name) = unsafe { element.CurrentName() } {
-                // Check UTF-16 length before converting. The provider may
-                // have allocated the BSTR already; supervisor bounds RPC.
-                if name.len() <= MAX_NAME_BYTES {
-                    let text = name.to_string();
-                    if text.len() <= MAX_NAME_BYTES {
-                        names.push((c, text));
-                    }
+            // With exclusions configured, an embedded foreign provider
+            // cannot inherit the foreground process' authorization.
+            if policy.needs_identity() {
+                // Reuse the same freshly read cache rather than add an
+                // eager provider RPC per element. Never retry a contradictory
+                // cached PID as though it were just missing.
+                let process_id = cached
+                    .as_ref()
+                    .and_then(|fresh| unsafe { fresh.CachedProcessId() }.ok())
+                    .or_else(|| unsafe { element.CurrentProcessId() }.ok());
+                if process_id.and_then(|pid| u32::try_from(pid).ok())
+                    != Some(generation.identity.pid)
+                {
+                    continue;
                 }
+            }
+            if let Some(name) = with_unprotected_search_name(
+                current,
+                || {
+                    #[cfg(feature = "test-fixture-target")]
+                    {
+                        protection_checks += 1;
+                    }
+                    live_password_status(element)
+                },
+                || {
+                    #[cfg(feature = "test-fixture-target")]
+                    {
+                        name_reads += 1;
+                    }
+                    live_search_name(element)
+                },
+            )? {
+                names.push((c, name));
             }
         }
         self.guard(window, started, revision)?;
@@ -969,12 +1548,40 @@ impl ProbeSession {
         {
             return Err("Native window or display identity changed".into());
         }
+        // Refuse to present results when an edit was observed in flight.
+        // A concurrent edit is not a transaction with provider reads.
+        if search_policy::load()? != policy {
+            return Err(POLICY_UNAVAILABLE.into());
+        }
+        self.guard(window, started, revision)?;
+        #[cfg(feature = "test-fixture-target")]
+        if std::env::var_os("CLICKLESS_SEMANTIC_TEST_INPUT").is_some() {
+            crate::gui_error::log_event(&format!(
+                "semantic search provider metrics: metadata_batches={metadata_batches} metadata_fallbacks={metadata_fallbacks} protection_checks={protection_checks} name_reads={name_reads} elapsed_us={}",
+                started.elapsed().as_micros(),
+            ));
+        }
         let entries: Vec<_> = names.iter().map(|(c, text)| (*c, text.as_str())).collect();
-        Ok(rank(&entries, query)
-            .map_err(|_| "Invalid semantic search")?
-            .into_iter()
-            .map(|m| m.target_id)
-            .collect())
+        // Optional correction must not use the tail of the supervisor's
+        // existing 500 ms contract when native name collection ran slow.
+        let permit_offer = !generation.truncated && started.elapsed() < Duration::from_millis(350);
+        let answer =
+            rank_or_offer(&entries, query, permit_offer).map_err(|_| "Invalid semantic search")?;
+        if let SearchAnswer::Matches(ids) = &answer {
+            let matched: HashSet<_> = ids.iter().copied().collect();
+            let generation = self
+                .retained
+                .as_mut()
+                .ok_or("No active discovery generation")?;
+            generation.search_policy = Some(policy);
+            let witnesses = &mut generation.search_witnesses;
+            for (candidate, name) in names {
+                if matched.contains(&candidate.target.id) {
+                    witnesses.record(candidate.target.id, &name);
+                }
+            }
+        }
+        Ok(answer)
     }
 
     /// One deliberate native scroll. A scroll token cannot authorize a
@@ -985,9 +1592,10 @@ impl ProbeSession {
         token: SelectionToken,
         direction: ScrollDirection,
         deadline: u64,
-    ) -> Result<SelectionToken, String> {
+    ) -> Result<ScrollReceipt, String> {
         use windows_sys::Win32::System::SystemInformation::GetTickCount64;
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        self.last_scroll = None;
         if self.fixture.is_some() {
             return Err("Read-only fixture scope cannot scroll".into());
         }
@@ -1114,13 +1722,13 @@ impl ProbeSession {
             }
         };
         let percent = percent.map_err(|_| "Scroll position unavailable")?;
-        if !direction.can_scroll(
+        let blocked = direction.availability(
             scrollable.map_err(|_| "Scroll axis unavailable")?.as_bool(),
             percent,
-        ) {
-            return Err("Scroll axis exhausted or unavailable".into());
-        }
-        let destination = if direction.half_page() {
+        )?;
+        let destination = if blocked.is_some() {
+            None
+        } else if direction.half_page() {
             check_deadline()?;
             let viewport = unsafe { pattern.CurrentVerticalViewSize() }
                 .map_err(|_| "Native vertical viewport unavailable")?;
@@ -1146,6 +1754,11 @@ impl ProbeSession {
                 return Err("Held button or modifier prevents semantic scroll".into());
             }
         }
+        // Same fresh checks as an action, but this explicit receipt is
+        // minted before either mutating provider method can run.
+        if blocked.is_some() {
+            return Ok(ScrollReceipt { token, blocked });
+        }
         if let Some(percent) = destination {
             // UIA_ScrollPatternNoScroll is -1.0; preserve the other axis
             // even if it becomes scrollable between validation and action.
@@ -1166,33 +1779,225 @@ impl ProbeSession {
             unsafe { pattern.Scroll(horizontal, vertical) }
                 .map_err(|_| "Native scroll delivery uncertain")?;
         }
-        Ok(token)
+        self.last_scroll = Some(ScrollWitness {
+            anchor: ScrollResumeAnchor::from_token(token),
+            element: element.clone(),
+            runtime_id: retained.runtime_id.clone(),
+            native_role: role,
+            live_rect: bounds,
+            window_bounds: generation.window_bounds,
+            displays: generation.displays,
+        });
+        Ok(ScrollReceipt {
+            token,
+            blocked: None,
+        })
+    }
+
+    /// Resolve the single chosen badge without moving, clicking or focusing.
+    /// The retained row is upgraded once. Other tokens cannot acquire that
+    /// authority, and the normal independent Verify/Focus checks still run.
+    pub fn resolve_point(&mut self, original: SelectionToken) -> Result<SelectionToken, String> {
+        let mut generation = self
+            .retained
+            .take()
+            .ok_or("No active discovery generation")?;
+        let window = generation.window;
+        self.check_fixture_scope(window)?;
+        if self.fixture.is_some()
+            || generation.scroll_mode
+            || generation.click_prepared.is_some()
+            || generation.resolved_point.is_some()
+            || original.worker_epoch != generation.epoch
+            || original.generation != generation.generation
+            || original.window != generation.snapshot_window
+            || original.candidate.point_origin != PointOrigin::NeedsProviderPoint
+        {
+            return Err("Invalid native point resolution".into());
+        }
+        let retained = generation
+            .candidates
+            .get_mut(&original.candidate.target.id)
+            .ok_or("Unknown native candidate")?;
+        if retained.candidate != original.candidate {
+            return Err("Candidate evidence changed".into());
+        }
+        let started = Instant::now();
+        let revision = original.window.revision;
+        integrity::check_window(window.0).map_err(|error| error.to_string())?;
+        self.guard(window, started, revision)?;
+        let bounds = retained
+            .deferred_bounds
+            .ok_or("Original native bounds unavailable")?;
+        if WindowIdentity::capture(window)? != generation.identity
+            || window_bounds(window)? != generation.window_bounds
+            || super::display::displays() != generation.displays
+            || current_element_bounds(&retained.element)? != bounds
+            || live_runtime_id(&retained.element).as_ref() != Some(&retained.runtime_id)
+        {
+            return Err("Native point target changed before resolution".into());
+        }
+        self.guard(window, started, revision)?;
+        // This is the only fallback call; do not scan or pick a different row.
+        let point = live_clickable_point(&retained.element).ok_or("No actionable native point")?;
+        let resolved = original
+            .provider_resolution(point)
+            .ok_or("Native point left the visible badge segment")?;
+        let monitors: Vec<_> = generation
+            .displays
+            .iter()
+            .map(|display| display.rect)
+            .collect();
+        if reported_point_bounds(
+            bounds,
+            generation.window_bounds,
+            &monitors,
+            &occlusion::above(window.0)?,
+            point,
+        ) != Some(original.candidate.target.bounds)
+        {
+            return Err("Native point is no longer visible".into());
+        }
+        self.guard(window, started, revision)?;
+        retained.candidate = resolved.candidate;
+        generation.resolved_point = Some(resolved);
+        self.retained = Some(generation);
+        Ok(resolved)
     }
 
     /// Consumes the generation on any verification attempt. Returns
     /// evidence only, not dispatch authority. The supervisor must also
     /// enforce a cumulative request deadline and daemon-side scope.
-    pub fn verify(&mut self, token: SelectionToken) -> Result<SelectionToken, String> {
-        self.verify_mode(token, false)
+    pub fn verify(
+        &mut self,
+        token: SelectionToken,
+        source: SelectionSource,
+    ) -> Result<SelectionToken, String> {
+        self.verify_mode(token, source, VerifyMode::ReadOnly)
     }
 
     /// First click check retains the generation only on success. The
     /// second check is the normal one-shot verify, after pointer movement.
-    pub fn prepare_click(&mut self, token: SelectionToken) -> Result<SelectionToken, String> {
-        self.verify_mode(token, true)
+    pub fn prepare_click(
+        &mut self,
+        token: SelectionToken,
+        source: SelectionSource,
+    ) -> Result<SelectionToken, String> {
+        self.verify_mode(token, source, VerifyMode::PrepareClick)
+    }
+
+    /// One UIA focus action on the exact visible, live target. Never type
+    /// for the user, click, retry, or substitute a neighboring control.
+    pub fn focus(
+        &mut self,
+        token: SelectionToken,
+        source: SelectionSource,
+        deadline: u64,
+    ) -> Result<SelectionToken, String> {
+        self.verify_mode(token, source, VerifyMode::Focus(deadline))
+    }
+
+    fn check_focus_completion(
+        &self,
+        window: HWND,
+        started: Instant,
+        revision: u64,
+        identity: WindowIdentity,
+        selected_hit: HWND,
+    ) -> Result<(), String> {
+        if started.elapsed() >= BUDGET {
+            return Err("UIA scan exceeded its cooperative time budget.".into());
+        }
+        // Keep the raw HWND check even with a classified event interval.
+        let actual = || unsafe { GetForegroundWindow() }.0 as usize;
+        let target = window.0 as usize;
+        let phase = Some(focus_scope::Phase::AfterReadback);
+        focus_scope::check_window(target, actual(), phase)?;
+        let latest = self.watch.revision()?;
+        if latest != revision {
+            let owner = foreground_journal::Owner {
+                thread: identity.thread,
+                pid: identity.pid,
+            };
+            let evidence = self.watch.focus_event_history(
+                target,
+                owner,
+                revision,
+                latest,
+                (!selected_hit.0.is_null()).then_some(selected_hit.0 as usize),
+            )?;
+            #[cfg(feature = "test-fixture-target")]
+            crate::gui_error::log_event(&format!(
+                "semantic focus completion: {}",
+                evidence.label()
+            ));
+            if !evidence.preserved() {
+                if evidence == foreground_journal::Continuity::DifferentWindowHit
+                    && foreground::owned_focus_hit(window.0, selected_hit.0, owner)
+                    && self.watch.terminal_focus_history(
+                        target,
+                        selected_hit.0 as usize,
+                        owner,
+                        revision,
+                        latest,
+                        true,
+                    )?
+                {
+                    focus_scope::check_window(target, actual(), phase)?;
+                    if self.watch.revision()? == latest {
+                        // Still a rejected scope, not a successful token.
+                        // The exact focus already happened; retire only.
+                        return Err(FOCUS_TERMINAL_DELIVERED.into());
+                    }
+                }
+                return Err(focus_scope::AFTER_REVISION.into());
+            }
+        }
+        focus_scope::check_window(target, actual(), phase)?;
+        if self.watch.revision()? != latest {
+            return Err(focus_scope::AFTER_REVISION.into());
+        }
+        Ok(())
     }
 
     fn verify_mode(
         &mut self,
         token: SelectionToken,
-        prepare_click: bool,
+        source: SelectionSource,
+        mode: VerifyMode,
     ) -> Result<SelectionToken, String> {
+        use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        let check_focus_deadline = || {
+            if let VerifyMode::Focus(deadline) = mode
+                && !action_tick_is_current(unsafe { GetTickCount64() }, deadline)
+            {
+                return Err("Semantic focus deadline expired");
+            }
+            Ok(())
+        };
         let mut generation = self
             .retained
             .take()
             .ok_or("No active discovery generation")?;
-        if generation.scroll_mode
-            || (prepare_click && generation.click_prepared)
+        check_focus_deadline()?;
+        if let VerifyMode::Focus(_) = mode {
+            if self.fixture.is_some() {
+                return Err("Read-only fixture scope cannot focus".into());
+            }
+            if token.candidate.point_origin != PointOrigin::ProviderPoint {
+                return Err("Native focus requires a provider point".into());
+            }
+        }
+        if token.candidate.point_origin == PointOrigin::NeedsProviderPoint
+            || generation
+                .resolved_point
+                .is_some_and(|resolved| resolved != token)
+            || generation.scroll_mode
+            || (mode != VerifyMode::ReadOnly && generation.saved_labels.is_some())
+            || generation
+                .click_prepared
+                .is_some_and(|prepared| mode != VerifyMode::ReadOnly || (token, source) != prepared)
             || token.worker_epoch != generation.epoch
             || token.generation != generation.generation
             || token.window != generation.snapshot_window
@@ -1206,26 +2011,56 @@ impl ProbeSession {
         if retained.candidate != token.candidate {
             return Err("Candidate evidence changed".into());
         }
+        let id = token.candidate.target.id;
+        let from_search = source == SelectionSource::Search;
+        if from_search
+            && (generation.saved_labels.is_some()
+                || !clickless_core::hints::alias_book::can_label(&retained.candidate)
+                || !generation.search_witnesses.includes(id))
+        {
+            return Err(NAME_CHANGED.into());
+        }
         let started = Instant::now();
         let window = generation.window;
         self.check_fixture_scope(window)?;
         integrity::check_window(window.0).map_err(|error| error.to_string())?;
         let revision = token.window.revision;
-        self.guard(window, started, revision)?;
+        let check_scope = || {
+            if let VerifyMode::Focus(_) = mode {
+                guard(
+                    window,
+                    started,
+                    &self.watch,
+                    revision,
+                    Some(focus_scope::Phase::BeforeDispatch),
+                )
+            } else {
+                self.guard(window, started, revision)
+            }
+        };
+        check_scope()?;
         if WindowIdentity::capture(window)? != generation.identity
             || window_bounds(window)? != generation.window_bounds
             || super::display::displays() != generation.displays
         {
             return Err("Native window or display identity changed".into());
         }
+        if let Some(board) = &generation.saved_labels {
+            board.verify(&self.automation, &generation, retained, &check_scope)?;
+        }
         let element = &retained.element;
+        if let VerifyMode::Focus(_) = mode
+            && !unsafe { element.CurrentIsKeyboardFocusable() }.is_ok_and(|v| v.as_bool())
+        {
+            return Err("Selected control is not keyboard focusable".into());
+        }
         let (x, y) = token.candidate.point;
         let point = POINT {
             x: i32::try_from(x).map_err(|_| "Invalid native point")?,
             y: i32::try_from(y).map_err(|_| "Invalid native point")?,
         };
         let monitors: Vec<_> = generation.displays.iter().map(|d| d.rect).collect();
-        let live = unsafe {
+        unsafe {
             if !element
                 .CurrentIsEnabled()
                 .map_err(|_| "Native state unavailable")?
@@ -1242,16 +2077,48 @@ impl ProbeSession {
             {
                 return Err("Native element changed".into());
             }
-            element
-                .CurrentBoundingRectangle()
-                .map_err(|_| "Native bounds unavailable")?
-        };
-        let live = Rect::new(
-            i64::from(live.left),
-            i64::from(live.top),
-            i64::from(live.right) - i64::from(live.left),
-            i64::from(live.bottom) - i64::from(live.top),
-        );
+        }
+        // Recheck type and identity before reading one result name, then
+        // perform the final geometry/point/hit checks. Click repeats it
+        // after hover. Default labels and aliases stay name-free here.
+        if from_search {
+            let policy = search_policy::authorize(generation.identity)?;
+            if generation.search_policy.as_ref() != Some(&policy) {
+                return Err(POLICY_UNAVAILABLE.into());
+            }
+            check_scope()?;
+            if policy.needs_identity()
+                && !unsafe { element.CurrentProcessId() }
+                    .is_ok_and(|pid| u32::try_from(pid).ok() == Some(generation.identity.pid))
+            {
+                return Err(NAME_CHANGED.into());
+            }
+            if live_runtime_id(element).as_ref() != Some(&retained.runtime_id) {
+                return Err(NAME_CHANGED.into());
+            }
+            check_focus_deadline()?;
+            let live_name = with_unprotected_search_name(
+                check_scope,
+                || live_password_status(element),
+                || live_search_name(element),
+            )?;
+            check_scope()?;
+            if search_policy::load()? != policy {
+                return Err(POLICY_UNAVAILABLE.into());
+            }
+            if !generation
+                .search_witnesses
+                .matches(id, live_name.as_deref())
+            {
+                return Err(NAME_CHANGED.into());
+            }
+        }
+        let live = current_element_bounds(element)?;
+        if let Some(original) = retained.deferred_bounds
+            && (live != original || live_password_status(element) != retained.protection)
+        {
+            return Err("Native point target changed after resolution".into());
+        }
         if visible_bounds(live, generation.window_bounds, &monitors, (x, y))
             != Some(token.candidate.target.bounds)
             || live_runtime_id(element).as_ref() != Some(&retained.runtime_id)
@@ -1263,11 +2130,14 @@ impl ProbeSession {
             // A live hit at the old point is not sufficient if the provider's
             // actionable point has changed since discovery. Do not substitute
             // a newly reported point: it was not the selected evidence.
-            let current =
+            let current = if retained.deferred_bounds.is_some() {
+                live_clickable_point(element)
+            } else {
                 unsafe { element.GetCurrentPropertyValueEx(UIA_ClickablePointPropertyId, true) }
                     .ok()
                     .and_then(|value| decode_point(&value))
-                    .or_else(|| live_clickable_point(element));
+                    .or_else(|| live_clickable_point(element))
+            };
             if current != Some((x, y)) {
                 return Err("Native clickable point changed".into());
             }
@@ -1290,16 +2160,68 @@ impl ProbeSession {
         let walker =
             unsafe { self.automation.RawViewWalker() }.map_err(|_| "Raw UIA view unavailable")?;
         for hop in 0..=8 {
-            self.guard(window, started, revision)?;
+            check_focus_deadline()?;
+            check_scope()?;
             if unsafe { self.automation.CompareElements(element, &hit) }
                 .map_err(|_| "Native identity comparison failed")?
                 .as_bool()
             {
-                self.guard(window, started, revision)?;
+                check_scope()?;
                 self.check_fixture_scope(window)?;
-                if prepare_click {
-                    generation.click_prepared = true;
-                    self.retained = Some(generation);
+                if generation.saved_labels.is_some()
+                    && !unsafe { element.GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId, true) }
+                        .is_ok_and(|value| {
+                            value.vt() == VT_BOOL && bool::try_from(&value).ok() == Some(false)
+                        })
+                {
+                    return Err("Stale native selection".into());
+                }
+                check_scope()?;
+                match mode {
+                    VerifyMode::ReadOnly => {}
+                    VerifyMode::PrepareClick => {
+                        generation.click_prepared = Some((token, source));
+                        self.retained = Some(generation);
+                    }
+                    VerifyMode::Focus(_) => {
+                        check_focus_deadline()?;
+                        if [1, 2, 4, 5, 6, 0x10, 0x11, 0x12, 0x5b, 0x5c]
+                            .iter()
+                            .any(|&vk| unsafe { GetAsyncKeyState(vk) } < 0)
+                        {
+                            return Err("Held button or modifier prevents semantic focus".into());
+                        }
+                        check_scope()?;
+                        check_focus_deadline()?;
+                        // An in-flight UIA call cannot be recalled. No
+                        // retries, and an unmatched receipt fails closed.
+                        unsafe { element.SetFocus() }
+                            .map_err(|_| "Native focus delivery uncertain")?;
+                        let focused = unsafe { self.automation.GetFocusedElement() }
+                            .map_err(|_| "Native focus readback unavailable")?;
+                        if !unsafe { self.automation.CompareElements(element, &focused) }
+                            .is_ok_and(|v| v.as_bool())
+                            || live_runtime_id(&focused).as_ref() != Some(&retained.runtime_id)
+                        {
+                            return Err("Native focus did not resolve to selected control".into());
+                        }
+                        check_focus_deadline()?;
+                        if WindowIdentity::capture(window)? != generation.identity
+                            || window_bounds(window)? != generation.window_bounds
+                            || super::display::displays() != generation.displays
+                        {
+                            return Err("Native window or display identity changed".into());
+                        }
+                        let completion = self.check_focus_completion(
+                            window,
+                            started,
+                            revision,
+                            generation.identity,
+                            HWND(hit_window),
+                        );
+                        check_focus_deadline()?;
+                        completion?;
+                    }
                 }
                 return Ok(token);
             }
@@ -1335,6 +2257,36 @@ pub fn inspect() -> Result<ProbeStats, String> {
 
 #[cfg(test)]
 mod walker_boundary_tests {
+    #[test]
+    fn ordinary_window_root_fetches_only_role_and_protection_but_actions_keep_full_evidence() {
+        use ::windows::Win32::UI::Accessibility::{UIA_PaneControlTypeId, UIA_WindowControlTypeId};
+        assert_eq!(
+            ORDINARY_ROOT_PROBE,
+            [UIA_ControlTypePropertyId, UIA_IsPasswordPropertyId]
+        );
+        for class in [
+            UIA_WindowControlTypeId,
+            UIA_PaneControlTypeId,
+            UIA_GroupControlTypeId,
+        ] {
+            assert!(!ordinary_root_needs_candidate_cache(class));
+        }
+        for class in [
+            UIA_ButtonControlTypeId,
+            UIA_EditControlTypeId,
+            UIA_DocumentControlTypeId,
+        ] {
+            assert!(ordinary_root_needs_candidate_cache(class));
+        }
+        for property in ORDINARY_ROOT_PROBE.into_iter().chain([
+            UIA_BoundingRectanglePropertyId,
+            UIA_ClickablePointPropertyId,
+            UIA_RuntimeIdPropertyId,
+        ]) {
+            assert!(CANDIDATE_PROPERTIES.contains(&property));
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -1353,5 +2305,116 @@ mod walker_boundary_tests {
         assert!(optional_element(Err(Error::empty())).unwrap().is_none());
         assert!(optional_element(Err(Error::from_hresult(HRESULT(-2147467261)))).is_err());
         assert!(optional_element(Err(Error::from_hresult(HRESULT(-2147467259)))).is_err());
+    }
+}
+
+#[cfg(test)]
+mod private_search_name_tests {
+    use super::{cached_search_eligibility, with_unprotected_search_name};
+    use std::cell::Cell;
+
+    #[test]
+    fn contradictory_cache_never_falls_back_even_with_missing_metadata() {
+        assert_eq!(cached_search_eligibility([Some(true); 4]), Some(true));
+        assert_eq!(
+            cached_search_eligibility([Some(true), None, Some(false), None]),
+            Some(false)
+        );
+        assert_eq!(
+            cached_search_eligibility([None, Some(true), Some(true), None]),
+            None
+        );
+    }
+
+    #[test]
+    fn unknown_or_protected_name_and_scope_change_do_not_issue_the_name_read() {
+        for password in [None, Some(true)] {
+            assert_eq!(
+                with_unprotected_search_name(
+                    || Ok(()),
+                    || password,
+                    || -> Option<()> { panic!("protected or unknown name was read") }
+                )
+                .unwrap(),
+                None
+            );
+        }
+        let checks = Cell::new(0);
+        let changed = || {
+            let count = checks.get();
+            checks.set(count + 1);
+            if count == 0 {
+                Ok(())
+            } else {
+                Err("focus changed".into())
+            }
+        };
+        assert!(
+            with_unprotected_search_name(
+                changed,
+                || Some(false),
+                || -> Option<()> { panic!("name was read after focus changed") }
+            )
+            .is_err()
+        );
+        assert_eq!(checks.get(), 2);
+    }
+
+    #[test]
+    fn current_explicitly_unprotected_name_read_occurs_after_checks() {
+        let checks = Cell::new(0);
+        let output = with_unprotected_search_name(
+            || {
+                checks.set(checks.get() + 1);
+                Ok(())
+            },
+            || {
+                assert_eq!(checks.get(), 1);
+                Some(false)
+            },
+            || {
+                assert_eq!(checks.get(), 2);
+                Some("fixture")
+            },
+        )
+        .unwrap();
+        assert_eq!(output, Some("fixture"));
+    }
+}
+
+#[cfg(test)]
+mod scroll_resume_native_tests {
+    use super::*;
+
+    #[test]
+    fn optional_scroll_settings_are_accepted_and_restored_by_native_uia() {
+        let _apartment = Apartment::initialize().unwrap();
+        let automation: IUIAutomation2 =
+            unsafe { CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) }.unwrap();
+        unsafe {
+            automation.SetConnectionTimeout(200).unwrap();
+            automation.SetTransactionTimeout(350).unwrap();
+            // Report the preceding failed version's setting without forcing
+            // a specific rejection mode on every supported Windows build.
+            let old_connection = automation.SetConnectionTimeout(40).is_ok();
+            let old_transaction = automation.SetTransactionTimeout(40).is_ok();
+            let prior_connection_readback = automation.ConnectionTimeout().unwrap();
+            let prior_transaction_readback = automation.TransactionTimeout().unwrap();
+            eprintln!(
+                "UIA 40ms check: connection_ok={old_connection} transaction_ok={old_transaction} connection_readback={prior_connection_readback} transaction_readback={prior_transaction_readback}"
+            );
+            automation.SetConnectionTimeout(200).unwrap();
+            automation.SetTransactionTimeout(350).unwrap();
+        }
+        let readback = with_scroll_resume_timeouts(&automation, || unsafe {
+            (
+                automation.ConnectionTimeout().unwrap(),
+                automation.TransactionTimeout().unwrap(),
+            )
+        })
+        .unwrap();
+        assert_eq!(readback, Some((50, 50)));
+        assert_eq!(unsafe { automation.ConnectionTimeout() }.unwrap(), 200);
+        assert_eq!(unsafe { automation.TransactionTimeout() }.unwrap(), 350);
     }
 }
