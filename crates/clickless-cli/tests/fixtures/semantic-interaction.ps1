@@ -6,17 +6,19 @@ param(
     [switch]$DiscoverOnly,
     [switch]$ClickFollowOnly,
     [switch]$DirectSearchOnly,
+    [switch]$DoubleClickOnly,
+    [switch]$ControlClickOnly,
     [string]$ExpectedSha,
     [string]$ExpectedPrHead
 )
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true') { throw 'Interaction fixture requires an isolated GitHub Actions desktop' }
-$selectedLanes = @($ParityOnly, $MixedDpiOnly, $ClickFollowOnly, $DiscoverOnly, $DirectSearchOnly) |
+$selectedLanes = @($ParityOnly, $MixedDpiOnly, $ClickFollowOnly, $DiscoverOnly, $DirectSearchOnly, $DoubleClickOnly, $ControlClickOnly) |
     Where-Object { $_.IsPresent }
 if (@($selectedLanes).Count -gt 1) {
     throw 'Choose one isolated interaction lane'
 }
-if ($MixedDpiOnly -or $DiscoverOnly -or $DirectSearchOnly) {
+if ($MixedDpiOnly -or $DiscoverOnly -or $DirectSearchOnly -or $DoubleClickOnly -or $ControlClickOnly) {
     if ($ExpectedSha -cnotmatch '^[a-f0-9]{40}$') { throw 'Selected lane requires the exact checkout SHA' }
     $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..\..\..')).Path
     $actualSha = git -C $repo rev-parse HEAD
@@ -54,6 +56,8 @@ Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 . (Join-Path $PSScriptRoot 'semantic-fixture-host.ps1')
 . (Join-Path $PSScriptRoot 'semantic-discover-evidence.ps1')
 if ($DiscoverOnly) { . (Join-Path $PSScriptRoot 'semantic-discover-benchmark.ps1') }
+if ($DoubleClickOnly) { . (Join-Path $PSScriptRoot 'semantic-double-click.ps1') }
+if ($ControlClickOnly) { . (Join-Path $PSScriptRoot 'semantic-control-click.ps1') }
 . (Join-Path $PSScriptRoot 'semantic-dpi-evidence.ps1')
 . (Join-Path $PSScriptRoot 'semantic-window-evidence.ps1')
 $oldDpi = [SemanticOracle]::SetThreadDpiAwarenessContext([IntPtr](-4))
@@ -597,9 +601,9 @@ try {
     $form.Show()
     # U+00E9 must match a plain 'test' query. Main move-only fixture remains unchanged.
     $targetText = if ($ParityOnly -or $DirectSearchOnly) { 'T' + [char]0x00e9 + 'st target' } else { 'Test target' }
-    $button = $form.AddButton($targetText)
+    $button = if ($DoubleClickOnly -or $ControlClickOnly) { $form.AddDoubleButton($targetText) } else { $form.AddButton($targetText) }
     $button.SetBounds(120, 70, 200, 80)
-    if ($ParityOnly -or $ClickFollowOnly -or $DirectSearchOnly) {
+    if ($ParityOnly -or $ClickFollowOnly -or $DirectSearchOnly -or $DoubleClickOnly -or $ControlClickOnly) {
         # U+0435 is Cyrillic, not an accented form of Latin e.
         $other = $form.AddButton('T' + [char]0x0435 + 'st decoy')
         $other.SetBounds(120, 165, 200, $(if ($ClickFollowOnly -or $DirectSearchOnly) { 66 } else { 65 }))
@@ -611,14 +615,14 @@ try {
     $env:CLICKLESS_SETTINGS_UI = 'native'
     $env:LOCALAPPDATA = $isolatedLocal
     $env:CLICKLESS_NO_DIALOG = '1'
-    if ($MixedDpiOnly -or $DiscoverOnly -or $DirectSearchOnly) {
+    if ($MixedDpiOnly -or $DiscoverOnly -or $DirectSearchOnly -or $DoubleClickOnly -or $ControlClickOnly) {
         $executableHash = (Get-SemanticEvidenceSha256 $Executable).ToLowerInvariant()
     }
-    if ($DirectSearchOnly -and $executableHash -cne $env:CLICKLESS_FIXTURE_SHA256) {
-        throw 'Direct Search fixture does not match the immutable build output'
+    if (($DirectSearchOnly -or $DoubleClickOnly -or $ControlClickOnly) -and $executableHash -cne $env:CLICKLESS_FIXTURE_SHA256) {
+        throw 'Selected fixture does not match the immutable build output'
     }
     $daemon = Start-Process -FilePath $Executable -ArgumentList @('--no-tray', '--config', ('"' + $config + '"')) -PassThru
-    if ($MixedDpiOnly -or $DiscoverOnly -or $DirectSearchOnly) {
+    if ($MixedDpiOnly -or $DiscoverOnly -or $DirectSearchOnly -or $DoubleClickOnly -or $ControlClickOnly) {
         $imagePath = [SemanticOracle]::ProcessImage($daemon.Handle)
         if (-not [SemanticOracle]::SameFile((Resolve-Path -LiteralPath $Executable).Path, $imagePath) -or
             (Get-SemanticEvidenceSha256 $imagePath).ToLowerInvariant() -cne $executableHash) {
@@ -661,6 +665,16 @@ try {
 
     if ($DiscoverOnly) {
         Invoke-SemanticDiscoverBenchmark
+        return
+    }
+
+    if ($ControlClickOnly) {
+        Invoke-SemanticControlClickFixture
+        return
+    }
+
+    if ($DoubleClickOnly) {
+        Invoke-SemanticDoubleClickFixture
         return
     }
 

@@ -12,7 +12,9 @@ use clickless_core::config::SemanticHotkey;
 use clickless_core::hints::Outcome;
 use clickless_core::hints::action::SemanticAction as Action;
 use clickless_core::hints::alias_book::ResolvedLabels;
-use clickless_core::hints::key_ownership::{KeyOwnership, Owner, PhysicalKeyId};
+use clickless_core::hints::key_ownership::{
+    ControlClickKeys, ControlRelease, KeyOwnership, Owner, PhysicalKeyId,
+};
 use clickless_core::hints::lifecycle::{Controller, Request, Scope};
 use clickless_core::hints::presentation::{
     SearchPanel, SemanticFrame, SemanticStatus, search_edit_frame, search_frame,
@@ -51,6 +53,7 @@ use clickless_core::hints::wire::payload::SelectionSource;
 const ESC: u32 = 0x1b;
 const BACKSPACE: u32 = 0x08;
 const ENTER: u32 = 0x0d;
+const LEFT_CONTROL: u32 = 0xa2;
 const TAB: u32 = 0x09;
 const FOCUS: u32 = 0x79; // F10, visible hints only.
 const SAVED: u32 = 0x7a; // F11, explicitly open Windows saved labels.
@@ -63,7 +66,7 @@ const HOME: u32 = 0x24;
 const END: u32 = 0x23;
 const DELETE: u32 = 0x2e;
 const PRIMARY_ARM: u32 = 0x70; // F1, change mode only on an already focused hint.
-const ERASE_WORD: u32 = 0x71; // F2, scoped to the active search editor.
+const ERASE_WORD: u32 = 0x71; // F2: erase in the editor, double on a highlighted result.
 const UNICODE: u32 = 0x72; // F3: Unicode in the editor, single/all in results.
 const F4: u32 = 0x73; // Right click in hints; half page up in Scroll.
 const F5: u32 = 0x74; // Middle click in hints; half page down in Scroll.
@@ -130,6 +133,7 @@ enum Intent {
     Backspace,
     ToggleClick(Button),
     TogglePrimaryOnFocus,
+    ToggleDoubleOnFocus,
     ToggleFocus,
     ToggleClickFollow,
     StartSearch,
@@ -144,6 +148,8 @@ enum Intent {
     ChangeSearchPage(PageTurn),
     ToggleSearchDensity,
     ActivateResult,
+    ControlClick,
+    ControlReleasedBeforeConfirmation,
     StartScroll,
     ChooseScrollDirection,
     ScrollDirection(ScrollDirection),
@@ -179,6 +185,7 @@ fn hex_virtual_key(vk: u8) -> char {
 struct Modifiers {
     shift: bool,
     other: bool,
+    left_control_only: bool,
 }
 
 impl Modifiers {
@@ -224,6 +231,8 @@ struct Capture {
     // A suppressed physical Shift may not be visible to GetAsyncKeyState.
     // Keep its ownership through cancel until the matching real release.
     result_shifts: [Option<PhysicalKeyId>; 2],
+    control_click_ready: bool,
+    control_keys: ControlClickKeys,
 }
 
 impl Capture {
@@ -251,6 +260,8 @@ impl Capture {
             result_focused: false,
             scroll_mode: false,
             result_shifts: [None; 2],
+            control_click_ready: false,
+            control_keys: ControlClickKeys::default(),
         }
     }
 
@@ -269,6 +280,7 @@ impl Capture {
         self.layout_fallback = false;
         self.scroll_mode = false;
         self.queue.clear();
+        self.control_keys.clear_disarm();
     }
 
     fn clear_results(&mut self) {
@@ -283,6 +295,7 @@ impl Capture {
         self.ordinary_targets = false;
         self.follow_targets = false;
         self.result_focused = false;
+        self.control_click_ready = false;
     }
 
     fn pending_matches_presentation(&self, search_editor_open: bool) -> bool {
@@ -334,6 +347,7 @@ impl Capture {
             Modifiers {
                 shift: false,
                 other: modifiers_held,
+                ..Modifiers::default()
             },
         )
     }
@@ -363,7 +377,7 @@ impl Capture {
             || !key.down
             || key.injected
             || key.vk != ENTER
-            || modifiers.any()
+            || (modifiers.any() && self.control_keys.held().is_none())
             || self.result_shifts.iter().any(Option::is_some)
             || !self.active
             || !self.ready
@@ -393,12 +407,93 @@ impl Capture {
             self.cancel();
         }
         if !key.down {
+            let unconfirmed = self.active
+                && self.ready
+                && self.control_click_ready
+                && self.queue.is_empty()
+                && !self.cancelled;
+            match self.control_keys.release(key.id, unconfirmed) {
+                ControlRelease::NotTracked => {}
+                ControlRelease::DisarmPaintedPrimary => {
+                    self.owners.up(key.id);
+                    self.control_click_ready = false;
+                    self.queue
+                        .push_back(Intent::ControlReleasedBeforeConfirmation);
+                    return Some(false);
+                }
+                ControlRelease::Retire => {
+                    self.owners.up(key.id);
+                    self.cancel();
+                    return Some(false);
+                }
+            }
             for slot in &mut self.result_shifts {
                 if *slot == Some(key.id) {
                     *slot = None;
                 }
             }
             return (self.owners.up(key.id) == Owner::Captured).then_some(true);
+        }
+        if self.control_keys.held() == Some(key.id) {
+            return Some(false); // Preserve the original physical Left Ctrl owner on repeats.
+        }
+        if self.active && self.control_keys.must_rearm() {
+            if key.vk == ENTER {
+                // Do not reinterpret a missed chord as a plain click or
+                // leak Enter into the app's default button on this board.
+                let decision = self.owners.down(key.id, Owner::Captured);
+                if decision.owner == Owner::Captured && decision.fresh {
+                    self.cancel();
+                }
+                return Some(decision.owner == Owner::Captured);
+            }
+            if key.vk == PRIMARY_ARM && !modifiers.any() && self.ready {
+                if !self.queue.is_empty() {
+                    // The disarmed frame has not been acknowledged yet.
+                    // Do not change modes on top of the unpainted state.
+                    return Some(
+                        self.owners.down(key.id, Owner::Captured).owner == Owner::Captured,
+                    );
+                }
+                self.control_keys.clear_disarm();
+            }
+        }
+        if self.active && self.control_keys.held().is_some() {
+            if key.vk == ENTER {
+                let decision = self.owners.down(key.id, Owner::Captured);
+                if decision.owner == Owner::Captured {
+                    if decision.fresh {
+                        if self.control_click_ready
+                            && self.queue.is_empty()
+                            && modifiers.left_control_only
+                        {
+                            self.control_click_ready = false;
+                            self.queue.push_back(Intent::ControlClick);
+                        } else {
+                            self.cancel();
+                        }
+                    }
+                    return Some(true);
+                }
+            }
+            self.cancel();
+            if key.vk == ESC {
+                return Some(self.owners.down(key.id, Owner::Captured).owner == Owner::Captured);
+            }
+            return None; // Unrelated user chord retains its ordinary ownership.
+        }
+        if key.vk == LEFT_CONTROL
+            && self.active
+            && self.control_click_ready
+            && self.queue.is_empty()
+            && self.owners.is_empty()
+            && !modifiers.any()
+        {
+            let decision = self.owners.down(key.id, Owner::Passthrough);
+            if decision.fresh {
+                self.control_keys.track(key.id);
+                return Some(false); // True passthrough: no synthetic Ctrl down or up at all.
+            }
         }
         let owned_shift = self.result_shifts.iter().any(Option::is_some);
         let ready_results = allowed
@@ -507,7 +602,7 @@ impl Capture {
         } else {
             None
         };
-        let primary_on_focus = key.vk == PRIMARY_ARM
+        let arm_on_focus = matches!(key.vk, PRIMARY_ARM | ERASE_WORD)
             && self.ready
             && self.result_focused
             && !self.query_mode
@@ -580,7 +675,7 @@ impl Capture {
                 || vim_letter.is_some()
                 || rechoose_scroll
                 || alternate_button.is_some()
-                || primary_on_focus
+                || arm_on_focus
                 || (!self.query_mode && !self.scroll_mode && matches!(key.vk, FOCUS | SAVED))
                 || result_navigation
                 || toggle_follow
@@ -656,8 +751,12 @@ impl Capture {
                 Intent::ToggleFocus
             } else if toggle_follow {
                 Intent::ToggleClickFollow
-            } else if primary_on_focus {
-                Intent::TogglePrimaryOnFocus
+            } else if arm_on_focus {
+                if key.vk == ERASE_WORD {
+                    Intent::ToggleDoubleOnFocus
+                } else {
+                    Intent::TogglePrimaryOnFocus
+                }
             } else if let Some(button) = alternate_button {
                 Intent::ToggleClick(button)
             } else if change_density {
@@ -724,6 +823,8 @@ enum Command {
         keep_for_follow: bool,
     },
     PrepareClick(Verify),
+    VerifyFirstDouble(Verify),
+    VerifySecondDouble(Verify),
     ResolvePoint {
         token: SelectionToken,
         until: Instant,
@@ -784,6 +885,8 @@ enum Reply {
     Verified(Result<SelectionToken, String>),
     PointResolved(Result<SelectionToken, String>),
     ClickPrepared(Result<SelectionToken, String>),
+    FirstDoubleVerified(Result<SelectionToken, String>),
+    SecondDoubleVerified(Result<SelectionToken, String>),
     Searched(Result<SearchAnswer, String>),
     SavedLabels(Result<ResolvedLabels, String>),
     Scrolled(Result<ScrollReceipt, String>),
@@ -865,6 +968,34 @@ fn take_fixture_fault() -> Result<Option<FixtureFault>, String> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct DoubleContinuation {
+    token: SelectionToken,
+    deadline: Instant,
+    swapped_buttons: bool,
+}
+
+impl DoubleContinuation {
+    fn matches(self, observed: SelectionToken, now: Instant, swapped_buttons: bool) -> bool {
+        now < self.deadline && observed == self.token && swapped_buttons == self.swapped_buttons
+    }
+}
+
+fn click_modifiers_current(control: bool) -> bool {
+    if control {
+        crate::output_enigo::only_left_control_held()
+    } else {
+        [0x10, 0x11, 0x12, 0x5b, 0x5c]
+            .iter()
+            .all(|vk| unsafe { GetAsyncKeyState(*vk) } >= 0)
+    }
+}
+
+fn swap_buttons() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+    (unsafe { GetSystemMetrics(SM_SWAPBUTTON) }) != 0
+}
+
 struct Session {
     #[cfg(feature = "test-fixture-target")]
     fixture_fault: Option<FixtureFault>,
@@ -887,6 +1018,8 @@ struct Session {
     // Daemon's independently verified native hit; terminal Focus only.
     focus_native_hit: Option<usize>,
     click_positioned: bool,
+    double_second: Option<DoubleContinuation>,
+    modified_primary: bool,
     click_follow: bool,
     click_followups: u8,
     query: Option<QueryDraft>,
@@ -1026,6 +1159,12 @@ impl Runtime {
                     other: [0x11, 0x12, 0x5b, 0x5c]
                         .iter()
                         .any(|vk| unsafe { GetAsyncKeyState(*vk) } < 0),
+                    // The hook precedes the update for its *current* key.
+                    // For an Enter event we sample the already-held modifiers,
+                    // never infer the transition of the Ctrl key being processed.
+                    left_control_only: key.vkCode == ENTER
+                        && self.capture.control_keys.held().is_some()
+                        && crate::output_enigo::only_left_control_held(),
                 }
             } else {
                 Modifiers::default()
@@ -1403,6 +1542,23 @@ impl Runtime {
                                 break;
                             }
                         }
+                        Command::VerifyFirstDouble(verify) => {
+                            let result = worker.verify_first_double(
+                                verify.token,
+                                verify.source,
+                                verify.until,
+                            );
+                            let failed = result.is_err();
+                            if reply_tx.send(Reply::FirstDoubleVerified(result)).is_err() || failed
+                            {
+                                break;
+                            }
+                        }
+                        Command::VerifySecondDouble(verify) => {
+                            let result = worker.verify(verify.token, verify.source, verify.until);
+                            let _ = reply_tx.send(Reply::SecondDoubleVerified(result));
+                            break;
+                        }
                         Command::Focus(verify) => {
                             let result = worker.focus(verify.token, verify.source, verify.until);
                             let _ = reply_tx.send(Reply::Focused(result));
@@ -1515,6 +1671,8 @@ impl Runtime {
             resolving_point: false,
             focus_native_hit: None,
             click_positioned: false,
+            double_second: None,
+            modified_primary: false,
             click_follow: false,
             click_followups: 0,
             query: None,
@@ -1624,7 +1782,9 @@ impl Runtime {
                 Some(&status),
             )?
         } else {
-            let text = if search_position.is_some() {
+            let text = if self.capture.control_keys.must_rearm() {
+                "ctrl released / f1 rearm / enter closes".into()
+            } else if search_position.is_some() {
                 ranked_status(show_focus_action)?
             } else if session.click_follow {
                 session
@@ -1637,7 +1797,7 @@ impl Runtime {
                     ""
                 };
                 let arm = if show_focus_action && session.action == Action::Move {
-                    " / f1 left"
+                    " / f1 left f2 dbl"
                 } else {
                     ""
                 };
@@ -1734,6 +1894,11 @@ impl Runtime {
         self.capture.ordinary_targets = spatial_targets && !session.saved_board;
         self.capture.follow_targets = self.capture.ordinary_targets || ranked_targets;
         self.capture.result_focused = result_focused;
+        self.capture.control_click_ready = result_focused
+            && !session.saved_board
+            && !session.scroll_mode
+            && !session.click_follow
+            && session.action == Action::Click(Button::Left);
         self.capture.ready = true;
         #[cfg(feature = "test-fixture-target")]
         if self.fixture_input.is_some() {
@@ -1756,6 +1921,40 @@ impl Runtime {
                     ))
         {
             return Err("Saved labels move only; reopen standard hints for actions".into());
+        }
+        // Double-click belongs to the already highlighted target and a
+        // separate Enter. Typing a label, editing, or moving focus never
+        // carries the armed action to another target.
+        if session.action == Action::DoubleClick
+            && !matches!(intent, Intent::ActivateResult | Intent::ToggleDoubleOnFocus)
+        {
+            session.action = Action::Move;
+            if matches!(
+                intent,
+                Intent::Letter(_) | Intent::Backspace | Intent::ToggleClickFollow
+            ) {
+                return self.redraw();
+            }
+        }
+        if intent == Intent::ControlReleasedBeforeConfirmation {
+            if session.action != Action::Click(Button::Left)
+                || !self.capture.control_keys.must_rearm()
+                || !self.controller.touch(scope, now)
+            {
+                return Err(
+                    "Released Control-click no longer belongs to the painted target".into(),
+                );
+            }
+            session.action = Action::Move;
+            session.click_follow = false;
+            self.redraw()?;
+            #[cfg(feature = "test-fixture-target")]
+            if self.fixture_input.is_some() {
+                crate::gui_error::log_event(
+                    "semantic fixture: released Ctrl before confirmation; primary disarmed",
+                );
+            }
+            return Ok(());
         }
         if intent == Intent::ToggleClickFollow {
             if session.saved_board
@@ -2132,7 +2331,21 @@ impl Runtime {
                 self.capture.clear_results();
                 return self.redraw_with_focus(edge_focus, None);
             }
-            Intent::ActivateResult => {
+            Intent::ActivateResult | Intent::ControlClick => {
+                if intent == Intent::ControlClick {
+                    if session.action != Action::Click(Button::Left)
+                        || session.saved_board
+                        || session.scroll_mode
+                        || session.click_follow
+                        || self.capture.control_keys.held().is_none()
+                        || !crate::output_enigo::only_left_control_held()
+                    {
+                        return Err(
+                            "Control-click requires the same scoped physical modifier".into()
+                        );
+                    }
+                    session.modified_primary = true;
+                }
                 let focused = session
                     .presentation
                     .as_ref()
@@ -2165,7 +2378,9 @@ impl Runtime {
                 session.focused_match = None;
                 self.controller.backspace(scope, now)
             }
-            Intent::Activate | Intent::ActivateSearch => {
+            Intent::Activate
+            | Intent::ActivateSearch
+            | Intent::ControlReleasedBeforeConfirmation => {
                 return Err("Unexpected semantic activation".into());
             }
             Intent::ToggleFocus => {
@@ -2176,7 +2391,7 @@ impl Runtime {
                 session.action = session.action.toggle(button);
                 return self.redraw();
             }
-            Intent::TogglePrimaryOnFocus => {
+            Intent::TogglePrimaryOnFocus | Intent::ToggleDoubleOnFocus => {
                 let Some(focused) = session.focused_match else {
                     return Err("Primary mode needs a currently focused result".into());
                 };
@@ -2193,7 +2408,13 @@ impl Runtime {
                 }
                 // Keep the exact visibly focused badge on the same page.
                 // No token is created; only a separate Enter can select it.
-                session.action = session.action.toggle(Button::Left);
+                let double = intent == Intent::ToggleDoubleOnFocus;
+                session.action = if double {
+                    session.click_follow = false;
+                    session.action.toggle_double()
+                } else {
+                    session.action.toggle(Button::Left)
+                };
                 self.redraw()?;
                 if self.session.as_ref().and_then(|s| s.focused_match) != Some(focused)
                     || !self.capture.result_focused
@@ -2202,9 +2423,11 @@ impl Runtime {
                 }
                 #[cfg(feature = "test-fixture-target")]
                 if self.fixture_input.is_some() {
-                    crate::gui_error::log_event(
-                        "semantic fixture: primary mode repainted same focus",
-                    );
+                    crate::gui_error::log_event(if double {
+                        "semantic fixture: double mode repainted same focus"
+                    } else {
+                        "semantic fixture: primary mode repainted same focus"
+                    });
                 }
                 return Ok(());
             }
@@ -2311,7 +2534,18 @@ impl Runtime {
             source: session.selection_source(),
         };
         let command = match session.action {
-            Action::Click(_) => Command::PrepareClick(verify),
+            Action::Click(_) | Action::DoubleClick => {
+                if (session.action == Action::DoubleClick || session.modified_primary)
+                    && (token.candidate.is_password
+                        || matches!(
+                            token.candidate.role,
+                            SemanticRole::Edit | SemanticRole::Document
+                        ))
+                {
+                    return Err("Compound click unavailable on text or protected targets".into());
+                }
+                Command::PrepareClick(verify)
+            }
             Action::Move => Command::Verify {
                 request: verify,
                 keep_for_follow: false,
@@ -2478,6 +2712,8 @@ impl Runtime {
             | Reply::PointResolved(_)
             | Reply::Scrolled(_)
             | Reply::ClickPrepared(_)
+            | Reply::FirstDoubleVerified(_)
+            | Reply::SecondDoubleVerified(_)
             | Reply::Focused(_) => ReplyPhase::Verification,
             Reply::Searched(_) | Reply::SavedLabels(_) => unreachable!(),
         };
@@ -2769,7 +3005,7 @@ impl Runtime {
             }
             Reply::ClickPrepared(result) => {
                 if session.scroll_mode
-                    || !matches!(session.selected_action, Some(Action::Click(_)))
+                    || !session.action.requires_hover()
                     || session.selected_action != Some(session.action)
                     || session.click_positioned
                 {
@@ -2784,11 +3020,13 @@ impl Runtime {
                     return Err("Click preparation did not match selection".into());
                 }
                 let until = session.verify_until.ok_or("Unexpected click preparation")?;
-                let point = self.watch.checked_point(&session.local, token)?;
+                let point = if session.action == Action::DoubleClick || session.modified_primary {
+                    self.watch.checked_uncaptured_point(&session.local, token)?
+                } else {
+                    self.watch.checked_point(&session.local, token)?
+                };
                 if !boundary.permits(phase, Instant::now())
-                    || [0x10, 0x11, 0x12, 0x5b, 0x5c]
-                        .iter()
-                        .any(|vk| unsafe { GetAsyncKeyState(*vk) } < 0)
+                    || !click_modifiers_current(session.modified_primary)
                 {
                     return Err("Semantic click preparation interrupted".into());
                 }
@@ -2799,17 +3037,126 @@ impl Runtime {
                 }
                 session.click_positioned = true;
                 // Same original deadline; a second UIA check after hover.
+                let request = Verify {
+                    token,
+                    until,
+                    source: session.selection_source(),
+                };
+                let command = if session.action == Action::DoubleClick {
+                    Command::VerifyFirstDouble(request)
+                } else {
+                    Command::Verify {
+                        request,
+                        keep_for_follow: session.may_follow_click(token),
+                    }
+                };
                 session
                     .commands
-                    .try_send(Command::Verify {
-                        request: Verify {
-                            token,
-                            until,
-                            source: session.selection_source(),
-                        },
-                        keep_for_follow: session.may_follow_click(token),
-                    })
+                    .try_send(command)
                     .map_err(|_| "Post-move click verification unavailable".to_string())?;
+                Ok(())
+            }
+            Reply::FirstDoubleVerified(result) => {
+                if session.scroll_mode
+                    || session.saved_board
+                    || session.double_second.is_some()
+                    || session.action != Action::DoubleClick
+                    || session
+                        .action
+                        .verified(session.selected_action, session.click_positioned)
+                        != Ok(Action::DoubleClick)
+                {
+                    return Err("Unexpected first double-click receipt".into());
+                }
+                let observed = result?;
+                let scope = session.scope.ok_or("Semantic scope missing")?;
+                let until = session
+                    .verify_until
+                    .ok_or("Double-click deadline missing")?;
+                let requested = self
+                    .controller
+                    .selection()
+                    .ok_or("Double-click selection missing")?;
+                let token = self
+                    .controller
+                    .take_verified(requested, scope, millis(clock), Some(observed))
+                    .ok_or("First double-click verification did not match")?;
+                let point = self.watch.checked_uncaptured_point(&session.local, token)?;
+                use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
+                let system_ms = unsafe { GetDoubleClickTime() };
+                let swapped_buttons = swap_buttons();
+                let first_started = Instant::now();
+                let deadline = clickless_core::hints::action::double_click_deadline(
+                    first_started,
+                    until,
+                    system_ms,
+                )
+                .ok_or("First double-click deadline expired")?;
+                if !boundary.permits(phase, first_started) {
+                    return Err("First double-click interrupted".into());
+                }
+                // Each tap uses the existing exact physical down/up path.
+                // No held mouse state is carried between worker turns.
+                out.click_verified_primary_until(point.0, point.1, swapped_buttons, deadline)?;
+                session.double_second = Some(DoubleContinuation {
+                    token,
+                    deadline,
+                    swapped_buttons,
+                });
+                session.verify_until = Some(deadline);
+                #[cfg(feature = "test-fixture-target")]
+                if self.fixture_input.is_some() {
+                    crate::gui_error::log_event(
+                        "semantic fixture: first double-click tap delivered",
+                    );
+                }
+                let request = Verify {
+                    token,
+                    until: deadline,
+                    source: session.selection_source(),
+                };
+                session
+                    .commands
+                    .try_send(Command::VerifySecondDouble(request))
+                    .map_err(|_| "Second double-click verification unavailable".to_string())?;
+                Ok(())
+            }
+            Reply::SecondDoubleVerified(result) => {
+                let observed = result?;
+                let continuation = session
+                    .double_second
+                    .ok_or("Second double-click was not armed")?;
+                if session.action != Action::DoubleClick
+                    || session.selected_action != Some(Action::DoubleClick)
+                    || session.scroll_mode
+                    || session.saved_board
+                {
+                    return Err("Unexpected second double-click receipt".into());
+                }
+                let point = self
+                    .watch
+                    .checked_uncaptured_point(&session.local, continuation.token)?;
+                let now = Instant::now();
+                if !boundary.permits(phase, now)
+                    || !continuation.matches(observed, now, swap_buttons())
+                {
+                    return Err("Second double-click expired or target changed".into());
+                }
+                // Do not reposition, click elsewhere, or retry. The output
+                // path requires the exact cursor and no held mouse/modifiers.
+                out.click_verified_primary_until(
+                    point.0,
+                    point.1,
+                    continuation.swapped_buttons,
+                    continuation.deadline,
+                )?;
+                #[cfg(feature = "test-fixture-target")]
+                if self.fixture_input.is_some() {
+                    crate::gui_error::log_event(
+                        "semantic fixture: second double-click tap delivered",
+                    );
+                }
+                self.stop();
                 Ok(())
             }
             Reply::Verified(result) => {
@@ -2831,12 +3178,14 @@ impl Runtime {
                     .controller
                     .take_verified(requested, scope, millis(clock), Some(observed))
                     .ok_or("Semantic verification did not match")?;
-                let point = self.watch.checked_point(&session.local, token)?;
+                let point = if session.modified_primary {
+                    self.watch.checked_uncaptured_point(&session.local, token)?
+                } else {
+                    self.watch.checked_point(&session.local, token)?
+                };
                 if Instant::now() >= until
                     || !boundary.permits(phase, Instant::now())
-                    || [0x10, 0x11, 0x12, 0x5b, 0x5c]
-                        .iter()
-                        .any(|vk| unsafe { GetAsyncKeyState(*vk) } < 0)
+                    || !click_modifiers_current(session.modified_primary)
                 {
                     return Err("Semantic point expired or interrupted before output".into());
                 }
@@ -2849,6 +3198,20 @@ impl Runtime {
                     Action::Click(button) => {
                         // A failed or uncertain delivery must never start a new
                         // board. This call sends only the already verified click.
+                        if session.modified_primary {
+                            if button != Button::Left || self.capture.control_keys.held().is_none()
+                            {
+                                return Err("Control-click modifier or intent changed".into());
+                            }
+                            out.click_verified_control_until(
+                                point.0,
+                                point.1,
+                                swap_buttons(),
+                                until,
+                            )?;
+                            self.stop();
+                            return Ok(());
+                        }
                         out.click_verified_physical_button(point.0, point.1, button)?;
                         if session.may_follow_click(token) {
                             return self.continue_after_click(clock);
@@ -2861,7 +3224,9 @@ impl Runtime {
                             return Err("Semantic move expired during native readback".into());
                         }
                     }
-                    Action::Focus => return Err("Native focus needs an independent receipt".into()),
+                    Action::Focus | Action::DoubleClick => {
+                        return Err("Native focus or double-click needs its own receipt".into());
+                    }
                 }
                 self.stop();
                 Ok(())
@@ -3046,7 +3411,10 @@ impl Runtime {
             }
             if let Some(scope) = session.scope {
                 self.controller.invalidate_if_changed(scope, millis(clock));
-                if self.controller.snapshot().is_none() && self.controller.selection().is_none() {
+                if self.controller.snapshot().is_none()
+                    && self.controller.selection().is_none()
+                    && session.double_second.is_none()
+                {
                     return Err("Semantic session expired".into());
                 }
             }
@@ -3112,6 +3480,10 @@ impl Runtime {
             .map(|session| session.local.activation_stamp())
             .or(self.activation_stamp);
         if let Err(error) = self.pump_inner(clock, allowed, out) {
+            let double_started = self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.double_second.is_some());
             self.stop();
             crate::gui_error::log_event(&format!("semantic session cancelled: {error}"));
             if allowed && let Some(origin) = notice_origin {
@@ -3119,6 +3491,7 @@ impl Runtime {
                     NAME_CHANGED => SemanticStatus::SearchChanged,
                     SEARCH_BLOCKED => SemanticStatus::SearchExcluded,
                     POLICY_UNAVAILABLE => SemanticStatus::SearchPolicyUnavailable,
+                    _ if double_started => SemanticStatus::SecondClickStopped,
                     _ => SemanticStatus::Unavailable,
                 };
                 let _ = self.status(status, origin);
@@ -3275,7 +3648,8 @@ mod tests {
             key(ENTER, true, false),
             Modifiers {
                 shift: false,
-                other: true
+                other: true,
+                ..Modifiers::default()
             },
             true
         ));
@@ -3975,6 +4349,7 @@ mod tests {
             let chord = Modifiers {
                 shift: false,
                 other,
+                ..Modifiers::default()
             };
             assert_eq!(
                 capture.key_with_modifiers(key(trigger, true, false), allowed, false, chord),
@@ -4000,12 +4375,127 @@ mod tests {
         let external = Modifiers {
             shift: true,
             other: false,
+            ..Modifiers::default()
         };
         assert_eq!(
             capture.key_with_modifiers(key(TAB, true, false), true, false, external),
             None
         );
         assert!(capture.cancelled && capture.queue.is_empty());
+    }
+
+    #[test]
+    fn armed_control_click_passthrough_bypasses_legacy_tap_and_requires_exact_modifier() {
+        let eligible = || {
+            let mut cap = Capture::new(ACTIVATION);
+            cap.active = true;
+            cap.ready = true;
+            cap.control_click_ready = true;
+            cap
+        };
+        let sole_left = Modifiers {
+            other: true,
+            left_control_only: true,
+            ..Modifiers::default()
+        };
+        let mut cap = eligible();
+        assert_eq!(
+            cap.key(key(LEFT_CONTROL, true, false), true, false, false),
+            Some(false)
+        );
+        assert_eq!(
+            cap.key(key(LEFT_CONTROL, true, false), true, false, true),
+            Some(false)
+        );
+        for pressed in [true, true, false] {
+            assert_eq!(
+                cap.key_with_modifiers(key(ENTER, pressed, false), true, false, sole_left),
+                Some(true)
+            );
+        }
+        assert_eq!(cap.queue.pop_front(), Some(Intent::ControlClick));
+        assert!(cap.queue.is_empty());
+        assert_eq!(
+            cap.key(key(LEFT_CONTROL, false, false), true, false, false),
+            Some(false)
+        );
+        assert!(cap.cancelled && cap.owners.is_empty() && cap.control_keys.held().is_none());
+
+        let mut cap = eligible();
+        assert_eq!(
+            cap.key(key(LEFT_CONTROL, true, false), true, false, false),
+            Some(false)
+        );
+        assert_eq!(
+            cap.key(key(ENTER, true, false), true, false, true),
+            Some(true)
+        );
+        assert!(cap.cancelled && cap.queue.is_empty()); // right Ctrl/Alt/Win does not replace left
+        assert_eq!(
+            cap.key(key(LEFT_CONTROL, false, false), true, false, false),
+            Some(false)
+        );
+        assert_eq!(
+            cap.key(key(ENTER, false, false), true, false, false),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn control_release_before_enter_disarms_and_cannot_click_or_leak_enter() {
+        let mut cap = Capture::new(ACTIVATION);
+        cap.active = true;
+        cap.ready = true;
+        cap.control_click_ready = true;
+        assert_eq!(
+            cap.key(key(LEFT_CONTROL, true, false), true, false, false),
+            Some(false)
+        );
+        assert_eq!(
+            cap.key(key(LEFT_CONTROL, false, false), true, false, false),
+            Some(false)
+        );
+        assert_eq!(
+            cap.queue.pop_front(),
+            Some(Intent::ControlReleasedBeforeConfirmation)
+        );
+        assert!(cap.active && cap.control_keys.must_rearm());
+        assert_eq!(
+            cap.key(key(ENTER, true, false), true, false, false),
+            Some(true)
+        );
+        assert_eq!(
+            cap.key(key(ENTER, false, false), true, false, false),
+            Some(true)
+        );
+        assert!(cap.cancelled && cap.queue.is_empty() && cap.owners.is_empty());
+    }
+
+    #[test]
+    fn f2_uses_only_one_arm_then_leaves_confirmation_to_enter() {
+        let mut capture = Capture::new(ACTIVATION);
+        capture.active = true;
+        capture.ready = true;
+        capture.result_focused = true;
+        capture.spatial_targets = true;
+        capture.ordinary_targets = true;
+        for down in [true, true, false] {
+            assert_eq!(
+                capture.key(key(ERASE_WORD, down, false), true, false, false),
+                Some(true)
+            );
+        }
+        assert_eq!(capture.queue.pop_front(), Some(Intent::ToggleDoubleOnFocus));
+        assert!(capture.queue.is_empty());
+        assert!(capture.owners.is_empty());
+        for down in [true, true, false] {
+            assert_eq!(
+                capture.key(key(ENTER, down, false), true, false, false),
+                Some(true)
+            );
+        }
+        assert_eq!(capture.queue.pop_front(), Some(Intent::ActivateResult));
+        assert!(capture.queue.is_empty() && capture.owners.is_empty());
     }
 
     #[test]
@@ -4387,6 +4877,7 @@ mod tests {
         let shift = Modifiers {
             shift: true,
             other: false,
+            ..Modifiers::default()
         };
         assert_eq!(
             c.key_with_modifiers(key(0xa0, true, false), true, false, plain),
@@ -4488,10 +4979,12 @@ mod tests {
         let unmodified = Modifiers {
             shift: false,
             other: false,
+            ..Modifiers::default()
         };
         let shift_held = Modifiers {
             shift: true,
             other: false,
+            ..Modifiers::default()
         };
         assert_eq!(
             capture.key_with_modifiers(key(shift, true, false), true, false, unmodified),

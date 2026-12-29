@@ -176,6 +176,19 @@ jobs:
         run: |
           & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-interaction.ps1" -Executable "$env:RUNNER_TEMP\semantic-fixture-bin\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence" -ClickFollowOnly
 
+      - name: Independent native double-click and stale-second-tap fixture
+        shell: powershell
+        env:
+          CLICKLESS_FIXTURE_SHA256: ${{ steps.semantic_fixture_build.outputs.sha256 }}
+        run: |
+          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-interaction.ps1" -Executable "$env:RUNNER_TEMP\semantic-fixture-bin\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence" -DoubleClickOnly -ExpectedSha (git rev-parse HEAD)
+      - name: Independent native Control-click and modifier-release fixture
+        shell: powershell
+        env:
+          CLICKLESS_FIXTURE_SHA256: ${{ steps.semantic_fixture_build.outputs.sha256 }}
+        run: |
+          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-interaction.ps1" -Executable "$env:RUNNER_TEMP\semantic-fixture-bin\clickless.exe" -Evidence "$env:RUNNER_TEMP\semantic-evidence" -ControlClickOnly -ExpectedSha (git rev-parse HEAD)
+
       - name: Independent WPF nested-scroll native fixture
         if: ${{ !cancelled() && steps.semantic_fixture_build.outcome == 'success' }}
         shell: pwsh

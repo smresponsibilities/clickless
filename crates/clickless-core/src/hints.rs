@@ -10,6 +10,7 @@ pub mod action;
 pub mod alias_book;
 pub mod aliases;
 pub mod allocator;
+pub mod drag_preview;
 pub mod geometry;
 pub mod key_ownership;
 pub mod lifecycle;

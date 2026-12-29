@@ -247,6 +247,27 @@ impl DaemonWatch {
         Ok((x, y))
     }
 
+    /// A native mouse-capture owner can redirect an otherwise valid point.
+    /// Never try to clear that user's/app's capture to complete a gesture.
+    pub fn checked_uncaptured_point(
+        &self,
+        expected: &DaemonScope,
+        token: SelectionToken,
+    ) -> Result<(i32, i32), String> {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GUITHREADINFO, GetGUIThreadInfo};
+
+        let point = self.checked_point(expected, token)?;
+        let mut gui: GUITHREADINFO = unsafe { std::mem::zeroed() };
+        gui.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+        if unsafe { GetGUIThreadInfo(expected.identity.thread, &mut gui) } == 0
+            || !gui.hwndCapture.is_null()
+        {
+            return Err("Native mouse is captured or its capture owner is unavailable".into());
+        }
+        self.still_current(expected)?;
+        Ok(point)
+    }
+
     pub fn checked_focus_hit(
         &self,
         expected: &DaemonScope,

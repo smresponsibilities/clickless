@@ -82,6 +82,7 @@ PARITY_STEPS = [
     "Independent search-to-click native fixture",
     "Independent direct Search and Hints activation fixture",
     "Independent same-window click follow-through fixture",
+    "Independent native double-click and stale-second-tap fixture",
     "Independent WPF nested-scroll native fixture",
     COMBINED_SCROLL_STEP,
 ]
@@ -131,6 +132,8 @@ def fixture_isolation_errors(source: str) -> list[str]:
         "Independent search-to-click native fixture",
         "Independent direct Search and Hints activation fixture",
         "Independent same-window click follow-through fixture",
+        "Independent native double-click and stale-second-tap fixture",
+        "Independent native Control-click and modifier-release fixture",
         "Independent WPF nested-scroll native fixture",
         COMBINED_SCROLL_STEP,
         "Edge semantic hook interaction oracle",
@@ -140,6 +143,18 @@ def fixture_isolation_errors(source: str) -> list[str]:
         body = steps.get(name, "")
         if staged not in body or r"$env:GITHUB_WORKSPACE\target\debug\clickless.exe" in body:
             errors.append(f"Windows oracle can launch mutable Cargo output: {name!r}")
+        if name == "Independent native double-click and stale-second-tap fixture" and (
+            "-DoubleClickOnly -ExpectedSha (git rev-parse HEAD)" not in body
+            or "steps.semantic_fixture_build.outputs.sha256" not in body
+            or "continue-on-error:" in body
+        ):
+            errors.append("missing strict, hash-bound native double-click fixture")
+        if name == "Independent native Control-click and modifier-release fixture" and (
+            "-ControlClickOnly -ExpectedSha (git rev-parse HEAD)" not in body
+            or "steps.semantic_fixture_build.outputs.sha256" not in body
+            or "continue-on-error:" in body
+        ):
+            errors.append("missing strict, hash-bound native Control-click fixture")
         if name in (
             "Packaged Windows saved-label relaunch and edit",
             "Observe genuine Windows mixed-DPI topology",
@@ -789,6 +804,15 @@ def main() -> None:
                                      "      - name: Removed WPF gate", 1)
             if not gate_errors(removed, args.tier):
                 raise ValueError("negative fixture failed to catch removed parity gate")
+            for old, new in (
+                ("-DoubleClickOnly -ExpectedSha (git rev-parse HEAD)", "-DoubleClickOnly"),
+                ("-ControlClickOnly -ExpectedSha (git rev-parse HEAD)", "-ControlClickOnly"),
+                ("      - name: Independent native double-click and stale-second-tap fixture",
+                 "      - name: Omitted native double-click fixture"),
+            ):
+                mutant = source.replace(old, new, 1)
+                if mutant == source or not gate_errors(mutant, args.tier):
+                    raise ValueError("negative fixture failed to catch missing double-click acceptance")
             combined_title = f"      - name: {COMBINED_SCROLL_STEP}"
             for old, new in (
                 (combined_title, "      - name: Omitted combined acceptance"),

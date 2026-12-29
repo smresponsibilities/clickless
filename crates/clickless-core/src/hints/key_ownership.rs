@@ -71,12 +71,86 @@ impl KeyOwnership {
     }
 }
 
+/// Tracks the physically held Ctrl without taking ownership of its up event.
+#[derive(Debug, Default)]
+pub struct ControlClickKeys {
+    held: Option<PhysicalKeyId>,
+    released_before_confirmation: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ControlRelease {
+    NotTracked,
+    DisarmPaintedPrimary,
+    Retire,
+}
+
+impl ControlClickKeys {
+    pub fn track(&mut self, key: PhysicalKeyId) {
+        self.held = Some(key);
+    }
+
+    pub fn held(&self) -> Option<PhysicalKeyId> {
+        self.held
+    }
+
+    /// The matching physical up must still go to the application, including
+    /// after a session has already closed or the foreground has changed.
+    pub fn release(&mut self, key: PhysicalKeyId, unconfirmed_paint: bool) -> ControlRelease {
+        if self.held != Some(key) {
+            return ControlRelease::NotTracked;
+        }
+        self.held = None;
+        if unconfirmed_paint {
+            self.released_before_confirmation = true;
+            ControlRelease::DisarmPaintedPrimary
+        } else {
+            ControlRelease::Retire
+        }
+    }
+
+    pub fn must_rearm(&self) -> bool {
+        self.released_before_confirmation
+    }
+
+    /// Only a new intentional arming command or a retired board clears
+    /// this fence. It cannot manufacture a key-up for someone else's Ctrl.
+    pub fn clear_disarm(&mut self) {
+        self.released_before_confirmation = false;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn hardware(scan_code: u16) -> PhysicalKeyId {
         PhysicalKeyId::from_windows(scan_code, false, 0)
+    }
+
+    #[test]
+    fn left_control_release_is_matched_and_keeps_the_disarm_until_fresh_intent() {
+        let left = PhysicalKeyId::from_windows(29, false, 0xa2);
+        let right = PhysicalKeyId::from_windows(29, true, 0xa3);
+        let mut keys = ControlClickKeys::default();
+        keys.track(left);
+        assert_eq!(keys.release(right, true), ControlRelease::NotTracked);
+        assert_eq!(keys.held(), Some(left));
+        assert_eq!(
+            keys.release(left, true),
+            ControlRelease::DisarmPaintedPrimary
+        );
+        assert!(keys.held().is_none());
+        assert!(keys.must_rearm());
+        assert_eq!(keys.release(left, false), ControlRelease::NotTracked);
+        assert!(keys.must_rearm());
+        keys.clear_disarm();
+        assert!(!keys.must_rearm());
+        keys.track(left);
+        keys.clear_disarm(); // scope ended, not authority to release the physical key.
+        assert_eq!(keys.held(), Some(left));
+        assert_eq!(keys.release(left, false), ControlRelease::Retire);
+        assert_eq!(keys.held(), None);
     }
 
     #[test]

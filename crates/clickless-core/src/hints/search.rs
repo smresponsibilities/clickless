@@ -74,10 +74,13 @@ impl SearchPage {
                 if pages > 1 { "pg " } else { "" },
                 if focused { "enter" } else { "tab" },
                 if self.single { "all" } else { "one" },
-                if focused && action == SemanticAction::Move {
-                    " / f1 left"
-                } else {
-                    ""
+                match (focused, action, partial) {
+                    (true, SemanticAction::Move, true) => " / f1 left",
+                    (true, SemanticAction::Move, false) => " / f1 left f2 dbl",
+                    (true, SemanticAction::DoubleClick, false) => " / f2 move",
+                    (true, SemanticAction::Click(crate::backend::Button::Left), false) =>
+                        " / ctrl+enter",
+                    _ => "",
                 },
                 if partial { " / partial" } else { "" },
             )
@@ -999,6 +1002,8 @@ mod tests {
                 SemanticAction::Move,
                 SemanticAction::Focus,
                 SemanticAction::Click(Button::Middle),
+                SemanticAction::Click(Button::Left),
+                SemanticAction::DoubleClick,
             ] {
                 let caption = page
                     .caption(ranks.len(), action, true, true, false)
@@ -1010,6 +1015,18 @@ mod tests {
                     caption.contains(cue)
                         && caption.contains("pg enter")
                         && caption.ends_with("partial")
+                );
+                let complete = page
+                    .caption(ranks.len(), action, true, false, false)
+                    .unwrap();
+                assert!((complete.len() * 6 + 4) <= 320, "{complete}");
+                assert_eq!(
+                    complete.contains("f2"),
+                    matches!(action, SemanticAction::Move | SemanticAction::DoubleClick)
+                );
+                assert_eq!(
+                    complete.contains("ctrl+enter"),
+                    action == SemanticAction::Click(Button::Left)
                 );
                 for focused in [false, true] {
                     let follow = page

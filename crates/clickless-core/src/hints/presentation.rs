@@ -762,6 +762,7 @@ pub enum SemanticStatus {
     Scanning,
     Empty,
     Unavailable,
+    SecondClickStopped,
     SearchChanged,
     SearchExcluded,
     SearchPolicyUnavailable,
@@ -777,6 +778,7 @@ pub fn status_frame(
         SemanticStatus::Scanning => "scanning / esc",
         SemanticStatus::Empty => "no targets / esc",
         SemanticStatus::Unavailable => "unavailable / esc",
+        SemanticStatus::SecondClickStopped => "second click stopped / esc",
         SemanticStatus::SearchChanged => "result changed / reopen hints",
         SemanticStatus::SearchExcluded => "name search excluded / labels still work",
         SemanticStatus::SearchPolicyUnavailable => {

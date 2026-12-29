@@ -152,40 +152,35 @@ impl OutputBackend for EnigoAdapter {
         y: i32,
         button: Button,
     ) -> Result<(), String> {
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-            GetAsyncKeyState, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN,
-            MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-            MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEINPUT, SendInput,
-        };
-        use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
-        let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
-        let (down, up) = match physical_mouse_button(button, swapped) {
-            Button::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
-            Button::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
-            Button::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
-        };
-        let make = |flags| INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT {
-                    dwFlags: flags,
-                    ..Default::default()
-                },
-            },
-        };
-        let pair = [make(down), make(up)];
-        if read_physical_pointer() != Ok((x, y))
-            || [1, 2, 4, 5, 6, 0x10, 0x11, 0x12, 0x5b, 0x5c]
-                .iter()
-                .any(|vk| unsafe { GetAsyncKeyState(*vk) } < 0)
-            || (unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0) != swapped
-        {
-            return Err("Verified click interrupted before injection".into());
-        }
-        let size = std::mem::size_of::<INPUT>() as i32;
-        submit_verified_pair(pair, |events| unsafe {
-            SendInput(events.len() as u32, events.as_ptr(), size)
-        })
+        verified_mouse_pair(x, y, button, None, false)
+    }
+
+    #[cfg(all(windows, feature = "semantic-hints"))]
+    fn click_verified_primary_until(
+        &mut self,
+        x: i32,
+        y: i32,
+        expected_swapped: bool,
+        deadline: std::time::Instant,
+    ) -> Result<(), String> {
+        verified_mouse_pair(
+            x,
+            y,
+            Button::Left,
+            Some((expected_swapped, deadline)),
+            false,
+        )
+    }
+
+    #[cfg(all(windows, feature = "semantic-hints"))]
+    fn click_verified_control_until(
+        &mut self,
+        x: i32,
+        y: i32,
+        expected_swapped: bool,
+        deadline: std::time::Instant,
+    ) -> Result<(), String> {
+        verified_mouse_pair(x, y, Button::Left, Some((expected_swapped, deadline)), true)
     }
 
     fn button(&mut self, b: Button, d: Dir) -> Result<(), String> {
@@ -207,6 +202,74 @@ impl OutputBackend for EnigoAdapter {
         }
         Ok(())
     }
+}
+
+#[cfg(all(windows, feature = "semantic-hints"))]
+pub(crate) fn only_left_control_held() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    (unsafe { GetAsyncKeyState(0xa2) }) < 0
+        && [0xa3, 0x10, 0x12, 0x5b, 0x5c]
+            .iter()
+            .all(|vk| unsafe { GetAsyncKeyState(*vk) } >= 0)
+}
+
+#[cfg(all(windows, feature = "semantic-hints"))]
+fn verified_mouse_pair(
+    x: i32,
+    y: i32,
+    button: Button,
+    limit: Option<(bool, std::time::Instant)>,
+    control_required: bool,
+) -> Result<(), String> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+        MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+        MOUSEINPUT, SendInput,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+    let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+    let (down, up) = match physical_mouse_button(button, swapped) {
+        Button::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+        Button::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+        Button::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+    };
+    let make = |flags| INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    };
+    let pair = [make(down), make(up)];
+    if read_physical_pointer() != Ok((x, y))
+        || [1, 2, 4, 5, 6]
+            .iter()
+            .any(|vk| unsafe { GetAsyncKeyState(*vk) } < 0)
+        || (unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0) != swapped
+        || limit.is_some_and(|(expected_swapped, deadline)| {
+            expected_swapped != swapped || std::time::Instant::now() >= deadline
+        })
+    {
+        return Err("Verified click interrupted before injection".into());
+    }
+    if if control_required {
+        !only_left_control_held()
+    } else {
+        [0x10, 0x11, 0x12, 0x5b, 0x5c]
+            .iter()
+            .any(|vk| unsafe { GetAsyncKeyState(*vk) } < 0)
+    } {
+        return Err("Verified click modifier state changed before injection".into());
+    }
+    if limit.is_some_and(|(_, deadline)| std::time::Instant::now() >= deadline) {
+        return Err("Verified click expired before injection".into());
+    }
+    let size = std::mem::size_of::<INPUT>() as i32;
+    submit_verified_pair(pair, |events| unsafe {
+        SendInput(events.len() as u32, events.as_ptr(), size)
+    })
 }
 
 #[cfg(test)]

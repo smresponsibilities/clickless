@@ -1,0 +1,67 @@
+name: Homerow native action evidence
+
+on:
+  pull_request:
+    branches: [feat/semantic-word-navigation]
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  native-actions:
+    name: Isolated Windows double and Control clicks
+    if: >-
+      github.repository == 'smresponsibilities/clickless' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.draft &&
+      github.head_ref == 'proof/homerow-native'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out the test merge and both parents
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check receipt contract and build a fixture-only binary
+        id: fixture
+        shell: powershell
+        env:
+          CARGO_BUILD_JOBS: 2
+        run: |
+          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-homerow-stack.ps1" -SelfTest
+          cargo build --locked -p clickless --no-default-features --features semantic-hints,test-fixture-target
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot build the native semantic fixture' }
+          $source = "$env:GITHUB_WORKSPACE\target\debug\clickless.exe"
+          $directory = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\homerow-fixture-bin" -ErrorAction Stop
+          $target = Join-Path $directory.FullName 'clickless.exe'
+          $sha = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant()
+          Copy-Item -LiteralPath $source -Destination $target -ErrorAction Stop
+          if ((Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant() -cne $sha) {
+            throw 'Staged fixture bytes differ from the built image'
+          }
+          [IO.File]::AppendAllText($env:GITHUB_OUTPUT, "sha256=$sha`n", [Text.UTF8Encoding]::new($false))
+
+      - name: Run exact-image WinForms action proof
+        id: homerow
+        shell: powershell
+        env:
+          CLICKLESS_FIXTURE_SHA256: ${{ steps.fixture.outputs.sha256 }}
+          EXPECTED_PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          EXPECTED_PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-homerow-stack.ps1" -Executable "$env:RUNNER_TEMP\homerow-fixture-bin\clickless.exe" -Evidence "$env:RUNNER_TEMP\homerow-native-evidence" -ExpectedSha $env:GITHUB_SHA -ExpectedPrHead $env:EXPECTED_PR_HEAD -ExpectedPrBase $env:EXPECTED_PR_BASE
+
+      # Keep receipts and screenshots, never the test-input-enabled binary.
+      - name: Upload exact-run action evidence, including failed lanes
+        if: ${{ !cancelled() && (steps.homerow.outcome == 'success' || steps.homerow.outcome == 'failure') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: homerow-native-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/homerow-native-evidence
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 7
