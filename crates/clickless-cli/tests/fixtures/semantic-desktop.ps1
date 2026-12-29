@@ -138,6 +138,9 @@ if ($Mode -eq 'native-scroll') {
     $oraclePath = Join-Path $Directory 'scroll-oracle'
     $starterOracle = Join-Path $Directory 'scroll-starter-oracle'
     $starterActionOracle = Join-Path $Directory 'scroll-starter-action-oracle'
+    $scrollPublisher = New-Object SemanticScrollPublisher($oraclePath)
+    $starterPublisher = New-Object SemanticScrollPublisher($starterOracle)
+    $starterActionPublisher = New-Object SemanticScrollPublisher($starterActionOracle)
     $timer.Add_Tick({
         if ((Test-Path -LiteralPath $stop) -or [DateTime]::UtcNow -ge $end) {
             $timer.Stop()
@@ -156,11 +159,11 @@ if ($Mode -eq 'native-scroll') {
         $values = @([int]$a.X,[int]$a.Y,[int]$z.X,[int]$z.Y,
             [int]$inner.VerticalOffset,[int]$outer.VerticalOffset,[int]$sibling.VerticalOffset,
             [int]$inner.ViewportHeight)
-        [SemanticScrollReceipt]::Publish($oraclePath, ($values -join ' '))
+        [void]$scrollPublisher.PublishChanged(($values -join ' '))
         $p = $starter.PointToScreen([Windows.Point]::new(0,0))
-        [SemanticScrollReceipt]::Publish($starterOracle, (@([int]$p.X, [int]$p.Y, $script:scrollStarterClicks) -join ' '))
+        [void]$starterPublisher.PublishChanged((@([int]$p.X, [int]$p.Y, $script:scrollStarterClicks) -join ' '))
         if ($ObserveScrollStarterAction) {
-            [SemanticScrollReceipt]::Publish($starterActionOracle,
+            [void]$starterActionPublisher.PublishChanged(
                 (@($script:scrollStarterDowns,$script:scrollStarterUps,$script:scrollStarterClicks,
                    $script:scrollStarterOtherButtons) -join ' '))
         }

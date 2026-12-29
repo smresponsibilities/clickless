@@ -37,6 +37,7 @@ $script:activationKeys = 0
 $script:keystrokes = 0
 $script:lastBlockedWitness = $null
 $script:halfPageWitness = $null
+$script:followClickWitness = $null
 $savedCursor = [SemanticOracle]::Cursor()
 $nonce = [uint32](Get-Random -Minimum 1000000 -Maximum 2000000000)
 $savedEnv = @{}
@@ -297,11 +298,23 @@ try {
         }
         Assert-Offsets 0
         $paintBeforeClick = Paint-Count
+        $script:followClickWitness = [ordered]@{
+            last_native_down_up_click_other = $null
+            maximum_presentations_after_confirmation = 0
+        }
+        # Trace only the independent read-only post-click Discover. Existing
+        # phase marks are bounded and stay in the throwaway fixture directory.
+        $providerFolder = Split-Path -Parent $log
+        [IO.File]::WriteAllText((Join-Path $providerFolder 'discover-benchmark.enabled'), '')
         $clickToFresh = [Diagnostics.Stopwatch]::StartNew()
         Send-Key 0x0d
         Wait-For 'one exact native click and a fresh unarmed ordinary board' 2300 {
             $a = @(Read-Numbers 'scroll-starter-action-oracle' 4)
-            $a.Count -eq 4 -and ($a -join ',') -ceq '1,1,1,0' -and (Paint-Count) -gt $paintBeforeClick -and
+            if ($a.Count -eq 4) { $script:followClickWitness.last_native_down_up_click_other = $a }
+            $newPresentations = (Paint-Count) - $paintBeforeClick
+            $script:followClickWitness.maximum_presentations_after_confirmation = [Math]::Max(
+                $newPresentations, $script:followClickWitness.maximum_presentations_after_confirmation)
+            $a.Count -eq 4 -and ($a -join ',') -ceq '1,1,1,0' -and $newPresentations -gt 0 -and
                 (Badge-Painted $starter[0] $starter[1]) -and -not (Badge-Focused $starter[0] $starter[1])
         }
         $clickToFresh.Stop()
@@ -628,6 +641,7 @@ try {
         stop_stage = $script:latestStage
         last_blocked_badge_witness = $script:lastBlockedWitness
         half_page_witness = $script:halfPageWitness
+        search_follow_click_witness = $script:followClickWitness
         starter_overlay_observed = $script:starterOverlayObserved
         foreground_matches_fixture = ($hwnd -ne [IntPtr]::Zero -and [SemanticOracle]::GetForegroundWindow() -eq $hwnd)
     } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence "$evidencePrefix-failure.json")
@@ -635,6 +649,12 @@ try {
 } finally {
     if ($log -and (Test-Path -LiteralPath $log)) {
         Copy-Item -LiteralPath $log -Destination (Join-Path $Evidence "$evidencePrefix-daemon.log") -ErrorAction SilentlyContinue
+        if ($FromSearchFollow) {
+            $traceFile = Join-Path (Split-Path -Parent $log) 'discover-provider.v1'
+            if (Test-Path -LiteralPath $traceFile) {
+                Copy-Item -LiteralPath $traceFile -Destination (Join-Path $Evidence "$evidencePrefix-discover-provider.v1") -ErrorAction SilentlyContinue
+            }
+        }
     }
     [IO.File]::WriteAllText((Join-Path $directory 'stop'), 'stop')
     foreach ($process in @($daemon, $fixture)) {

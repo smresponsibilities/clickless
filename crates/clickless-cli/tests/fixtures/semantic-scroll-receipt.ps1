@@ -4,6 +4,21 @@ using System;
 using System.IO;
 using System.Text;
 
+// Single dispatcher thread owns each publisher. Suppress identical
+// publications without changing how a reader sees a changed snapshot.
+public sealed class SemanticScrollPublisher {
+    private readonly string path;
+    private string previous;
+    public SemanticScrollPublisher(string path) { this.path = path; }
+    public bool PublishChanged(string value) {
+        if (String.IsNullOrEmpty(value)) throw new InvalidDataException("Invalid WPF publication");
+        if (String.Equals(previous, value, StringComparison.Ordinal)) return false;
+        SemanticScrollReceipt.Publish(path, value);
+        previous = value; // Never suppress a retry after an I/O failure.
+        return true;
+    }
+}
+
 public static class SemanticScrollReceipt {
     static readonly Encoding StrictUtf8 = new UTF8Encoding(false, true);
 
@@ -60,10 +75,25 @@ function Test-SemanticScrollReceipt {
     try {
         $path = Join-Path $directory 'scroll-oracle'
         if ($null -ne [SemanticScrollReceipt]::Read($path)) { throw 'Missing receipt was sampled' }
-        [SemanticScrollReceipt]::Publish($path, '16 0 0 150')
+        $publisher = New-Object SemanticScrollPublisher($path)
+        $invalid = $false
+        try { [void]$publisher.PublishChanged('') } catch [IO.InvalidDataException] { $invalid = $true }
+        if (-not $invalid) { throw 'Empty snapshot publication was silently suppressed' }
+        $missingDir = Join-Path $directory 'not-yet'
+        $retry = New-Object SemanticScrollPublisher((Join-Path $missingDir 'oracle'))
+        $failed = $false
+        try { [void]$retry.PublishChanged('0 0 0') } catch [IO.DirectoryNotFoundException] { $failed = $true }
+        if (-not $failed) { throw 'Unpublished snapshot unexpectedly succeeded' }
+        [IO.Directory]::CreateDirectory($missingDir) | Out-Null
+        if (-not $retry.PublishChanged('0 0 0')) { throw 'Failed write incorrectly became the previous snapshot' }
+        if (-not $publisher.PublishChanged('16 0 0 150') -or $publisher.PublishChanged('16 0 0 150')) {
+            throw 'The dispatcher must publish a first snapshot once'
+        }
         $older = [SemanticScrollReceipt]::OpenSnapshot($path)
         try {
-            [SemanticScrollReceipt]::Publish($path, '91 0 0 150')
+            if (-not $publisher.PublishChanged('91 0 0 150') -or $publisher.PublishChanged('91 0 0 150')) {
+                throw 'A changed snapshot must publish once even with an older reader'
+            }
             if ([SemanticScrollReceipt]::Read($path) -cne '91 0 0 150') { throw 'New snapshot was not published' }
             $reader = New-Object IO.StreamReader($older)
             try {
