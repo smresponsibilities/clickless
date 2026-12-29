@@ -2,7 +2,7 @@ name: Homerow native action evidence
 
 on:
   pull_request:
-    branches: [feat/semantic-word-navigation]
+    branches: [main]
     types: [opened, synchronize, reopened]
 
 permissions:
@@ -13,6 +13,7 @@ jobs:
     name: Isolated Windows double and Control clicks
     if: >-
       github.repository == 'smresponsibilities/clickless' &&
+      github.event.pull_request.number == 45 &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.draft &&
       github.head_ref == 'proof/homerow-native'

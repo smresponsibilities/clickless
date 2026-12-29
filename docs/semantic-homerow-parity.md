@@ -342,7 +342,7 @@ stale hashes, incomplete receipts, and mismatched native button messages.
 physical keyboard or drag proof may be attributed to these results.
 
 The dedicated Windows evidence workflow only accepts the same-repository
-`proof/homerow-native` draft based on `feat/semantic-word-navigation`. It does
+`proof/homerow-native` draft #45 based on `main`. It does
 not wait for another CI job, does not package a release, and uploads only
 receipts and fixture evidence. The combined receipt binds the runner attempt,
 GitHub's immutable test merge and actual parents, its tree (which must equal

@@ -1,0 +1,110 @@
+name: WinGet public catalog acceptance
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/winget-catalog.yml'
+      - 'README.md'
+  workflow_dispatch:
+  schedule:
+    - cron: '41 6 * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  catalog-install:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - name: Install Clickless from Microsoft's public WinGet source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $id = 'smresponsibilities.clickless'
+          $expected = '0.1.3'
+          winget --version
+          if ($LASTEXITCODE -ne 0) { throw 'WinGet unavailable' }
+          winget source update --name winget --disable-interactivity
+          if ($LASTEXITCODE -ne 0) { throw 'Catalog source update failed' }
+          $listing = @(winget show --id $id --exact --source winget --accept-source-agreements --disable-interactivity 2>&1)
+          $showCode = $LASTEXITCODE
+          $listing | ForEach-Object { Write-Host $_ }
+          if ($showCode -ne 0) { throw 'Clickless not yet available in public WinGet catalog' }
+          if (!(($listing | Out-String) -match [regex]::Escape($expected))) { throw 'Expected v0.1.3 not shown by public catalog' }
+          $installed = $false
+          try {
+            winget install --id $id --exact --version $expected --source winget --silent --accept-package-agreements --accept-source-agreements --disable-interactivity
+            if ($LASTEXITCODE -ne 0) { throw "Public catalog install failed: $LASTEXITCODE" }
+            $installed = $true
+            $list = @(winget list --id $id --exact --accept-source-agreements --disable-interactivity 2>&1)
+            # Diagnostic only: WinGet portable inventory can lag behind a successful install.
+            $listCode = $LASTEXITCODE
+            Write-Host "winget list exit code: $listCode"
+            $list | ForEach-Object { Write-Host $_ }
+            if ($listCode -ne 0 -or !(($list | Out-String) -match [regex]::Escape($expected))) {
+              Write-Warning 'Installed package version not visible in winget list; continuing with executable verification'
+            }
+            $roots = @((Join-Path $env:LOCALAPPDATA 'Microsoft/WinGet/Packages'), (Join-Path $env:ProgramFiles 'WinGet/Packages'))
+            $ctl = @($roots | Where-Object { Test-Path $_ } | ForEach-Object {
+              Get-ChildItem -Path $_ -Filter 'clicklessctl.exe' -Recurse -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -match 'smresponsibilities.clickless' }
+            })
+            if ($ctl.Count -ne 1) { throw "Expected exactly one installed CLI, found $($ctl.Count)" }
+            $actual = (& $ctl[0].FullName --version | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0 -or $actual -ne "clickless $expected") { throw "Unexpected CLI version: $actual" }
+            & $ctl[0].FullName --help | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'CLI help failed' }
+            & $ctl[0].FullName --check-config | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'Default config check failed' }
+            Write-Host "Verified public catalog install and CLI: $actual"
+          } finally {
+            if ($installed) {
+              winget uninstall --id $id --exact --silent --disable-interactivity --accept-source-agreements
+              if ($LASTEXITCODE -ne 0) { throw "Uninstall failed: $LASTEXITCODE" }
+              # A missing package may give winget list a nonzero exit code; log it,
+              # but prove removal using the installed executable's actual path.
+              $remaining = @(winget list --id $id --exact --accept-source-agreements --disable-interactivity 2>&1)
+              $remainingCode = $LASTEXITCODE
+              Write-Host "Post-uninstall winget list exit code: $remainingCode"
+              $remaining | ForEach-Object { Write-Host $_ }
+              if (Test-Path -LiteralPath $ctl[0].FullName -PathType Leaf) { throw 'Clickless executable remains after uninstall' }
+              if ($remainingCode -eq 0 -and (($remaining | Out-String) -match 'smresponsibilities\.clickless')) { throw 'Clickless still listed after uninstall' }
+            }
+          }
+          exit 0
+      - name: Explain catalog publication failure and escalation
+        if: failure()
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $pr = gh api repos/microsoft/winget-pkgs/pulls/502029 --jq '.merged_at' 2>&1
+          $mergedAt = ($pr | Out-String).Trim()
+          $hours = $null
+          if ($LASTEXITCODE -eq 0 -and $mergedAt -match '^\\d{4}-') {
+            $hours = [math]::Round(((Get-Date).ToUniversalTime() - [datetime]::Parse($mergedAt).ToUniversalTime()).TotalHours, 1)
+          }
+          $lines = @(
+            '## WinGet public catalog acceptance failed'
+            ''
+            '- Package: `smresponsibilities.clickless` (0.1.3)'
+            '- Upstream manifest: https://github.com/microsoft/winget-pkgs/pull/502029'
+            '- Publish pipeline: https://dev.azure.com/shine-oss/winget-pkgs/_build?definitionId=12'
+            '- Existing upstream issues: https://github.com/microsoft/winget-pkgs/issues'
+            '- This test uses the public WinGet source, not a local manifest.'
+          )
+          if ($null -ne $hours) {
+            $lines += "- Hours since upstream merge: $hours"
+            if ($hours -lt 1) {
+              $lines += '- Likely normal indexing delay; do not resubmit or file a duplicate issue yet.'
+            } else {
+              $lines += '- If the failure is still package discovery, inspect the publish pipeline and existing issues before filing one focused report.'
+            }
+          } else {
+            $lines += '- Could not retrieve upstream merge time; inspect the PR manually.'
+          }
+          $lines += '- If catalog discovery succeeded, investigate the install/CLI/uninstall failure in the preceding job log instead.'
+          $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          $lines | ForEach-Object { Write-Host $_ }

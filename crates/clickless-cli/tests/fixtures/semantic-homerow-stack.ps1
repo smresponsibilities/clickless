@@ -213,8 +213,8 @@ try {
     if ($env:GITHUB_EVENT_NAME -cne 'pull_request' -or $env:GITHUB_RUN_ID -cnotmatch '^[1-9][0-9]*$' -or
         $env:GITHUB_RUN_ATTEMPT -cnotmatch '^[1-9][0-9]*$') { throw 'Expected a uniquely identified hosted PR attempt' }
     $event = Get-Content -Raw -LiteralPath $env:GITHUB_EVENT_PATH | ConvertFrom-Json
-    if ($event.pull_request.head.sha -cne $ExpectedPrHead -or $event.pull_request.base.sha -cne $ExpectedPrBase -or
-        $event.pull_request.head.ref -cne 'proof/homerow-native' -or $event.pull_request.base.ref -cne 'feat/semantic-word-navigation' -or
+    if ($event.pull_request.number -ne 45 -or $event.pull_request.head.sha -cne $ExpectedPrHead -or $event.pull_request.base.sha -cne $ExpectedPrBase -or
+        $event.pull_request.head.ref -cne 'proof/homerow-native' -or $event.pull_request.base.ref -cne 'main' -or
         $event.pull_request.head.repo.full_name -cne $env:GITHUB_REPOSITORY -or -not $event.pull_request.draft) {
         throw 'Native evidence run does not belong to the authorized same-repository draft stack'
     }

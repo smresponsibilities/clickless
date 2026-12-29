@@ -36,6 +36,16 @@ On macOS, extract the app and open Clickless. The app is ad-hoc signed, not nota
 
 ## Package managers
 
+### Windows — WinGet
+
+```powershell
+winget source update
+winget search Clickless --source winget
+winget install --id smresponsibilities.Clickless --exact --source winget
+```
+
+The [WinGet submission (#502029)](https://github.com/microsoft/winget-pkgs/pull/502029) has been approved. Catalog indexing may take time after approval; if the package is not yet discoverable, use the portable ZIP or Scoop installation below. Confirm the package identifier with `winget search` before installing.
+
 ### Windows — Scoop
 
 ```powershell
@@ -76,7 +86,7 @@ sudo apt install ./clickless_0.1.3-1_amd64.deb
 clicklessctl --version
 ```
 
-The [public package acceptance run](https://github.com/smresponsibilities/clickless/actions/runs/48435716879) verified Scoop and both Homebrew installations, launches and removal. These are personal repositories, not official Scoop Extras or Homebrew core/cask catalog listings. WinGet catalog submission [#502029](https://github.com/microsoft/winget-pkgs/pull/502029) is pending; use a published download or personal package instead until accepted.
+The [public package acceptance run](https://github.com/smresponsibilities/clickless/actions/runs/48435716879) verified Scoop and both Homebrew installations, launches and removal. These are personal repositories, not official Scoop Extras or Homebrew core/cask catalog listings. WinGet submission [#502029](https://github.com/microsoft/winget-pkgs/pull/502029) has been approved; availability in the public catalog depends on indexing.
 
 ## Quick start
 
