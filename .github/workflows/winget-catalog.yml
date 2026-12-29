@@ -38,6 +38,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "Public catalog install failed: $LASTEXITCODE" }
             $installed = $true
             $list = @(winget list --id $id --exact --disable-interactivity 2>&1)
+            # Diagnostic only: WinGet portable inventory can lag behind a successful install.
             $listCode = $LASTEXITCODE
             Write-Host "winget list exit code: $listCode"
             $list | ForEach-Object { Write-Host $_ }
