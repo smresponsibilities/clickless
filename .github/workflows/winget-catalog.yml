@@ -62,8 +62,14 @@ jobs:
             if ($installed) {
               winget uninstall --id $id --exact --silent --disable-interactivity --accept-source-agreements
               if ($LASTEXITCODE -ne 0) { throw "Uninstall failed: $LASTEXITCODE" }
+              # A missing package may give winget list a nonzero exit code; log it,
+              # but prove removal using the installed executable's actual path.
               $remaining = @(winget list --id $id --exact --accept-source-agreements --disable-interactivity 2>&1)
-              if (($remaining | Out-String) -match 'smresponsibilities\.clickless') { throw 'Clickless still listed after uninstall' }
+              $remainingCode = $LASTEXITCODE
+              Write-Host "Post-uninstall winget list exit code: $remainingCode"
+              $remaining | ForEach-Object { Write-Host $_ }
+              if (Test-Path -LiteralPath $ctl[0].FullName -PathType Leaf) { throw 'Clickless executable remains after uninstall' }
+              if ($remainingCode -eq 0 -and (($remaining | Out-String) -match 'smresponsibilities\.clickless')) { throw 'Clickless still listed after uninstall' }
             }
           }
       - name: Explain catalog publication failure and escalation
