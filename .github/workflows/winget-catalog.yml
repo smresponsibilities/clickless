@@ -72,6 +72,7 @@ jobs:
               if ($remainingCode -eq 0 -and (($remaining | Out-String) -match 'smresponsibilities\.clickless')) { throw 'Clickless still listed after uninstall' }
             }
           }
+          exit 0
       - name: Explain catalog publication failure and escalation
         if: failure()
         shell: pwsh
