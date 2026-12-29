@@ -5,7 +5,7 @@ pub mod payload;
 pub const HEADER_LEN: usize = 32;
 pub const MAX_PAYLOAD: usize = 256 * 1024;
 const MAGIC: u32 = u32::from_le_bytes(*b"CLAH");
-const VERSION: u16 = 4;
+const VERSION: u16 = 5;
 
 /// Same-machine monotonic deadline for an action that mutates the foreground.
 /// Never authorize a stale request or an unbounded future request.
@@ -221,9 +221,9 @@ mod tests {
     fn action_handshake_rejects_older_versions() {
         let request = Header::new(Kind::ResolvePoint, 1, 1, 0).unwrap();
         let mut frame = request.encode().unwrap();
-        assert_eq!(&frame[4..6], &4_u16.to_le_bytes());
+        assert_eq!(&frame[4..6], &5_u16.to_le_bytes());
         assert_eq!(Header::decode(&frame), Ok(request));
-        for old in [1_u16, 2, 3] {
+        for old in [1_u16, 2, 3, 4] {
             frame[4..6].copy_from_slice(&old.to_le_bytes());
             assert_eq!(Header::decode(&frame), Err(FrameError::BadVersion));
         }

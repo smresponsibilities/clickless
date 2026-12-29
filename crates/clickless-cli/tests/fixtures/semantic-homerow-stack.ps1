@@ -1,6 +1,7 @@
 # Manually callable local/isolated-host fixture driver; not a CI workflow.
 param(
     [switch]$SelfTest,
+    [switch]$ScrollOnly,
     [string]$Executable,
     [string]$Evidence,
     [string]$ExpectedSha,
@@ -10,7 +11,11 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $driver = 'nonce-tagged keybd_event in the isolated fixture executable (not a physical keyboard)'
+$scrollDriver = 'nonce-tagged synthetic keybd_event, not a physical keyboard'
 $required = [ordered]@{
+    scroll = @('shift_repeat_selected_one_dash_without_output', 'unused_number_and_bare_enter_did_not_scroll',
+        'number_repeat_highlighted_only', 'escape_then_enter_did_not_scroll', 'escape_retired_scope',
+        'unchanged_cursor_and_zero_clicks')
     double = @('no_output_until_confirmation', 'exact_native_double',
         'geometry_changed_after_first', 'stale_second_refused', 'no_decoy_input', 'all_buttons_released')
     control = @('armed_without_output', 'driver_ctrl_still_held', 'control_down_and_up',
@@ -32,6 +37,23 @@ function Assert-ExactHomerowReceipt {
     }
     if ($Action -ceq 'control' -and $Receipt.keyboard_source -cne $driver) {
         throw 'Control fixture receipt mislabels the keyboard driver'
+    }
+    if ($Action -ceq 'scroll') {
+        if ($Receipt.keyboard_source -cne $scrollDriver) { throw 'Scroll fixture receipt mislabels the keyboard driver' }
+        $before = @($Receipt.initial_offsets)
+        $after = @($Receipt.final_offsets)
+        $viewport = $Receipt.independent_viewport
+        $offset = $Receipt.explicit_enter_native_offset
+        $digit = $Receipt.inner_number
+        foreach ($number in (@($viewport, $offset, $digit) + $before + $after)) {
+            if ($number -isnot [int] -and $number -isnot [long]) { throw 'Non-integer native scroll measurement' }
+        }
+        if ($before.Count -ne 3 -or $after.Count -ne 3 -or ($before -join ',') -cne '0,0,0' -or
+            $after[0] -ne $offset -or $after[1] -ne $before[1] -or $after[2] -ne $before[2] -or
+            $viewport -lt 50 -or $offset -lt 1 -or [Math]::Abs($offset - $viewport) -gt 1 -or $digit -notin 1..3) {
+            throw 'Native numbered dash did not move only the selected inner region by one measured viewport'
+        }
+        return
     }
     $normal = if ($Action -ceq 'double') { '1,1,2' } else { '1,0,1,1,1' }
     $final = if ($Action -ceq 'double') { '2,1,3' } else { '1,0,1,1,1' }
@@ -62,7 +84,14 @@ if ($SelfTest) {
     function New-SyntheticReceipt([string]$action) {
         $fields = [ordered]@{ stage = 'done'; source_sha = $source; fixture_sha256 = $hash }
         foreach ($field in $required[$action]) { $fields[$field] = $true }
-        if ($action -ceq 'control') {
+        if ($action -ceq 'scroll') {
+            $fields.keyboard_source = $scrollDriver
+            $fields.independent_viewport = 150
+            $fields.explicit_enter_native_offset = 150
+            $fields.inner_number = 2
+            $fields.initial_offsets = @(0,0,0)
+            $fields.final_offsets = @(150,0,0)
+        } elseif ($action -ceq 'control') {
             $fields.keyboard_source = $driver
             $fields.normal_messages = @(1,0,1,1,1)
             $fields.final_messages = @(1,0,1,1,1)
@@ -74,7 +103,17 @@ if ($SelfTest) {
     }
     Assert-ExactHomerowReceipt (New-SyntheticReceipt 'control') 'control' $source $hash
     Assert-ExactHomerowReceipt (New-SyntheticReceipt 'double') 'double' $source $hash
+    Assert-ExactHomerowReceipt (New-SyntheticReceipt 'scroll') 'scroll' $source $hash
     $cases = @(
+        @('scroll', 'fixture_sha256', ('f' * 64)),
+        @('scroll', 'final_offsets', @(150,1,0)),
+        @('scroll', 'final_offsets', @(150,0,1)),
+        @('scroll', 'independent_viewport', 300),
+        @('scroll', 'explicit_enter_native_offset', '150'),
+        @('scroll', 'inner_number', 0),
+        @('scroll', 'unused_number_and_bare_enter_did_not_scroll', $false),
+        @('scroll', 'escape_then_enter_did_not_scroll', $false),
+        @('scroll', 'keyboard_source', 'physical keyboard'),
         @('double', 'fixture_sha256', ('f' * 64)),
         @('double', 'source_sha', ('e' * 40)),
         @('double', 'stage', 'early'),
@@ -112,7 +151,7 @@ if ($SelfTest) {
         catch { $rejected = $true }
         if (-not $rejected) { throw 'Source binding mutation escaped' }
     }
-    Write-Output "Combined receipt checker: 2 positive and $($cases.Count) negative synthetic receipts; 1 positive and $($bindings.Count) negative PR bindings; no native fixture ran."
+    Write-Output "Combined receipt checker: 3 positive and $($cases.Count) negative synthetic receipts; 1 positive and $($bindings.Count) negative PR bindings; no native fixture ran."
     return
 }
 
@@ -124,13 +163,13 @@ New-Item -ItemType Directory -Path $Evidence -Force | Out-Null
 $run = Join-Path $Evidence ('homerow-actions-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $run | Out-Null
 $result = [ordered]@{
-    schema_version = 1
+    schema_version = 2
     run_id = $env:GITHUB_RUN_ID; run_attempt = $env:GITHUB_RUN_ATTEMPT
     checkout_sha = $null; checkout_tree = $null; fixture_sha256 = $null
     pr_head = $null; pr_base = $null
     keyboard_source = $driver; physical_keyboard = 'NOT RUN'
     drag_dispatch = 'NOT IMPLEMENTED'
-    double = 'NOT RUN'; control = 'NOT RUN'
+    double = 'NOT RUN'; control = 'NOT RUN'; scroll = 'NOT RUN'
     failures = @()
 }
 $combined = Join-Path $run 'homerow-actions-result.json'
@@ -177,15 +216,21 @@ try {
 }
 $entry = Join-Path $PSScriptRoot 'semantic-interaction.ps1'
 
-foreach ($action in @('double', 'control')) {
+$actions = if ($ScrollOnly) { @('scroll') } else { @('double', 'control') }
+foreach ($action in $actions) {
     $folder = Join-Path $run $action
     try {
-        if ($action -ceq 'double') {
-            & $entry -Executable $binary -Evidence $folder -DoubleClickOnly -ExpectedSha $ExpectedSha
+        if ($action -ceq 'scroll') {
+            & (Join-Path $PSScriptRoot 'semantic-scroll-chain.ps1') -Executable $binary -Evidence $folder -ShortcutsOnly -ExpectedSha $ExpectedSha
+            $path = Join-Path $folder 'homerow-scroll-shortcuts-result.json'
         } else {
-            & $entry -Executable $binary -Evidence $folder -ControlClickOnly -ExpectedSha $ExpectedSha
+            if ($action -ceq 'double') {
+                & $entry -Executable $binary -Evidence $folder -DoubleClickOnly -ExpectedSha $ExpectedSha
+            } else {
+                & $entry -Executable $binary -Evidence $folder -ControlClickOnly -ExpectedSha $ExpectedSha
+            }
+            $path = Join-Path $folder ($action + '-click-result.json')
         }
-        $path = Join-Path $folder ($action + '-click-result.json')
         $receipt = Get-Content -Raw -LiteralPath $path | ConvertFrom-Json
         Assert-ExactHomerowReceipt $receipt $action $ExpectedSha $hash
         if ((Get-FileHash -Algorithm SHA256 -LiteralPath $binary).Hash.ToLowerInvariant() -cne $hash) {

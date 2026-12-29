@@ -93,6 +93,7 @@ struct ScrollChain {
     blocked: Option<ScrollBlock>,
     resume_anchor: Option<ScrollResumeAnchor>,
     attempts: u8,
+    jump_panel: bool,
     #[cfg(feature = "test-fixture-target")]
     applied: u8,
 }
@@ -104,6 +105,7 @@ impl ScrollChain {
     }
 
     fn clear_choice(&mut self) {
+        self.jump_panel = false;
         self.direction = None;
         self.blocked = None;
         self.resume_anchor = None;
@@ -153,6 +155,8 @@ enum Intent {
     StartScroll,
     ChooseScrollDirection,
     ScrollDirection(ScrollDirection),
+    ToggleScrollJumpPanel,
+    JumpScrollContainer(u8),
 }
 
 fn label(vk: u32) -> Option<char> {
@@ -221,6 +225,7 @@ struct Capture {
     search_density: bool,
     scroll_targets: bool,
     choose_scroll_direction: bool,
+    scroll_jump_panel: bool,
     scroll_keys: clickless_core::hints::scroll::ScrollDirectionKeys,
     spatial_targets: bool,
     ordinary_targets: bool,
@@ -252,6 +257,7 @@ impl Capture {
             search_density: false,
             scroll_targets: false,
             choose_scroll_direction: false,
+            scroll_jump_panel: false,
             scroll_keys: Default::default(),
             spatial_targets: false,
             ordinary_targets: false,
@@ -290,6 +296,7 @@ impl Capture {
         self.search_density = false;
         self.scroll_targets = false;
         self.choose_scroll_direction = false;
+        self.scroll_jump_panel = false;
         self.scroll_keys.clear();
         self.spatial_targets = false;
         self.ordinary_targets = false;
@@ -520,6 +527,7 @@ impl Capture {
         }
         let choosing_vim = self.scroll_mode
             && self.choose_scroll_direction
+            && !self.scroll_jump_panel
             && self.scroll_targets
             && self.ready
             && !self.query_mode
@@ -529,13 +537,16 @@ impl Capture {
             self.scroll_keys.clear();
             let decision = self.owners.down(key.id, Owner::Captured);
             let ours = decision.owner == Owner::Captured;
-            if key.vk == 0x47 && ours && !decision.fresh {
-                return Some(true);
-            }
-            if key.vk == 0x47 && ours && choosing_vim && !modifiers.other {
-                if decision.fresh && ready_results {
-                    self.queue
-                        .push_back(Intent::ScrollDirection(ScrollDirection::Bottom));
+            let shifted_direction = char::from_u32(key.vk).filter(|c| "GHJKL".contains(*c));
+            if let Some(letter) = shifted_direction
+                && ours
+                && (!decision.fresh || (choosing_vim && !modifiers.other))
+            {
+                if decision.fresh
+                    && ready_results
+                    && let Some(direction) = self.scroll_keys.press(letter)
+                {
+                    self.queue.push_back(Intent::ScrollDirection(direction));
                 }
                 return Some(true);
             }
@@ -571,7 +582,17 @@ impl Capture {
         } else {
             None
         };
-        let direction = if self.scroll_mode {
+        let toggle_scroll_jump = self.scroll_mode && self.scroll_targets && key.vk == ERASE_WORD;
+        let jump_digit = if self.scroll_jump_panel {
+            match key.vk {
+                0x30..=0x39 => u8::try_from(key.vk).ok(),
+                0x60..=0x69 => u8::try_from(key.vk - 0x30).ok(),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let direction = if self.scroll_mode && !self.scroll_jump_panel {
             match key.vk {
                 0x25 => Some(ScrollDirection::Left),
                 0x26 => Some(ScrollDirection::Up),
@@ -643,7 +664,7 @@ impl Capture {
             };
         // A layout without the exact unmodified keys may still browse
         // badges. Its ordinary letter events must never resolve a badge.
-        let label_key = if self.query_mode || self.layout_fallback {
+        let label_key = if self.query_mode || self.layout_fallback || self.scroll_jump_panel {
             None
         } else {
             label(key.vk)
@@ -664,6 +685,7 @@ impl Capture {
         // already-directed scroll region. F3 elsewhere retains its existing meaning.
         let rechoose_scroll = key.vk == UNICODE
             && self.scroll_mode
+            && !self.scroll_jump_panel
             && self.scroll_targets
             && self.result_focused
             && !self.query_mode
@@ -674,6 +696,8 @@ impl Capture {
                 || direction.is_some()
                 || vim_letter.is_some()
                 || rechoose_scroll
+                || toggle_scroll_jump
+                || jump_digit.is_some()
                 || alternate_button.is_some()
                 || arm_on_focus
                 || (!self.query_mode && !self.scroll_mode && matches!(key.vk, FOCUS | SAVED))
@@ -722,7 +746,13 @@ impl Capture {
         {
             self.cancel();
         } else {
-            let intent = if key.vk == BACKSPACE {
+            let intent = if toggle_scroll_jump {
+                Intent::ToggleScrollJumpPanel
+            } else if let Some(digit) = jump_digit {
+                Intent::JumpScrollContainer(digit)
+            } else if self.scroll_jump_panel && key.vk == ENTER {
+                return Some(true); // A displayed number must be selected first.
+            } else if key.vk == BACKSPACE {
                 Intent::Backspace
             } else if key.vk == ERASE_WORD && self.query_mode {
                 Intent::EraseWord
@@ -1746,15 +1776,18 @@ impl Runtime {
                 .ok_or("Invalid ranked search caption")
         };
         let scroll_banner = |focused| {
+            if session.scroll.jump_panel {
+                return "1-0 highlight / f2 back / esc".to_string();
+            }
             let direction = session.scroll.direction.map(ScrollDirection::name);
             let help = match (direction, focused) {
-                (Some(_), true) if !layout_fallback => "enter scrolls / f3 direction / tab",
-                (Some(_), true) => "enter scrolls / tab",
-                (Some(_), false) if layout_fallback => "tab to highlight",
-                (Some(_), false) => "tab or label",
-                (None, _) if !layout_fallback => "hjkl / u d / gg G / tab",
-                (None, true) => "choose direction / tab",
-                (None, false) => "tab / arrows pgup pgdn / f4 f5",
+                (Some(_), true) if !layout_fallback => "enter / f3 dir / f2 nums",
+                (Some(_), true) => "enter scrolls / f2 nums",
+                (Some(_), false) if layout_fallback => "tab / f2 nums",
+                (Some(_), false) => "tab or label / f2 nums",
+                (None, _) if !layout_fallback => "hjkl / shift dash / ud / gg G / f2 nums",
+                (None, true) => "choose direction / f2 nums",
+                (None, false) => "tab / arrows / pgup pgdn / f2 nums",
             };
             let suffix = if snapshot.truncated() {
                 " / partial"
@@ -1762,7 +1795,7 @@ impl Runtime {
                 ""
             };
             if let Some(blocked) = session.scroll.blocked {
-                format!("{} / choose direction{suffix}", blocked.caption())
+                format!("{} / direction / f2 nums{suffix}", blocked.caption())
             } else {
                 direction.map_or_else(
                     || format!("{help}{suffix}"),
@@ -1844,6 +1877,9 @@ impl Runtime {
                 Some(&ranked_status(false)?),
             )?;
         }
+        if session.scroll_mode && session.scroll.jump_panel {
+            frame.number_scroll_stops();
+        }
         if let Some(focused) = wanted_focus
             && ((!session.scroll_mode
                 && !spatial_board
@@ -1888,6 +1924,7 @@ impl Runtime {
         self.capture.search_paged = page_position.is_some();
         self.capture.search_density = search_density;
         self.capture.scroll_targets = scroll_targets;
+        self.capture.scroll_jump_panel = scroll_targets && session.scroll.jump_panel;
         self.capture.choose_scroll_direction = scroll_targets && session.scroll.direction.is_none();
         self.capture.scroll_keys.clear();
         self.capture.spatial_targets = spatial_targets;
@@ -2040,6 +2077,51 @@ impl Runtime {
                 .map_err(|_| "Semantic scroll discovery unavailable".to_string())?;
             let frame = status_frame(&session.local.monitor_rects(), SemanticStatus::Scanning)?;
             self.show(&frame)?;
+            return Ok(());
+        }
+        if matches!(
+            intent,
+            Intent::ToggleScrollJumpPanel | Intent::JumpScrollContainer(_)
+        ) {
+            if !session.scroll_mode
+                || !self.capture.scroll_targets
+                || !self.controller.touch(scope, now)
+            {
+                return Err("No live scroll regions to number".into());
+            }
+            match intent {
+                Intent::ToggleScrollJumpPanel => {
+                    session.scroll.jump_panel = !session.scroll.jump_panel
+                }
+                Intent::JumpScrollContainer(digit) if session.scroll.jump_panel => {
+                    let frame = session
+                        .presentation
+                        .as_ref()
+                        .ok_or("Numbered regions not presented")?;
+                    if !self.capture.scroll_jump_panel
+                        || frame.focused_target() != session.focused_match
+                    {
+                        return Err("Numbered scroll presentation changed".into());
+                    }
+                    session.focused_match = frame.scroll_stop_for_digit(digit);
+                    // A missing number must clear old focus; Enter cannot
+                    // execute the previously highlighted region by accident.
+                    if session.focused_match.is_some() {
+                        session.scroll.jump_panel = false;
+                    }
+                }
+                _ => return Err("Scroll jump outside a numbered frame".into()),
+            }
+            self.redraw()?;
+            #[cfg(feature = "test-fixture-target")]
+            if self.fixture_input.is_some() {
+                crate::gui_error::log_event(match intent {
+                    Intent::ToggleScrollJumpPanel => {
+                        "semantic fixture: scroll number panel toggled"
+                    }
+                    _ => "semantic fixture: scroll numbered focus repainted",
+                });
+            }
             return Ok(());
         }
         if intent == Intent::ChooseScrollDirection {
@@ -2442,6 +2524,8 @@ impl Runtime {
             | Intent::StartScroll
             | Intent::ChooseScrollDirection
             | Intent::ScrollDirection(_)
+            | Intent::ToggleScrollJumpPanel
+            | Intent::JumpScrollContainer(_)
             | Intent::ToggleClickFollow => {
                 return Err("Unexpected semantic query intent".into());
             }
@@ -4469,6 +4553,85 @@ mod tests {
             Some(true)
         );
         assert!(cap.cancelled && cap.queue.is_empty() && cap.owners.is_empty());
+    }
+
+    #[test]
+    fn owned_shift_dash_queues_at_most_one_direction_and_drains_releases() {
+        let mut capture = Capture::new(ACTIVATION);
+        capture.active = true;
+        capture.ready = true;
+        capture.scroll_mode = true;
+        capture.scroll_targets = true;
+        capture.choose_scroll_direction = true;
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(
+            capture.key(key(0xa0, true, false), true, false, false),
+            Some(true)
+        );
+        for down in [true, true, false] {
+            assert_eq!(
+                capture.key_with_modifiers(key(0x4a, down, false), true, false, shift),
+                Some(true)
+            );
+        }
+        assert_eq!(
+            capture.key(key(0xa0, false, false), true, false, false),
+            Some(true)
+        );
+        assert_eq!(
+            capture.queue.pop_front(),
+            Some(Intent::ScrollDirection(ScrollDirection::DashDown))
+        );
+        assert!(capture.queue.is_empty() && capture.owners.is_empty());
+    }
+
+    #[test]
+    fn numbered_scroll_owns_digits_and_enter_but_only_queues_a_visual_jump() {
+        let mut capture = Capture::new(ACTIVATION);
+        capture.active = true;
+        capture.ready = true;
+        capture.scroll_mode = true;
+        capture.scroll_targets = true;
+        for down in [true, true, false] {
+            assert_eq!(
+                capture.key(key(ERASE_WORD, down, false), true, false, false),
+                Some(true)
+            );
+        }
+        assert_eq!(
+            capture.queue.pop_front(),
+            Some(Intent::ToggleScrollJumpPanel)
+        );
+        capture.scroll_jump_panel = true; // acknowledged presentation
+        for down in [true, true, false] {
+            assert_eq!(
+                capture.key(key(ENTER, down, false), true, false, false),
+                Some(true)
+            );
+        }
+        assert!(capture.queue.is_empty());
+        for (keycode, digit) in [(0x31, b'1'), (0x60, b'0')] {
+            for down in [true, true, false] {
+                assert_eq!(
+                    capture.key(key(keycode, down, false), true, false, false),
+                    Some(true)
+                );
+            }
+            assert_eq!(
+                capture.queue.pop_front(),
+                Some(Intent::JumpScrollContainer(digit))
+            );
+        }
+        assert!(capture.queue.is_empty() && capture.owners.is_empty());
+        capture.scroll_jump_panel = false;
+        assert_eq!(
+            capture.key(key(0x31, true, false), true, false, false),
+            None
+        );
+        assert!(capture.cancelled && capture.queue.is_empty());
     }
 
     #[test]

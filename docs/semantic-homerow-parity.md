@@ -348,3 +348,26 @@ receipts and fixture evidence. The combined receipt binds the runner attempt,
 both GitHub event parents, the tested tree (which must equal the pushed head
 tree), and the immutable executable digest. Ordinary repository CI still
 applies to drafts independently. Do not merge the evidence draft.
+
+
+### Scoped dash and numbered scroll regions
+
+In an undirected Scroll board, Shift+H/J/K/L chooses one large native step
+in that direction; it does not scroll until Enter confirms a visibly
+highlighted region. If a direction is already set, F3 reopens the chooser.
+F2 opens a numbered board for the first ten directly painted regions in
+top-to-bottom, left-to-right order (1–9, then 0). A number highlights its
+region and returns to the normal Scroll board. A missing number clears the
+previous focus; Enter while the numbered board remains open does nothing.
+Escape cancels. The provider still revalidates the original foreground,
+region, axis, and deadline; no pointer move, wheel fallback, or click is
+added.
+
+The Windows-only draft proof runs `semantic-scroll-chain.ps1 -ShortcutsOnly`
+in a separate step from double-/Control-click using the same immutable
+staged executable. Its receipt binds both PR parents, the actual checkout
+tree, run attempt, and executable hash. Tagged Windows keyboard injection
+and independent WPF offset/pixel observations check that an unused number
+and Escape followed by Enter produce no scroll, then a fresh selection and
+Enter move only the chosen region by one viewport. This is not physical
+keyboard proof. Earlier native runs are not proof of these new shortcuts.

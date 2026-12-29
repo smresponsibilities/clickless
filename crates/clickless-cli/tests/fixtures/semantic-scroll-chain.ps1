@@ -2,12 +2,14 @@ param(
     [Parameter(Mandatory=$true)][string]$Executable,
     [Parameter(Mandatory=$true)][string]$Evidence,
     [switch]$FromSearchFollow,
+    [switch]$ShortcutsOnly,
     [string]$ExpectedSha
 )
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true') { throw 'Scroll chain requires an isolated CI desktop' }
-$evidencePrefix = if ($FromSearchFollow) { 'search-follow-scroll' } else { 'scroll-chain' }
-if ($FromSearchFollow) {
+if ($FromSearchFollow -and $ShortcutsOnly) { throw 'Choose one isolated scroll fixture mode' }
+$evidencePrefix = if ($ShortcutsOnly) { 'homerow-scroll-shortcuts' } elseif ($FromSearchFollow) { 'search-follow-scroll' } else { 'scroll-chain' }
+if ($FromSearchFollow -or $ShortcutsOnly) {
     if ($ExpectedSha -cnotmatch '^[0-9a-f]{40}$') { throw 'The combined workflow requires an exact checkout SHA' }
     $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..\..\..')).Path
     $here = git -C $root rev-parse HEAD
@@ -16,7 +18,7 @@ if ($FromSearchFollow) {
     if ($LASTEXITCODE -ne 0 -or $dirty) { throw 'The workflow requires an unchanged tracked checkout' }
     $executableHash = (Get-FileHash -LiteralPath $Executable -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($executableHash -cne $env:CLICKLESS_FIXTURE_SHA256) { throw 'Workflow path is not the verified fixture binary' }
-    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase
+    if ($FromSearchFollow) { Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase }
 }
 Add-Type -AssemblyName System.Drawing
 . (Join-Path $PSScriptRoot 'semantic-oracle-win32.ps1')
@@ -246,7 +248,7 @@ try {
     $configuration = if ($FromSearchFollow) { 'semantic_hotkey = "F8-hints-F9-search"' } else { 'semantic_hotkey = "F8"' }
     [IO.File]::WriteAllText($config, $configuration)
     $daemon = Start-Process -FilePath $Executable -ArgumentList @('--no-tray', '--config', ('"' + $config + '"')) -PassThru
-    if ($FromSearchFollow) {
+    if ($FromSearchFollow -or $ShortcutsOnly) {
         $imagePath = [SemanticOracle]::ProcessImage($daemon.Handle)
         if (-not [SemanticOracle]::SameFile((Resolve-Path -LiteralPath $Executable).Path, $imagePath) -or
             (Get-FileHash -LiteralPath $imagePath -Algorithm SHA256).Hash.ToLowerInvariant() -cne $executableHash) {
@@ -324,6 +326,118 @@ try {
     }
     if ($FromSearchFollow) { $toScrollBoardMs = $workflowTimer.Elapsed.TotalMilliseconds }
     Focus-InnerByTab
+    if ($ShortcutsOnly) {
+        $beforePaint = Paint-Count
+        [SemanticOracle]::ShiftRepeat($hwnd, 0x4a, $nonce)
+        Wait-For 'held Shift+J selects one dash direction with no dispatch' 1500 {
+            (Paint-Count) -eq ($beforePaint + 1) -and (Inner-Focused)
+        }
+        Assert-Offsets 0
+
+        $numberPanel = 'semantic fixture: scroll number panel toggled'
+        $numberFocus = 'semantic fixture: scroll numbered focus repainted'
+        $beforePanel = Marker-Count $numberPanel
+        Send-Key 0x71
+        Wait-For 'F2 displays numbered scroll regions' 1500 {
+            (Marker-Count $numberPanel) -eq ($beforePanel + 1) -and (Inner-Focused)
+        }
+        $beforeJump = Marker-Count $numberFocus
+        Send-Key 0x30
+        Wait-For 'unused tenth-region digit clears existing focus' 1500 {
+            (Marker-Count $numberFocus) -eq ($beforeJump + 1) -and -not (Inner-Focused)
+        }
+        Send-Key 0x0d
+        Start-Sleep -Milliseconds 125
+        Assert-Offsets 0
+        if (-not (Overlay-Visible)) { throw 'Enter on a missing number closed the numbered panel' }
+
+        # Locate which displayed spatial rank refers to the independently
+        # witnessed WPF inner region, never select it via a cursor coordinate.
+        $innerDigit = $null
+        foreach ($key in @(0x31, 0x32, 0x33)) {
+            $beforeJump = Marker-Count $numberFocus
+            [SemanticOracle]::RepeatKey($hwnd, [byte]$key, $nonce)
+            Wait-For 'a held number makes one visible focus decision' 1500 {
+                (Marker-Count $numberFocus) -eq ($beforeJump + 1)
+            }
+            Assert-Offsets 0
+            if (Inner-Focused 'numbered-inner-highlight.png') {
+                $innerDigit = $key - 0x30
+                break
+            }
+            $beforePanel = Marker-Count $numberPanel
+            Send-Key 0x71
+            Wait-For 'reopen the independently painted number panel' 1500 {
+                (Marker-Count $numberPanel) -eq ($beforePanel + 1)
+            }
+        }
+        if ($null -eq $innerDigit) { throw 'No expected numbered shortcut targeted the actual inner scroll region' }
+        Send-Key 0x1b
+        Wait-For 'Escape retires even a selected numbered scroll target before confirmation' 1500 {
+            -not (Overlay-Visible)
+        }
+        Send-Key 0x0d
+        Start-Sleep -Milliseconds 125
+        Assert-Offsets 0
+
+        $scrollStart = 'semantic fixture: new scroll labels presented step=0'
+        $beforeStart = Marker-Count $scrollStart
+        Send-Key 0x77
+        Wait-For 'fresh activation after cancelling the previous numbered scroll' 2000 {
+            Badge-Painted $starter[0] $starter[1] -Starter
+        }
+        Send-Key 0x75
+        Wait-For 'fresh independent WPF scroll board' 2000 {
+            (Marker-Count $scrollStart) -eq ($beforeStart + 1) -and (Badge-Painted $before[0] $before[1])
+        }
+        Focus-InnerByTab
+        $beforePaint = Paint-Count
+        [SemanticOracle]::ShiftRepeat($hwnd, 0x4a, $nonce)
+        Wait-For 'fresh one-dash direction after Escape' 1500 {
+            (Paint-Count) -eq ($beforePaint + 1) -and (Inner-Focused)
+        }
+        $beforePanel = Marker-Count $numberPanel
+        Send-Key 0x71
+        Wait-For 'fresh numbered scroll panel after Escape' 1500 {
+            (Marker-Count $numberPanel) -eq ($beforePanel + 1) -and (Inner-Focused)
+        }
+        $beforeJump = Marker-Count $numberFocus
+        Send-Key ([byte](0x30 + $innerDigit))
+        Wait-For 'fresh number re-selects the same painted inner region' 1500 {
+            (Marker-Count $numberFocus) -eq ($beforeJump + 1) -and (Inner-Focused)
+        }
+        Assert-Offsets 0
+        if ($before[7] -lt 50) { throw 'Invalid WPF viewport witness' }
+        Send-Key 0x0d
+        Wait-For 'one explicit Enter scrolls by one native viewport' 2000 {
+            $now = @(Read-Numbers 'scroll-oracle' 8)
+            $now.Count -eq 8 -and [Math]::Abs($now[4] - $before[7]) -le 1 -and
+                (Has-Marker 'semantic fixture: new scroll labels presented step=1')
+        }
+        $after = @(Read-Numbers 'scroll-oracle' 8)
+        Assert-Offsets $after[4]
+        Send-Key 0x1b
+        Wait-For 'Escape retires the shortcuts board' 1500 { -not (Overlay-Visible) }
+        Assert-Offsets $after[4]
+        @{
+            stage = 'done'
+            source_sha = $ExpectedSha
+            fixture_sha256 = $executableHash
+            keyboard_source = 'nonce-tagged synthetic keybd_event, not a physical keyboard'
+            shift_repeat_selected_one_dash_without_output = $true
+            unused_number_and_bare_enter_did_not_scroll = $true
+            inner_number = $innerDigit
+            number_repeat_highlighted_only = $true
+            explicit_enter_native_offset = $after[4]
+            independent_viewport = $before[7]
+            initial_offsets = @($before[4], $before[5], $before[6])
+            final_offsets = @($after[4], $after[5], $after[6])
+            escape_then_enter_did_not_scroll = $true
+            escape_retired_scope = $true
+            unchanged_cursor_and_zero_clicks = $true
+        } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence "$evidencePrefix-result.json")
+        return
+    }
     Send-Key 0x0d
     Start-Sleep -Milliseconds 125
     Assert-Offsets 0

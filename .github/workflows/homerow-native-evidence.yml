@@ -17,7 +17,7 @@ jobs:
       github.event.pull_request.draft &&
       github.head_ref == 'proof/homerow-native'
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
     steps:
       - name: Check out the test merge and both parents
         uses: actions/checkout@v4
@@ -55,9 +55,20 @@ jobs:
         run: |
           & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-homerow-stack.ps1" -Executable "$env:RUNNER_TEMP\homerow-fixture-bin\clickless.exe" -Evidence "$env:RUNNER_TEMP\homerow-native-evidence" -ExpectedSha $env:GITHUB_SHA -ExpectedPrHead $env:EXPECTED_PR_HEAD -ExpectedPrBase $env:EXPECTED_PR_BASE
 
+      - name: Run exact-image WPF numbered scroll and dash proof
+        id: wpf_scroll
+        if: ${{ !cancelled() && steps.fixture.outcome == 'success' }}
+        shell: powershell
+        env:
+          CLICKLESS_FIXTURE_SHA256: ${{ steps.fixture.outputs.sha256 }}
+          EXPECTED_PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          EXPECTED_PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          & "$env:GITHUB_WORKSPACE\crates\clickless-cli\tests\fixtures\semantic-homerow-stack.ps1" -ScrollOnly -Executable "$env:RUNNER_TEMP\homerow-fixture-bin\clickless.exe" -Evidence "$env:RUNNER_TEMP\homerow-native-evidence" -ExpectedSha $env:GITHUB_SHA -ExpectedPrHead $env:EXPECTED_PR_HEAD -ExpectedPrBase $env:EXPECTED_PR_BASE
+
       # Keep receipts and screenshots, never the test-input-enabled binary.
-      - name: Upload exact-run action evidence, including failed lanes
-        if: ${{ !cancelled() && (steps.homerow.outcome == 'success' || steps.homerow.outcome == 'failure') }}
+      - name: Upload exact-run action and scroll evidence, including failed lanes
+        if: ${{ !cancelled() && (steps.homerow.outcome == 'success' || steps.homerow.outcome == 'failure' || steps.wpf_scroll.outcome == 'success' || steps.wpf_scroll.outcome == 'failure') }}
         uses: actions/upload-artifact@v4
         with:
           name: homerow-native-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}

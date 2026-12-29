@@ -12,10 +12,14 @@ pub enum ScrollDirection {
     Bottom = 8,
     HalfPageUp = 9,
     HalfPageDown = 10,
+    DashLeft = 11,
+    DashDown = 12,
+    DashUp = 13,
+    DashRight = 14,
 }
 
 /// Vim direction selection on an acknowledged, undirected scroll board.
-/// Callers own key down/up, reject modifiers except an owned Shift+G,
+/// Callers own key down/up, reject modifiers except owned Shift+G/HJKL,
 /// and clear a pending prefix on cancellation, other keys or new boards.
 /// No direction here authorizes a scroll or chooses a region.
 #[derive(Default, Debug)]
@@ -41,8 +45,26 @@ impl ScrollDirectionKeys {
             'd' => Some(HalfPageDown),
             'g' if was_g => Some(Top),
             'G' => Some(Bottom),
+            'H' => Some(DashLeft),
+            'J' => Some(DashDown),
+            'K' => Some(DashUp),
+            'L' => Some(DashRight),
             _ => None,
         }
+    }
+}
+
+/// Visual index: 1–9 then 0 for the tenth directly painted region.
+pub fn scroll_digit_at(index: usize) -> Option<u8> {
+    const DIGITS: &[u8; 10] = b"1234567890";
+    DIGITS.get(index).copied()
+}
+
+pub fn scroll_digit_index(digit: u8) -> Option<usize> {
+    match digit {
+        b'1'..=b'9' => Some(usize::from(digit - b'1')),
+        b'0' => Some(9),
+        _ => None,
     }
 }
 
@@ -61,6 +83,10 @@ mod keyboard_direction_tests {
             ('u', HalfPageUp),
             ('d', HalfPageDown),
             ('G', Bottom),
+            ('H', DashLeft),
+            ('J', DashDown),
+            ('K', DashUp),
+            ('L', DashRight),
         ] {
             assert_eq!(keys.press('g'), None);
             assert_eq!(keys.press(k), Some(dir));
@@ -213,23 +239,44 @@ impl ScrollDirection {
             8 => Some(Self::Bottom),
             9 => Some(Self::HalfPageUp),
             10 => Some(Self::HalfPageDown),
+            11 => Some(Self::DashLeft),
+            12 => Some(Self::DashDown),
+            13 => Some(Self::DashUp),
+            14 => Some(Self::DashRight),
             _ => None,
         }
     }
 
     pub fn horizontal(self) -> bool {
-        matches!(self, Self::Left | Self::Right)
+        matches!(
+            self,
+            Self::Left | Self::Right | Self::DashLeft | Self::DashRight
+        )
     }
 
     pub fn increasing(self) -> bool {
         matches!(
             self,
-            Self::Down | Self::Right | Self::PageDown | Self::Bottom | Self::HalfPageDown
+            Self::Down
+                | Self::Right
+                | Self::PageDown
+                | Self::Bottom
+                | Self::HalfPageDown
+                | Self::DashDown
+                | Self::DashRight
         )
     }
 
     pub fn page(self) -> bool {
-        matches!(self, Self::PageUp | Self::PageDown)
+        matches!(
+            self,
+            Self::PageUp
+                | Self::PageDown
+                | Self::DashLeft
+                | Self::DashDown
+                | Self::DashUp
+                | Self::DashRight
+        )
     }
 
     pub fn half_page(self) -> bool {
@@ -288,6 +335,10 @@ impl ScrollDirection {
             Self::Bottom => caption!("bottom"),
             Self::HalfPageUp => caption!("half page up"),
             Self::HalfPageDown => caption!("half page down"),
+            Self::DashLeft => caption!("dash left"),
+            Self::DashDown => caption!("dash down"),
+            Self::DashUp => caption!("dash up"),
+            Self::DashRight => caption!("dash right"),
         }
     }
 
@@ -334,11 +385,46 @@ mod tests {
             ScrollDirection::Bottom,
             ScrollDirection::HalfPageUp,
             ScrollDirection::HalfPageDown,
+            ScrollDirection::DashLeft,
+            ScrollDirection::DashDown,
+            ScrollDirection::DashUp,
+            ScrollDirection::DashRight,
         ] {
             assert_eq!(ScrollDirection::decode(d as u8), Some(d));
         }
         assert_eq!(ScrollDirection::decode(0), None);
         assert_eq!(ScrollDirection::decode(255), None);
+    }
+
+    #[test]
+    fn dash_directions_have_large_single_native_axis_units_and_kept_edges() {
+        use ScrollDirection::*;
+        for (direction, horizontal, increasing) in [
+            (DashLeft, true, false),
+            (DashDown, false, true),
+            (DashUp, false, false),
+            (DashRight, true, true),
+        ] {
+            assert!(direction.page());
+            assert!(!direction.half_page());
+            assert_eq!(direction.endpoint(), None);
+            assert_eq!(direction.horizontal(), horizontal);
+            assert_eq!(direction.increasing(), increasing);
+            assert_eq!(
+                direction.availability(false, -1.0),
+                Ok(Some(ScrollBlock::AxisUnavailable))
+            );
+            assert_eq!(
+                direction.availability(true, if increasing { 100.0 } else { 0.0 }),
+                Ok(Some(ScrollBlock::ReachedEdge))
+            );
+        }
+        for (index, digit) in b"1234567890".iter().copied().enumerate() {
+            assert_eq!(scroll_digit_at(index), Some(digit));
+            assert_eq!(scroll_digit_index(digit), Some(index));
+        }
+        assert_eq!(scroll_digit_at(10), None);
+        assert_eq!(scroll_digit_index(b'a'), None);
     }
 
     #[test]
