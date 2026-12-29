@@ -345,9 +345,11 @@ The dedicated Windows evidence workflow only accepts the same-repository
 `proof/homerow-native` draft based on `feat/semantic-word-navigation`. It does
 not wait for another CI job, does not package a release, and uploads only
 receipts and fixture evidence. The combined receipt binds the runner attempt,
-both GitHub event parents, the tested tree (which must equal the pushed head
-tree), and the immutable executable digest. Ordinary repository CI still
-applies to drafts independently. Do not merge the evidence draft.
+GitHub's immutable test merge and actual parents, its tree (which must equal
+the pushed head tree), and the immutable executable digest. It records the
+event base separately and rejects an advanced merge base unless local Git
+proves it descends from that event base. Ordinary repository CI still applies
+to drafts independently. Do not merge the evidence draft.
 
 
 ### Scoped dash and numbered scroll regions

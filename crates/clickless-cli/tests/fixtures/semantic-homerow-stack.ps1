@@ -65,16 +65,25 @@ function Assert-ExactHomerowReceipt {
 
 function Assert-ExactHomerowBinding {
     param([string]$Checkout, [string]$Expected, [string[]]$Parents, [string]$Head,
-        [string]$Base, [string]$CheckoutTree, [string]$HeadTree)
-    foreach ($sha in @($Checkout, $Expected, $Head, $Base, $CheckoutTree, $HeadTree)) {
+        [string]$EventBase, [string]$CheckoutTree, [string]$HeadTree, [string]$Repo)
+    foreach ($sha in (@($Checkout, $Expected, $Head, $EventBase, $CheckoutTree, $HeadTree) + $Parents)) {
         if ($sha -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid exact commit or tree identity' }
     }
-    if ($Checkout -cne $Expected -or $Parents.Count -ne 2 -or
-        $Parents[0] -cne $Base -or $Parents[1] -cne $Head -or $Checkout -ceq $Head) {
-        throw 'Checkout is not the exact GitHub merge of the event base and head'
+    if ($Checkout -cne $Expected -or $Parents.Count -ne 2 -or $Parents[1] -cne $Head -or
+        $Parents[0] -ceq $Head -or $Checkout -in $Parents) {
+        throw 'Checkout is not the exact GitHub merge of the pushed PR head'
     }
     if ($CheckoutTree -cne $HeadTree) {
         throw 'PR base drift changed the tested tree; refresh the evidence branch explicitly'
+    }
+    # GitHub can retain the earlier base SHA in the PR event even when the
+    # server-created GITHUB_SHA merge used a later commit on that branch.
+    # Prove ancestry from local Git objects, never resolve the moving base ref.
+    if ($Parents[0] -cne $EventBase) {
+        git --no-replace-objects -C $Repo merge-base --is-ancestor $EventBase $Parents[0] 2>$null
+        if ($LASTEXITCODE -ne 0) {
+            throw 'The tested merge base is not a provable descendant of the PR event base'
+        }
     }
 }
 
@@ -134,24 +143,50 @@ if ($SelfTest) {
         catch { $rejected = $true }
         if (-not $rejected) { throw "Contract mutation escaped: $action/$field" }
     }
-    $base = 'c' * 40
     $head = 'd' * 40
     $tree = 'e' * 40
-    Assert-ExactHomerowBinding $source $source @($base, $head) $head $base $tree $tree
-    $bindings = @(
-        @($source, $source, @($head, $base), $head, $base, $tree, $tree),
-        @($head, $source, @($base, $head), $head, $base, $tree, $tree),
-        @($source, $source, @($base, $head), $head, $base, $tree, ('f' * 40)),
-        @($source, $source, @($base), $head, $base, $tree, $tree),
-        @($source, $source, @($base, $head), '', $base, $tree, $tree)
-    )
-    foreach ($test in $bindings) {
-        $rejected = $false
-        try { Assert-ExactHomerowBinding $test[0] $test[1] $test[2] $test[3] $test[4] $test[5] $test[6] }
-        catch { $rejected = $true }
-        if (-not $rejected) { throw 'Source binding mutation escaped' }
+    $testRepo = Join-Path ([IO.Path]::GetTempPath()) ('homerow-ancestry-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $testRepo | Out-Null
+    try {
+        git -C $testRepo init --quiet
+        if ($LASTEXITCODE -ne 0) { throw 'Could not initialize isolated binding self-test' }
+        $gitTree = git -C $testRepo write-tree
+        if ($LASTEXITCODE -ne 0) { throw 'Could not construct isolated binding self-test tree' }
+        function New-BindingCommit([string]$Message, [string[]]$Prior = @()) {
+            $parentFlags = @()
+            foreach ($parent in $Prior) { $parentFlags += @('-p', $parent) }
+            $sha = git -C $testRepo -c user.name=HomerowFixture -c user.email=fixture@example.invalid -c commit.gpgsign=false commit-tree $gitTree -m $Message @parentFlags
+            if ($LASTEXITCODE -ne 0 -or $sha -cnotmatch '^[0-9a-f]{40}$') { throw 'Cannot create ancestry witness' }
+            return $sha
+        }
+        $base = New-BindingCommit 'event base'
+        $advanced = New-BindingCommit 'current merge base' @($base)
+        $unrelated = New-BindingCommit 'unrelated base'
+        Assert-ExactHomerowBinding $source $source @($base, $head) $head $base $tree $tree $testRepo
+        Assert-ExactHomerowBinding $source $source @($advanced, $head) $head $base $tree $tree $testRepo
+        $bindings = @(
+            @($source, $source, @($head, $base), $head, $base, $tree, $tree),
+            @($head, $source, @($base, $head), $head, $base, $tree, $tree),
+            @($source, $source, @($base, $head), $head, $base, $tree, ('f' * 40)),
+            @($source, $source, @($base), $head, $base, $tree, $tree),
+            @($source, $source, @($base, $head), '', $base, $tree, $tree),
+            @($source, $source, @($unrelated, $head), $head, $base, $tree, $tree),
+            @($source, $source, @($base, $head), $head, $advanced, $tree, $tree),
+            @($source, $source, @($advanced, $head), $head, ('f' * 40), $tree, $tree),
+            @($source, $source, @($advanced, $head), $head, $base, $tree, ('f' * 40)),
+            @($source, $source, @($base, $head, $unrelated), $head, $base, $tree, $tree),
+            @($source, $source, @($head, $head), $head, $base, $tree, $tree)
+        )
+        foreach ($test in $bindings) {
+            $rejected = $false
+            try { Assert-ExactHomerowBinding $test[0] $test[1] $test[2] $test[3] $test[4] $test[5] $test[6] $testRepo }
+            catch { $rejected = $true }
+            if (-not $rejected) { throw 'Source binding mutation escaped' }
+        }
+        Write-Output "Combined receipt checker: 3 positive and $($cases.Count) negative synthetic receipts; 2 positive and $($bindings.Count) negative PR bindings; no native fixture ran."
+    } finally {
+        Remove-Item -LiteralPath $testRepo -Recurse -Force
     }
-    Write-Output "Combined receipt checker: 3 positive and $($cases.Count) negative synthetic receipts; 1 positive and $($bindings.Count) negative PR bindings; no native fixture ran."
     return
 }
 
@@ -163,10 +198,11 @@ New-Item -ItemType Directory -Path $Evidence -Force | Out-Null
 $run = Join-Path $Evidence ('homerow-actions-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $run | Out-Null
 $result = [ordered]@{
-    schema_version = 2
+    schema_version = 3
     run_id = $env:GITHUB_RUN_ID; run_attempt = $env:GITHUB_RUN_ATTEMPT
     checkout_sha = $null; checkout_tree = $null; fixture_sha256 = $null
-    pr_head = $null; pr_base = $null
+    pr_head = $null; pr_base = $null; event_pr_base = $null
+    base_advanced_since_event = $null
     keyboard_source = $driver; physical_keyboard = 'NOT RUN'
     drag_dispatch = 'NOT IMPLEMENTED'
     double = 'NOT RUN'; control = 'NOT RUN'; scroll = 'NOT RUN'
@@ -199,15 +235,19 @@ try {
         if ($line -eq '') { break }
         if ($line -cmatch '^parent ([0-9a-f]{40})$') { $parents += $Matches[1] }
     }
-    Assert-ExactHomerowBinding $current $ExpectedSha $parents $ExpectedPrHead $ExpectedPrBase $checkoutTree $headTree
     if ($ExpectedSha -cne $env:GITHUB_SHA) { throw 'Checkout differs from event SHA' }
-    $binary = (Resolve-Path -LiteralPath $Executable).Path
-    $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $binary).Hash.ToLowerInvariant()
-    if ($hash -cne $env:CLICKLESS_FIXTURE_SHA256) { throw 'Executable differs from the separately staged fixture hash' }
     $result.checkout_sha = $current
     $result.checkout_tree = $checkoutTree
     $result.pr_head = $ExpectedPrHead
-    $result.pr_base = $ExpectedPrBase
+    $result.event_pr_base = $ExpectedPrBase
+    if ($parents.Count -eq 2) {
+        $result.pr_base = $parents[0]
+        $result.base_advanced_since_event = ($parents[0] -cne $ExpectedPrBase)
+    }
+    Assert-ExactHomerowBinding $current $ExpectedSha $parents $ExpectedPrHead $ExpectedPrBase $checkoutTree $headTree $repo
+    $binary = (Resolve-Path -LiteralPath $Executable).Path
+    $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $binary).Hash.ToLowerInvariant()
+    if ($hash -cne $env:CLICKLESS_FIXTURE_SHA256) { throw 'Executable differs from the separately staged fixture hash' }
     $result.fixture_sha256 = $hash
 } catch {
     $result.failures += "preflight: $($_.Exception.Message)"
