@@ -193,8 +193,14 @@ def universal_mac_errors(matrix: str, universal: str) -> list[str]:
     if (f"    if: ${{{{ {success} }}}}" not in header
             or "    needs: [fmt, build-test]" not in header):
         errors.append("universal macOS must not run without a successful native matrix")
+    runner_matrix = re.search(r"(?m)^        os: \[([^\n]+)\]$", matrix)
+    platforms = [label.strip() for label in runner_matrix[1].split(",")] if runner_matrix else []
+    if (len(platforms) != 4 or set(platforms) != {
+            "ubuntu-24.04", "windows-latest", "macos-15", "macos-15-intel",
+    } or '    runs-on: ${{ matrix.os }}\n' not in matrix):
+        errors.append("native matrix must keep the pinned macOS 15 Arm64 and Intel jobs")
     native_contract = (
-        "macos-latest", "macos-15-intel", "lipo", "-verify_arch",
+        "lipo", "-verify_arch",
         "check_native_macos_bundle.py record", 'name: clickless-macos-native-${{ runner.arch }}',
         "target/release/Clickless-macos.zip.sha256", "target/release/native-proof.json",
     )
@@ -778,6 +784,8 @@ def main() -> None:
             for old, new, expected in (
                 (" && needs.build-test.result == 'success'", "", "successful native matrix"),
                 ("needs: [fmt, build-test]", "needs: [fmt]", "successful native matrix"),
+                ("macos-15, macos-15-intel]", "macos-latest, macos-15-intel]", "pinned macOS 15 Arm64"),
+                ("macos-15, macos-15-intel]", "macos-15-intel, macos-15-intel]", "pinned macOS 15 Arm64"),
                 ("target/release/native-proof.json", "target/release/unbound-proof.json", "retain both architectures"),
                 ("check_native_macos_bundle.py verify", "check_native_macos_bundle.py self-test",
                  "consume both exact-run native artifacts"),
