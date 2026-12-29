@@ -37,7 +37,7 @@ jobs:
             winget install --id $id --exact --version $expected --source winget --silent --accept-package-agreements --accept-source-agreements --disable-interactivity
             if ($LASTEXITCODE -ne 0) { throw "Public catalog install failed: $LASTEXITCODE" }
             $installed = $true
-            $list = @(winget list --id $id --exact --disable-interactivity 2>&1)
+            $list = @(winget list --id $id --exact --accept-source-agreements --disable-interactivity 2>&1)
             # Diagnostic only: WinGet portable inventory can lag behind a successful install.
             $listCode = $LASTEXITCODE
             Write-Host "winget list exit code: $listCode"
@@ -62,7 +62,7 @@ jobs:
             if ($installed) {
               winget uninstall --id $id --exact --silent --disable-interactivity --accept-source-agreements
               if ($LASTEXITCODE -ne 0) { throw "Uninstall failed: $LASTEXITCODE" }
-              $remaining = @(winget list --id $id --exact --disable-interactivity 2>&1)
+              $remaining = @(winget list --id $id --exact --accept-source-agreements --disable-interactivity 2>&1)
               if (($remaining | Out-String) -match 'smresponsibilities\.clickless') { throw 'Clickless still listed after uninstall' }
             }
           }
