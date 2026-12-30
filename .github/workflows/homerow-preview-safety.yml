@@ -18,7 +18,7 @@ jobs:
       github.event.pull_request.draft &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.head_ref == 'proof/homerow-preview-safety' &&
-      github.base_ref == 'proof/homerow-shift-click'
+      github.base_ref == 'main'
     runs-on: windows-latest
     timeout-minutes: 25
     env:

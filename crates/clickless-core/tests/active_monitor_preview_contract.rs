@@ -225,3 +225,60 @@ fn cancel_expire_or_clock_rollback_never_revives_prior_geometry() {
         Err(PreviewDenied::Stale)
     );
 }
+
+#[test]
+fn complete_frame_is_filtered_before_it_is_returned_and_not_spliced_across_witnesses() {
+    let (witness, mut topology, first) = fixture();
+    let mut preview = ActiveMonitorPreview::open(witness, &topology, 10).unwrap();
+    let second = Rect::new(-100, 190, 25, 18);
+    let seam = Rect::new(-5, 160, 25, 18);
+    let past_window = Rect::new(-200, 160, 25, 18);
+    topology.swap(0, 1);
+    let badges = [first, seam, second, past_window];
+    let frame = preview
+        .paint_frame(witness, &topology, 11, &badges)
+        .unwrap();
+    assert_eq!(
+        frame
+            .into_iter()
+            .map(|b| b.bounds_for_paint())
+            .collect::<Vec<_>>(),
+        [first, second]
+    );
+    let moved = MonitorPreviewWitness {
+        board_generation: witness.board_generation + 1,
+        ..witness
+    };
+    assert_eq!(
+        preview.paint_frame(moved, &topology, 12, &badges),
+        Err(PreviewDenied::Stale)
+    );
+    assert_eq!(
+        preview.paint_frame(witness, &topology, 13, &badges),
+        Err(PreviewDenied::Stale)
+    );
+}
+
+#[test]
+fn over_limit_frame_fails_closed_before_returning_valid_prefix_and_reopen_recovers() {
+    use clickless_core::hints::MAX_TARGETS;
+    let (witness, topology, badge) = fixture();
+    let mut preview = ActiveMonitorPreview::open(witness, &topology, 10).unwrap();
+    let over = vec![badge; MAX_TARGETS + 1];
+    assert_eq!(
+        preview.paint_frame(witness, &topology, 11, &over),
+        Err(PreviewDenied::BoardTooLarge)
+    );
+    assert_eq!(
+        preview.paint(witness, &topology, 12, badge),
+        Err(PreviewDenied::Stale)
+    );
+    let mut reopened = ActiveMonitorPreview::open(witness, &topology, 13).unwrap();
+    assert_eq!(
+        reopened
+            .paint_frame(witness, &topology, 14, &over[..MAX_TARGETS])
+            .unwrap()
+            .len(),
+        MAX_TARGETS
+    );
+}

@@ -55,7 +55,7 @@ if ($env:GITHUB_REPOSITORY -cne $ownerRepo -or
     $pr.number -le 47 -or $pr.draft -isnot [bool] -or -not $pr.draft -or
     $pr.head.repo.full_name -cne $ownerRepo -or
     $pr.head.ref -cne 'proof/homerow-preview-safety' -or
-    $pr.base.ref -cne 'proof/homerow-shift-click' -or
+    $pr.base.ref -cne 'main' -or
     $pr.head.sha -cne $env:EXPECTED_PR_HEAD -or $pr.base.sha -cne $env:EXPECTED_PR_BASE) {
     throw 'Not the exact draft preview scope'
 }

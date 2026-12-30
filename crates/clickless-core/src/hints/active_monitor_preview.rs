@@ -1,4 +1,5 @@
 //! Opt-in monitor paint model. No OS access, input, image, or live overlay.
+use super::MAX_TARGETS;
 use super::geometry::intersection;
 use super::lifecycle::Scope;
 use super::snapshot::{CoordinateSpace, MAX_MONITORS};
@@ -34,6 +35,7 @@ pub enum PreviewDenied {
     DisplayMissing,
     DisplayLayoutInvalid,
     OutsideForeground,
+    BoardTooLarge,
     Stale,
 }
 
@@ -149,8 +151,27 @@ impl ActiveMonitorPreview {
         self.closed = true;
     }
 
-    /// Revalidate both owner and full topology for every paint transaction.
-    /// Do not squeeze a badge into a clipped target or across a display seam.
+    /// Revalidate owner and the full topology before emitting a paint-only frame.
+    /// An unchanged frame uses one witness for every badge; a stale one yields
+    /// no draw list, even when its first rectangle previously painted.
+    pub fn paint_frame(
+        &mut self,
+        current: MonitorPreviewWitness,
+        topology: &[DisplayWitness],
+        now_ms: u64,
+        badges: &[Rect],
+    ) -> Result<Vec<BadgePaint>, PreviewDenied> {
+        self.revalidate(current, topology, now_ms)?;
+        if badges.len() > MAX_TARGETS {
+            self.cancel();
+            return Err(PreviewDenied::BoardTooLarge);
+        }
+        Ok(badges
+            .iter()
+            .filter_map(|&badge| self.clip_badge(badge))
+            .collect())
+    }
+
     pub fn paint(
         &mut self,
         current: MonitorPreviewWitness,
@@ -158,6 +179,16 @@ impl ActiveMonitorPreview {
         now_ms: u64,
         badge: Rect,
     ) -> Result<Option<BadgePaint>, PreviewDenied> {
+        self.revalidate(current, topology, now_ms)?;
+        Ok(self.clip_badge(badge))
+    }
+
+    fn revalidate(
+        &mut self,
+        current: MonitorPreviewWitness,
+        topology: &[DisplayWitness],
+        now_ms: u64,
+    ) -> Result<(), PreviewDenied> {
         if self.closed
             || current != self.witness
             || now_ms < self.last_observed_ms
@@ -170,9 +201,11 @@ impl ActiveMonitorPreview {
             return Err(PreviewDenied::Stale);
         }
         self.last_observed_ms = now_ms;
-        Ok(
-            (is_native_rect(badge) && intersection(self.foreground_clip, badge) == Some(badge))
-                .then_some(BadgePaint(badge)),
-        )
+        Ok(())
+    }
+
+    fn clip_badge(&self, badge: Rect) -> Option<BadgePaint> {
+        (is_native_rect(badge) && intersection(self.foreground_clip, badge) == Some(badge))
+            .then_some(BadgePaint(badge))
     }
 }
