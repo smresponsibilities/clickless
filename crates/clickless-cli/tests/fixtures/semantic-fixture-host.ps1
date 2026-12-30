@@ -44,7 +44,7 @@ public sealed class SemanticFixtureHost : IDisposable {
     // Keep atomic access on this non-MarshalByRefObject host; legacy
     // Windows PowerShell rejects ref access through a WinForms instance.
     private int dialogEnterCount;
-    private int f8Down, f8Up, f9Down, f9Up;
+    private int f8Down, f8Up, f9Down, f9Up, shiftKeyDown, shiftKeyUp;
     private int f12Down;
     private int f12Up;
     private bool disposed;
@@ -72,12 +72,14 @@ public sealed class SemanticFixtureHost : IDisposable {
                 window.KeyDown += delegate(object sender, KeyEventArgs args) {
                     if (args.KeyCode == Keys.F8) Interlocked.Increment(ref f8Down);
                     if (args.KeyCode == Keys.F9) Interlocked.Increment(ref f9Down);
+                    if (args.KeyCode == Keys.ShiftKey || args.KeyCode == Keys.LShiftKey) Interlocked.Increment(ref shiftKeyDown);
                     if (args.KeyCode == Keys.F12) Interlocked.Increment(ref f12Down);
                     if (args.KeyCode == Keys.F2) Interlocked.Increment(ref f2Down);
                 };
                 window.KeyUp += delegate(object sender, KeyEventArgs args) {
                     if (args.KeyCode == Keys.F8) Interlocked.Increment(ref f8Up);
                     if (args.KeyCode == Keys.F9) Interlocked.Increment(ref f9Up);
+                    if (args.KeyCode == Keys.ShiftKey || args.KeyCode == Keys.LShiftKey) Interlocked.Increment(ref shiftKeyUp);
                     if (args.KeyCode == Keys.F12) Interlocked.Increment(ref f12Up);
                     if (args.KeyCode == Keys.F2) Interlocked.Increment(ref f2Up);
                 };
@@ -91,6 +93,9 @@ public sealed class SemanticFixtureHost : IDisposable {
             if (previous != IntPtr.Zero) SetThreadDpiAwarenessContext(previous);
         }
     }
+
+    public int ShiftKeyDownCount { get { return Volatile.Read(ref shiftKeyDown); } }
+    public int ShiftKeyUpCount { get { return Volatile.Read(ref shiftKeyUp); } }
 
     public int F8DownCount { get { return Volatile.Read(ref f8Down); } }
     public int F8UpCount { get { return Volatile.Read(ref f8Up); } }
@@ -209,7 +214,9 @@ public sealed class SemanticFixtureHost : IDisposable {
     // standard button used elsewhere. Count the native window messages,
     // not merely two unrelated Click callbacks.
     private sealed class DoubleButton : Button {
-        private int leftDown, doubleDown, leftUp, moved, moveOnUp, controlDown, controlUp;
+        private int leftDown, doubleDown, leftUp, moved, moveOnUp, controlDown, controlUp, shiftDown, shiftUp;
+        public int ShiftDowns { get { return Volatile.Read(ref shiftDown); } }
+        public int ShiftUps { get { return Volatile.Read(ref shiftUp); } }
         public int ControlDowns { get { return Volatile.Read(ref controlDown); } }
         public int ControlUps { get { return Volatile.Read(ref controlUp); } }
         public int LeftDowns { get { return Volatile.Read(ref leftDown); } }
@@ -224,12 +231,14 @@ public sealed class SemanticFixtureHost : IDisposable {
             int message = m.Msg;
             if (message == 0x0201) {
                 if ((m.WParam.ToInt64() & 8) != 0) Interlocked.Increment(ref controlDown);
+                if ((m.WParam.ToInt64() & 4) != 0) Interlocked.Increment(ref shiftDown);
                 Interlocked.Increment(ref leftDown);
             }
             if (message == 0x0203) Interlocked.Increment(ref doubleDown);
             base.WndProc(ref m);
             if (message == 0x0202) {
                 if ((m.WParam.ToInt64() & 8) != 0) Interlocked.Increment(ref controlUp);
+                if ((m.WParam.ToInt64() & 4) != 0) Interlocked.Increment(ref shiftUp);
                 if (moveOnUp != 0) {
                     int delta = moveOnUp;
                     moveOnUp = 0;
@@ -323,6 +332,8 @@ public sealed class SemanticFixtureHost : IDisposable {
         public int MiddleUpCount { get { return Volatile.Read(ref middleUp); } }
         public int ClickCount { get { return Volatile.Read(ref targetClicks); } }
         public int NativeLeftDowns { get { return RequireDouble().LeftDowns; } }
+        public int NativeShiftDowns { get { return RequireDouble().ShiftDowns; } }
+        public int NativeShiftUps { get { return RequireDouble().ShiftUps; } }
         public int NativeControlDowns { get { return RequireDouble().ControlDowns; } }
         public int NativeControlUps { get { return RequireDouble().ControlUps; } }
         public int NativeDoubleDowns { get { return RequireDouble().DoubleDowns; } }

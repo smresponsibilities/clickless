@@ -168,6 +168,14 @@ public static class SemanticOracle {
         byte scan = (byte)MapVirtualKey(control, 0);
         keybd_event(control, scan, down ? 0u : 2u, new UIntPtr(nonce));
     }
+    public static bool LeftShiftHeld() { return GetAsyncKeyState(0xa0) < 0; }
+    public static void ShiftPart(IntPtr hwnd, uint nonce, bool down) {
+        if (down && (GetForegroundWindow() != hwnd || LeftShiftHeld()))
+            throw new InvalidOperationException("Cannot acquire isolated fixture Shift");
+        const byte shift = 0xa0;
+        byte scan = (byte)MapVirtualKey(shift, 0);
+        keybd_event(shift, scan, down ? 0u : 2u, new UIntPtr(nonce));
+    }
     public static bool AnyMouseButtonHeld() {
         foreach (int vk in new int[] { 1, 2, 4, 5, 6 }) {
             if (GetAsyncKeyState(vk) < 0) return true;

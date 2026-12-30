@@ -8,6 +8,7 @@ use super::hint_probe::daemon_scope::{ActivationPermit, DaemonScope, DaemonWatch
 use super::hint_probe::search_policy::load_activation_exclusions;
 use super::hint_probe::transport::Worker;
 use super::overlay::WindowsOverlay;
+use crate::output_enigo::NativeClickModifier;
 use clickless_core::backend::{Button, OutputBackend};
 use clickless_core::config::SemanticHotkey;
 use clickless_core::hints::Outcome;
@@ -61,6 +62,8 @@ const ESC: u32 = 0x1b;
 const BACKSPACE: u32 = 0x08;
 const ENTER: u32 = 0x0d;
 const LEFT_CONTROL: u32 = 0xa2;
+const LEFT_SHIFT: u32 = 0xa0;
+const SPACE: u32 = 0x20;
 const TAB: u32 = 0x09;
 const FOCUS: u32 = 0x79; // F10 toggles Focus on a board, or returns from the editor.
 const SAVED: u32 = 0x7a; // F11, explicitly open Windows saved labels.
@@ -160,6 +163,8 @@ enum Intent {
     ToggleLabelTutor,
     ActivateResult,
     ControlClick,
+    ShiftClick,
+    ToggleShiftClick,
     ControlReleasedBeforeConfirmation,
     StartScroll,
     ChooseScrollDirection,
@@ -199,6 +204,7 @@ struct Modifiers {
     shift: bool,
     other: bool,
     left_control_only: bool,
+    left_shift_only: bool,
 }
 
 impl Modifiers {
@@ -248,6 +254,9 @@ struct Capture {
     // Keep its ownership through cancel until the matching real release.
     result_shifts: [Option<PhysicalKeyId>; 2],
     control_click_ready: bool,
+    shift_click_ready: bool,
+    shift_click_offer: bool,
+    tracked_shift: bool,
     control_keys: ControlClickKeys,
 }
 
@@ -280,6 +289,9 @@ impl Capture {
             scroll_mode: false,
             result_shifts: [None; 2],
             control_click_ready: false,
+            shift_click_ready: false,
+            shift_click_offer: false,
+            tracked_shift: false,
             control_keys: ControlClickKeys::default(),
         }
     }
@@ -318,6 +330,8 @@ impl Capture {
         self.follow_targets = false;
         self.result_focused = false;
         self.control_click_ready = false;
+        self.shift_click_ready = false;
+        self.shift_click_offer = false;
     }
 
     fn pending_matches_presentation(&self, search_editor_open: bool) -> bool {
@@ -431,14 +445,19 @@ impl Capture {
         if !key.down {
             let unconfirmed = self.active
                 && self.ready
-                && self.control_click_ready
+                && (self.control_click_ready || self.shift_click_ready)
                 && self.queue.is_empty()
                 && !self.cancelled;
-            match self.control_keys.release(key.id, unconfirmed) {
+            let release = self.control_keys.release(key.id, unconfirmed);
+            if release != ControlRelease::NotTracked {
+                self.tracked_shift = false;
+            }
+            match release {
                 ControlRelease::NotTracked => {}
                 ControlRelease::DisarmPaintedPrimary => {
                     self.owners.up(key.id);
                     self.control_click_ready = false;
+                    self.shift_click_ready = false;
                     self.queue
                         .push_back(Intent::ControlReleasedBeforeConfirmation);
                     return Some(false);
@@ -485,12 +504,23 @@ impl Capture {
                 let decision = self.owners.down(key.id, Owner::Captured);
                 if decision.owner == Owner::Captured {
                     if decision.fresh {
-                        if self.control_click_ready
-                            && self.queue.is_empty()
+                        let intent = if self.tracked_shift
+                            && self.shift_click_ready
+                            && modifiers.left_shift_only
+                        {
+                            Some(Intent::ShiftClick)
+                        } else if !self.tracked_shift
+                            && self.control_click_ready
                             && modifiers.left_control_only
                         {
+                            Some(Intent::ControlClick)
+                        } else {
+                            None
+                        };
+                        if let Some(intent) = intent.filter(|_| self.queue.is_empty()) {
                             self.control_click_ready = false;
-                            self.queue.push_back(Intent::ControlClick);
+                            self.shift_click_ready = false;
+                            self.queue.push_back(intent);
                         } else {
                             self.cancel();
                         }
@@ -504,9 +534,9 @@ impl Capture {
             }
             return None; // Unrelated user chord retains its ordinary ownership.
         }
-        if key.vk == LEFT_CONTROL
+        if ((key.vk == LEFT_CONTROL && self.control_click_ready)
+            || (key.vk == LEFT_SHIFT && self.shift_click_ready))
             && self.active
-            && self.control_click_ready
             && self.queue.is_empty()
             && self.owners.is_empty()
             && !modifiers.any()
@@ -514,7 +544,8 @@ impl Capture {
             let decision = self.owners.down(key.id, Owner::Passthrough);
             if decision.fresh {
                 self.control_keys.track(key.id);
-                return Some(false); // True passthrough: no synthetic Ctrl down or up at all.
+                self.tracked_shift = key.vk == LEFT_SHIFT;
+                return Some(false); // Preserve both native edges; synthesize no modifier.
             }
         }
         let owned_shift = self.result_shifts.iter().any(Option::is_some);
@@ -774,6 +805,7 @@ impl Capture {
                 || (!self.query_mode && !self.scroll_mode && matches!(key.vk, FOCUS | SAVED))
                 || result_navigation
                 || toggle_follow
+                || (key.vk == SPACE && self.shift_click_offer)
                 || apply_swap
                 || turn_page.is_some()
                 || change_density
@@ -853,6 +885,8 @@ impl Capture {
                 Intent::ReturnToLabels
             } else if !self.query_mode && !self.scroll_mode && key.vk == FOCUS {
                 Intent::ToggleFocus
+            } else if key.vk == SPACE && self.shift_click_offer {
+                Intent::ToggleShiftClick
             } else if toggle_follow {
                 Intent::ToggleClickFollow
             } else if arm_on_focus {
@@ -1087,9 +1121,9 @@ impl DoubleContinuation {
     }
 }
 
-fn click_modifiers_current(control: bool) -> bool {
-    if control {
-        crate::output_enigo::only_left_control_held()
+fn click_modifiers_current(modifier: Option<NativeClickModifier>) -> bool {
+    if let Some(modifier) = modifier {
+        modifier.is_only_left_held()
     } else {
         [0x10, 0x11, 0x12, 0x5b, 0x5c]
             .iter()
@@ -1125,7 +1159,8 @@ struct Session {
     focus_native_hit: Option<usize>,
     click_positioned: bool,
     double_second: Option<DoubleContinuation>,
-    modified_primary: bool,
+    modified_primary: Option<NativeClickModifier>,
+    shift_armed: bool,
     click_follow: bool,
     click_followups: u8,
     query: Option<QueryDraft>,
@@ -1303,7 +1338,12 @@ impl Runtime {
                     // never infer the transition of the Ctrl key being processed.
                     left_control_only: key.vkCode == ENTER
                         && self.capture.control_keys.held().is_some()
-                        && crate::output_enigo::only_left_control_held(),
+                        && !self.capture.tracked_shift
+                        && NativeClickModifier::Control.is_only_left_held(),
+                    left_shift_only: key.vkCode == ENTER
+                        && self.capture.control_keys.held().is_some()
+                        && self.capture.tracked_shift
+                        && NativeClickModifier::Shift.is_only_left_held(),
                 }
             } else {
                 Modifiers::default()
@@ -1837,7 +1877,8 @@ impl Runtime {
             focus_native_hit: None,
             click_positioned: false,
             double_second: None,
-            modified_primary: false,
+            modified_primary: None,
+            shift_armed: false,
             click_follow: false,
             click_followups: 0,
             query: None,
@@ -1878,6 +1919,7 @@ impl Runtime {
             .ok_or("No active semantic snapshot")?;
         let monitors: Vec<_> = snapshot.monitors().iter().map(|m| m.bounds).collect();
         let session = self.session.as_ref().ok_or("No semantic session")?;
+        let complete_layout = !snapshot.truncated();
         let search_density = !session.saved_board
             && !session.scroll_mode
             && session.submitted_query.is_some()
@@ -1951,7 +1993,16 @@ impl Runtime {
             )?
         } else {
             let text = if self.capture.control_keys.must_rearm() {
-                "ctrl released / f1 rearm / enter closes".into()
+                "modifier released / f1 rearm / enter closes".into()
+            } else if session.shift_armed {
+                "shift click / hold left shift + enter / esc".into()
+            } else if spatial_board
+                && show_focus_action
+                && session.action == Action::Click(Button::Left)
+                && !session.click_follow
+                && complete_layout
+            {
+                "left click / ctrl+enter / space shift".into()
             } else if search_position.is_some() {
                 ranked_status(show_focus_action)?
             } else if session.click_follow {
@@ -2076,10 +2127,17 @@ impl Runtime {
             && result_focused
             && !self.capture.control_keys.must_rearm();
         self.capture.result_focused = result_focused;
+        self.capture.shift_click_offer = result_focused
+            && complete_layout
+            && self.capture.ordinary_targets
+            && !session.click_follow
+            && session.action == Action::Click(Button::Left);
+        self.capture.shift_click_ready = self.capture.shift_click_offer && session.shift_armed;
         self.capture.control_click_ready = result_focused
             && !session.saved_board
             && !session.scroll_mode
             && !session.click_follow
+            && !session.shift_armed
             && session.action == Action::Click(Button::Left);
         self.capture.ready = true;
         #[cfg(feature = "test-fixture-target")]
@@ -2096,6 +2154,48 @@ impl Runtime {
         let now = millis(clock);
         if self.capture.tutor_open && intent != Intent::ToggleLabelTutor {
             return Err("Read-only Tutor cannot dispatch a semantic action".into());
+        }
+        if intent == Intent::ToggleShiftClick {
+            if !self.capture.ready
+                || !self.capture.shift_click_offer
+                || session.saved_board
+                || session.scroll_mode
+                || session.query.is_some()
+                || session.submitted_query.is_some()
+                || session.click_follow
+                || session.action != Action::Click(Button::Left)
+                || session.focused_match.is_none()
+                || session
+                    .presentation
+                    .as_ref()
+                    .and_then(SemanticFrame::focused_target)
+                    != session.focused_match
+                || !self.controller.touch(scope, now)
+            {
+                return Err("Shift-click requires a freshly armed ordinary primary target".into());
+            }
+            session.shift_armed = !session.shift_armed;
+            self.redraw()?;
+            #[cfg(feature = "test-fixture-target")]
+            if self.fixture_input.is_some() {
+                crate::gui_error::log_event("semantic fixture: Shift-click mode changed");
+            }
+            return Ok(());
+        }
+        if session.shift_armed
+            && !matches!(
+                intent,
+                Intent::ShiftClick | Intent::ControlReleasedBeforeConfirmation
+            )
+        {
+            session.shift_armed = false;
+            session.action = Action::Move;
+            if matches!(
+                intent,
+                Intent::ActivateResult | Intent::Letter(_) | Intent::ControlClick
+            ) {
+                return Err("Shift-click cannot fall back to unmodified input".into());
+            }
         }
         if intent == Intent::ToggleLabelTutor {
             if session.saved_board
@@ -2213,15 +2313,21 @@ impl Runtime {
                     "Released Control-click no longer belongs to the painted target".into(),
                 );
             }
+            let shift = session.shift_armed;
+            session.shift_armed = false;
             session.action = Action::Move;
             session.click_follow = false;
             self.redraw()?;
             #[cfg(feature = "test-fixture-target")]
             if self.fixture_input.is_some() {
-                crate::gui_error::log_event(
-                    "semantic fixture: released Ctrl before confirmation; primary disarmed",
-                );
+                crate::gui_error::log_event(if shift {
+                    "semantic fixture: released Shift before confirmation; primary disarmed"
+                } else {
+                    "semantic fixture: released Ctrl before confirmation; primary disarmed"
+                });
             }
+            #[cfg(not(feature = "test-fixture-target"))]
+            let _ = shift;
             return Ok(());
         }
         if intent == Intent::ToggleClickFollow {
@@ -2688,20 +2794,28 @@ impl Runtime {
                 self.capture.clear_results();
                 return self.redraw_with_focus(edge_focus, None);
             }
-            Intent::ActivateResult | Intent::ControlClick => {
-                if intent == Intent::ControlClick {
+            Intent::ActivateResult | Intent::ControlClick | Intent::ShiftClick => {
+                if let Some(modifier) = match intent {
+                    Intent::ControlClick => Some(NativeClickModifier::Control),
+                    Intent::ShiftClick => Some(NativeClickModifier::Shift),
+                    _ => None,
+                } {
+                    let shift = modifier == NativeClickModifier::Shift;
                     if session.action != Action::Click(Button::Left)
                         || session.saved_board
                         || session.scroll_mode
                         || session.click_follow
+                        || session.shift_armed != shift
+                        || self.capture.tracked_shift != shift
+                        || (shift && session.submitted_query.is_some())
                         || self.capture.control_keys.held().is_none()
-                        || !crate::output_enigo::only_left_control_held()
+                        || !modifier.is_only_left_held()
                     {
                         return Err(
-                            "Control-click requires the same scoped physical modifier".into()
+                            "Modified click requires the same scoped physical modifier".into()
                         );
                     }
-                    session.modified_primary = true;
+                    session.modified_primary = Some(modifier);
                 }
                 let focused = session
                     .presentation
@@ -2790,6 +2904,7 @@ impl Runtime {
             }
             Intent::StartSearch
             | Intent::ToggleLabelTutor
+            | Intent::ToggleShiftClick
             | Intent::ReturnToLabels
             | Intent::OpenSavedLabels
             | Intent::QueryKey(_)
@@ -2896,7 +3011,7 @@ impl Runtime {
         };
         let command = match session.action {
             Action::Click(_) | Action::DoubleClick => {
-                if (session.action == Action::DoubleClick || session.modified_primary)
+                if (session.action == Action::DoubleClick || session.modified_primary.is_some())
                     && (token.candidate.is_password
                         || matches!(
                             token.candidate.role,
@@ -3384,7 +3499,9 @@ impl Runtime {
                     return Err("Click preparation did not match selection".into());
                 }
                 let until = session.verify_until.ok_or("Unexpected click preparation")?;
-                let point = if session.action == Action::DoubleClick || session.modified_primary {
+                let point = if session.action == Action::DoubleClick
+                    || session.modified_primary.is_some()
+                {
                     self.watch.checked_uncaptured_point(&session.local, token)?
                 } else {
                     self.watch.checked_point(&session.local, token)?
@@ -3542,7 +3659,7 @@ impl Runtime {
                     .controller
                     .take_verified(requested, scope, millis(clock), Some(observed))
                     .ok_or("Semantic verification did not match")?;
-                let point = if session.modified_primary {
+                let point = if session.modified_primary.is_some() {
                     self.watch.checked_uncaptured_point(&session.local, token)?
                 } else {
                     self.watch.checked_point(&session.local, token)?
@@ -3562,17 +3679,28 @@ impl Runtime {
                     Action::Click(button) => {
                         // A failed or uncertain delivery must never start a new
                         // board. This call sends only the already verified click.
-                        if session.modified_primary {
-                            if button != Button::Left || self.capture.control_keys.held().is_none()
+                        if let Some(modifier) = session.modified_primary {
+                            if button != Button::Left
+                                || self.capture.control_keys.held().is_none()
+                                || self.capture.tracked_shift
+                                    != (modifier == NativeClickModifier::Shift)
                             {
-                                return Err("Control-click modifier or intent changed".into());
+                                return Err("Modified click intent changed before delivery".into());
                             }
-                            out.click_verified_control_until(
-                                point.0,
-                                point.1,
-                                swap_buttons(),
-                                until,
-                            )?;
+                            match modifier {
+                                NativeClickModifier::Control => out.click_verified_control_until(
+                                    point.0,
+                                    point.1,
+                                    swap_buttons(),
+                                    until,
+                                )?,
+                                NativeClickModifier::Shift => out.click_verified_shift_until(
+                                    point.0,
+                                    point.1,
+                                    swap_buttons(),
+                                    until,
+                                )?,
+                            }
                             self.stop();
                             return Ok(());
                         }
@@ -4810,6 +4938,77 @@ mod tests {
             None
         );
         assert!(capture.cancelled && capture.queue.is_empty());
+    }
+
+    #[test]
+    fn shift_click_requires_its_own_mode_and_retains_the_original_modifier_edges() {
+        let ready = |shift| {
+            let mut cap = Capture::new(ACTIVATION);
+            cap.active = true;
+            cap.ready = true;
+            cap.shift_click_offer = true;
+            cap.shift_click_ready = shift;
+            cap
+        };
+        let mut cap = ready(false);
+        for down in [true, true, false] {
+            assert_eq!(
+                cap.key(key(SPACE, down, false), true, false, false),
+                Some(true)
+            );
+        }
+        assert_eq!(cap.queue.pop_front(), Some(Intent::ToggleShiftClick));
+        for native_shift in [true, false] {
+            let mut cap = ready(true);
+            for down in [true, true] {
+                assert_eq!(
+                    cap.key(key(LEFT_SHIFT, down, false), true, false, false),
+                    Some(false)
+                );
+            }
+            let modifiers = Modifiers {
+                shift: true,
+                left_shift_only: native_shift,
+                ..Modifiers::default()
+            };
+            assert_eq!(
+                cap.key_with_modifiers(key(ENTER, true, false), true, false, modifiers),
+                Some(true)
+            );
+            assert_eq!(
+                cap.queue.pop_front(),
+                native_shift.then_some(Intent::ShiftClick)
+            );
+            assert_eq!(
+                cap.key(key(LEFT_SHIFT, false, false), true, false, false),
+                Some(false)
+            );
+            assert!(cap.cancelled && cap.queue.is_empty() && !cap.tracked_shift);
+            assert_eq!(
+                cap.key(key(ENTER, false, false), true, false, false),
+                Some(true)
+            );
+            assert!(cap.owners.is_empty());
+        }
+        let mut cap = ready(true);
+        assert_eq!(
+            cap.key(key(LEFT_SHIFT, true, false), true, false, false),
+            Some(false)
+        );
+        assert_eq!(
+            cap.key(key(LEFT_SHIFT, false, false), true, false, false),
+            Some(false)
+        );
+        assert_eq!(
+            cap.queue.pop_front(),
+            Some(Intent::ControlReleasedBeforeConfirmation)
+        );
+        assert!(cap.control_keys.must_rearm());
+        assert_eq!(
+            cap.key(key(ENTER, true, false), true, false, false),
+            Some(true)
+        );
+        assert!(cap.cancelled && cap.queue.is_empty());
     }
 
     #[test]
