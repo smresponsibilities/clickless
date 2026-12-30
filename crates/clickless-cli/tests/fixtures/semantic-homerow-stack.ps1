@@ -341,7 +341,7 @@ try {
         $env:GITHUB_RUN_ATTEMPT -cnotmatch '^[1-9][0-9]*$') { throw 'Expected a uniquely identified hosted PR attempt' }
     $event = Get-Content -Raw -LiteralPath $env:GITHUB_EVENT_PATH | ConvertFrom-Json
     $expectedRef = if ($DraftModes) { 'proof/homerow-tutor-bypass' } else { 'proof/homerow-native' }
-    $expectedBaseRef = if ($DraftModes) { 'proof/homerow-native' } else { 'main' }
+    $expectedBaseRef = 'main'
     $wrongPrNumber = if ($DraftModes) { $event.pull_request.number -ne 46 } else { $event.pull_request.number -ne 45 }
     if ($env:GITHUB_REPOSITORY -cne 'smresponsibilities/clickless' -or $wrongPrNumber -or
         $event.pull_request.head.sha -cne $ExpectedPrHead -or $event.pull_request.base.sha -cne $ExpectedPrBase -or
