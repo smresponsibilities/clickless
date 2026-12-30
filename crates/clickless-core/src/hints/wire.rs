@@ -5,7 +5,7 @@ pub mod payload;
 pub const HEADER_LEN: usize = 32;
 pub const MAX_PAYLOAD: usize = 256 * 1024;
 const MAGIC: u32 = u32::from_le_bytes(*b"CLAH");
-const VERSION: u16 = 3;
+const VERSION: u16 = 5;
 
 /// Same-machine monotonic deadline for an action that mutates the foreground.
 /// Never authorize a stale request or an unbounded future request.
@@ -33,6 +33,7 @@ pub enum Kind {
     SavedLabels = 13,
     PreviewSavedLabels = 14,
     ResolvePoint = 15,
+    VerifyFirstDouble = 16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +118,7 @@ impl Header {
             13 => Kind::SavedLabels,
             14 => Kind::PreviewSavedLabels,
             15 => Kind::ResolvePoint,
+            16 => Kind::VerifyFirstDouble,
             _ => return Err(FrameError::BadKind),
         };
         if bytes[8..12] != [0; 4] {
@@ -172,6 +174,7 @@ mod tests {
             Kind::PrepareClick,
             Kind::Focus,
             Kind::ResolvePoint,
+            Kind::VerifyFirstDouble,
         ] {
             for size in [0, 1, MAX_PAYLOAD] {
                 let header = Header::new(kind, 2, 3, size).unwrap();
@@ -215,12 +218,12 @@ mod tests {
     }
 
     #[test]
-    fn point_resolution_handshake_rejects_both_older_versions() {
+    fn action_handshake_rejects_older_versions() {
         let request = Header::new(Kind::ResolvePoint, 1, 1, 0).unwrap();
         let mut frame = request.encode().unwrap();
-        assert_eq!(&frame[4..6], &3_u16.to_le_bytes());
+        assert_eq!(&frame[4..6], &5_u16.to_le_bytes());
         assert_eq!(Header::decode(&frame), Ok(request));
-        for old in [1_u16, 2] {
+        for old in [1_u16, 2, 3, 4] {
             frame[4..6].copy_from_slice(&old.to_le_bytes());
             assert_eq!(Header::decode(&frame), Err(FrameError::BadVersion));
         }

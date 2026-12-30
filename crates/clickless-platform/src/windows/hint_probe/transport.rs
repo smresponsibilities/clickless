@@ -252,17 +252,17 @@ pub fn worker_entry() -> Option<Result<(), String>> {
                     let session = provider.as_mut().ok_or("Provider unavailable")?;
                     Ok(encode_token(session.resolve_point(token)?))
                 })(),
-                Kind::Verify | Kind::PrepareClick => (|| {
+                Kind::Verify | Kind::PrepareClick | Kind::VerifyFirstDouble => (|| {
                     let (token, source) =
                         decode_verification(&payload).map_err(|_| "Invalid verification token")?;
                     if token.worker_epoch != request.epoch {
                         return Err("Stale worker epoch".into());
                     }
                     let session = provider.as_mut().ok_or("Provider unavailable")?;
-                    let verified = if request.kind == Kind::PrepareClick {
-                        session.prepare_click(token, source)?
-                    } else {
-                        session.verify(token, source)?
+                    let verified = match request.kind {
+                        Kind::PrepareClick => session.prepare_click(token, source)?,
+                        Kind::VerifyFirstDouble => session.verify_first_double(token, source)?,
+                        _ => session.verify(token, source)?,
                     };
                     Ok(encode_verification(verified, source))
                 })(),
@@ -647,6 +647,15 @@ impl Worker {
         until: Instant,
     ) -> Result<SelectionToken, String> {
         self.verify_kind(Kind::Verify, token, source, until)
+    }
+
+    pub fn verify_first_double(
+        &mut self,
+        token: SelectionToken,
+        source: SelectionSource,
+        until: Instant,
+    ) -> Result<SelectionToken, String> {
+        self.verify_kind(Kind::VerifyFirstDouble, token, source, until)
     }
 
     fn verify_kind(

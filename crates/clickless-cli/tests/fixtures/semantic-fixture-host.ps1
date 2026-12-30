@@ -195,6 +195,52 @@ public sealed class SemanticFixtureHost : IDisposable {
         });
         return result;
     }
+    // This fixture opts into double-click messages without changing the
+    // standard button used elsewhere. Count the native window messages,
+    // not merely two unrelated Click callbacks.
+    private sealed class DoubleButton : Button {
+        private int leftDown, doubleDown, leftUp, moved, moveOnUp, controlDown, controlUp;
+        public int ControlDowns { get { return Volatile.Read(ref controlDown); } }
+        public int ControlUps { get { return Volatile.Read(ref controlUp); } }
+        public int LeftDowns { get { return Volatile.Read(ref leftDown); } }
+        public int DoubleDowns { get { return Volatile.Read(ref doubleDown); } }
+        public int LeftUps { get { return Volatile.Read(ref leftUp); } }
+        public bool Moved { get { return Volatile.Read(ref moved) != 0; } }
+        public void MoveAfterNextLeftUp(int delta) { moveOnUp = delta; }
+        protected override CreateParams CreateParams {
+            get { CreateParams cp = base.CreateParams; cp.ClassStyle |= 8; return cp; }
+        }
+        protected override void WndProc(ref Message m) {
+            int message = m.Msg;
+            if (message == 0x0201) {
+                if ((m.WParam.ToInt64() & 8) != 0) Interlocked.Increment(ref controlDown);
+                Interlocked.Increment(ref leftDown);
+            }
+            if (message == 0x0203) Interlocked.Increment(ref doubleDown);
+            base.WndProc(ref m);
+            if (message == 0x0202) {
+                if ((m.WParam.ToInt64() & 8) != 0) Interlocked.Increment(ref controlUp);
+                if (moveOnUp != 0) {
+                    int delta = moveOnUp;
+                    moveOnUp = 0;
+                    Left += delta;
+                    Volatile.Write(ref moved, 1);
+                }
+                Interlocked.Increment(ref leftUp);
+            }
+        }
+    }
+    public Target AddDoubleButton(string title) {
+        Target result = null;
+        OnUi(delegate {
+            Button button = new DoubleButton();
+            button.Text = title;
+            form.Controls.Add(button);
+            result = new Target(this, button);
+        });
+        return result;
+    }
+
     public Field AddField(int x, int y, int width) {
         Field result = null;
         OnUi(delegate {
@@ -266,6 +312,20 @@ public sealed class SemanticFixtureHost : IDisposable {
         public int MiddleDownCount { get { return Volatile.Read(ref middleDown); } }
         public int MiddleUpCount { get { return Volatile.Read(ref middleUp); } }
         public int ClickCount { get { return Volatile.Read(ref targetClicks); } }
+        public int NativeLeftDowns { get { return RequireDouble().LeftDowns; } }
+        public int NativeControlDowns { get { return RequireDouble().ControlDowns; } }
+        public int NativeControlUps { get { return RequireDouble().ControlUps; } }
+        public int NativeDoubleDowns { get { return RequireDouble().DoubleDowns; } }
+        public int NativeLeftUps { get { return RequireDouble().LeftUps; } }
+        public bool MovedAfterLeftUp { get { return RequireDouble().Moved; } }
+        private DoubleButton RequireDouble() {
+            DoubleButton result = button as DoubleButton;
+            if (result == null) throw new InvalidOperationException("Not a double-click oracle");
+            return result;
+        }
+        public void MoveAfterNextLeftUp(int delta) {
+            owner.OnUi(delegate { RequireDouble().MoveAfterNextLeftUp(delta); });
+        }
         public int MouseDownCount { get { return Volatile.Read(ref mouseDown); } }
         public int MouseUpCount { get { return Volatile.Read(ref mouseUp); } }
         internal Target(SemanticFixtureHost owner, Button button) {

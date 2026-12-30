@@ -140,6 +140,14 @@ public static class SemanticOracle {
         keybd_event(vk, scan, 0, new UIntPtr(nonce));
         keybd_event(vk, scan, 2, new UIntPtr(nonce));
     }
+    public static void ShiftRepeat(IntPtr hwnd, byte vk, uint nonce) {
+        if (GetForegroundWindow() != hwnd) throw new InvalidOperationException("Fixture is not foreground");
+        const byte shift = 0xa0;
+        byte scan = (byte)MapVirtualKey(shift, 0);
+        keybd_event(shift, scan, 0, new UIntPtr(nonce));
+        try { RepeatKey(hwnd, vk, nonce); }
+        finally { keybd_event(shift, scan, 2, new UIntPtr(nonce)); }
+    }
     public static void ShiftTab(IntPtr hwnd, uint nonce) {
         if (GetForegroundWindow() != hwnd) throw new InvalidOperationException("Fixture is not foreground");
         const byte shift = 0xa0;
@@ -150,6 +158,22 @@ public static class SemanticOracle {
     }
     // One held key, repeated downs, one matching up. No sleep or focus
     // switch is allowed between events; release even if injection fails.
+    [DllImport("user32.dll")] public static extern uint GetDoubleClickTime();
+    [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int vk);
+    public static bool LeftControlHeld() { return GetAsyncKeyState(0xa2) < 0; }
+    public static void ControlPart(IntPtr hwnd, uint nonce, bool down) {
+        if (down && (GetForegroundWindow() != hwnd || LeftControlHeld()))
+            throw new InvalidOperationException("Cannot acquire isolated fixture Ctrl");
+        const byte control = 0xa2;
+        byte scan = (byte)MapVirtualKey(control, 0);
+        keybd_event(control, scan, down ? 0u : 2u, new UIntPtr(nonce));
+    }
+    public static bool AnyMouseButtonHeld() {
+        foreach (int vk in new int[] { 1, 2, 4, 5, 6 }) {
+            if (GetAsyncKeyState(vk) < 0) return true;
+        }
+        return false;
+    }
     public static void RepeatKey(IntPtr hwnd, byte vk, uint nonce) {
         if (GetForegroundWindow() != hwnd) throw new InvalidOperationException("Fixture is not foreground");
         byte scan = (byte)MapVirtualKey(vk, 0);

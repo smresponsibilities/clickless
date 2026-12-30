@@ -60,6 +60,31 @@ pub trait OutputBackend {
             Button::Right | Button::Middle => Err("Verified alternate button unavailable".into()),
         }
     }
+    /// A single logical-primary tap in a previously witnessed double
+    /// gesture. Implementations must preserve the pinned physical mapping
+    /// and reject an expired deadline at the actual output boundary.
+    fn click_verified_primary_until(
+        &mut self,
+        _x: i32,
+        _y: i32,
+        _expected_swapped: bool,
+        _deadline: std::time::Instant,
+    ) -> Result<(), String> {
+        Err("Deadline-bound verified primary tap unavailable".into())
+    }
+
+    /// Click while the user's left Ctrl remains held. Never inject Ctrl or
+    /// degrade to an ordinary click on unsupported backends.
+    fn click_verified_control_until(
+        &mut self,
+        _x: i32,
+        _y: i32,
+        _expected_swapped: bool,
+        _deadline: std::time::Instant,
+    ) -> Result<(), String> {
+        Err("Verified Control-click unsupported".into())
+    }
+
     fn button(&mut self, b: Button, d: Dir) -> Result<(), String>;
     fn click(&mut self, b: Button) -> Result<(), String> {
         self.button(b, Dir::Down)?;
@@ -87,6 +112,26 @@ impl<T: OutputBackend + ?Sized> OutputBackend for Box<T> {
 
     fn click_verified_physical_button(&mut self, x: i32, y: i32, b: Button) -> Result<(), String> {
         (**self).click_verified_physical_button(x, y, b)
+    }
+
+    fn click_verified_primary_until(
+        &mut self,
+        x: i32,
+        y: i32,
+        expected_swapped: bool,
+        deadline: std::time::Instant,
+    ) -> Result<(), String> {
+        (**self).click_verified_primary_until(x, y, expected_swapped, deadline)
+    }
+
+    fn click_verified_control_until(
+        &mut self,
+        x: i32,
+        y: i32,
+        expected_swapped: bool,
+        deadline: std::time::Instant,
+    ) -> Result<(), String> {
+        (**self).click_verified_control_until(x, y, expected_swapped, deadline)
     }
 
     fn button(&mut self, b: Button, d: Dir) -> Result<(), String> {
@@ -168,6 +213,16 @@ mod tests {
         let mut backend: Box<dyn OutputBackend> = Box::new(MockBackend::new());
         assert!(backend.move_abs_physical(-10, 20).is_err());
         assert!(backend.click_verified_physical(-10, 20).is_err());
+        assert!(
+            backend
+                .click_verified_primary_until(-10, 20, false, std::time::Instant::now())
+                .is_err()
+        );
+        assert!(
+            backend
+                .click_verified_control_until(-10, 20, false, std::time::Instant::now())
+                .is_err()
+        );
         for b in [Button::Left, Button::Right, Button::Middle] {
             assert!(backend.click_verified_physical_button(-10, 20, b).is_err());
         }

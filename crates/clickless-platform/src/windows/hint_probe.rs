@@ -627,6 +627,7 @@ struct RetainedGeneration {
     truncated: bool,
     saved_labels: Option<saved_labels::ActiveLabels>,
     click_prepared: Option<(SelectionToken, SelectionSource)>,
+    first_double_verified: bool,
     resolved_point: Option<SelectionToken>,
     search_witnesses: SearchWitnesses,
     search_policy: Option<SearchPolicy>,
@@ -636,6 +637,7 @@ struct RetainedGeneration {
 enum VerifyMode {
     ReadOnly,
     PrepareClick,
+    FirstDouble,
     Focus(u64),
 }
 
@@ -1284,6 +1286,7 @@ impl ProbeSession {
             truncated,
             saved_labels: None,
             click_prepared: None,
+            first_double_verified: false,
             resolved_point: None,
             search_witnesses: SearchWitnesses::default(),
             search_policy: None,
@@ -1886,6 +1889,16 @@ impl ProbeSession {
         self.verify_mode(token, source, VerifyMode::PrepareClick)
     }
 
+    /// One post-hover read before the first member of a double click.
+    /// Only a later normal Verify of this same token can consume it.
+    pub fn verify_first_double(
+        &mut self,
+        token: SelectionToken,
+        source: SelectionSource,
+    ) -> Result<SelectionToken, String> {
+        self.verify_mode(token, source, VerifyMode::FirstDouble)
+    }
+
     /// One UIA focus action on the exact visible, live target. Never type
     /// for the user, click, retry, or substitute a neighboring control.
     pub fn focus(
@@ -1995,9 +2008,14 @@ impl ProbeSession {
                 .is_some_and(|resolved| resolved != token)
             || generation.scroll_mode
             || (mode != VerifyMode::ReadOnly && generation.saved_labels.is_some())
-            || generation
-                .click_prepared
-                .is_some_and(|prepared| mode != VerifyMode::ReadOnly || (token, source) != prepared)
+            || (mode == VerifyMode::FirstDouble
+                && (generation.first_double_verified
+                    || generation.click_prepared != Some((token, source))
+                    || token.candidate.point_origin != PointOrigin::ProviderPoint))
+            || generation.click_prepared.is_some_and(|prepared| {
+                !matches!(mode, VerifyMode::ReadOnly | VerifyMode::FirstDouble)
+                    || (token, source) != prepared
+            })
             || token.worker_epoch != generation.epoch
             || token.generation != generation.generation
             || token.window != generation.snapshot_window
@@ -2179,6 +2197,10 @@ impl ProbeSession {
                 check_scope()?;
                 match mode {
                     VerifyMode::ReadOnly => {}
+                    VerifyMode::FirstDouble => {
+                        generation.first_double_verified = true;
+                        self.retained = Some(generation);
+                    }
                     VerifyMode::PrepareClick => {
                         generation.click_prepared = Some((token, source));
                         self.retained = Some(generation);

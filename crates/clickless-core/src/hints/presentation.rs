@@ -16,6 +16,7 @@ pub struct SemanticFrame {
     direct: Vec<u64>,
     overflow: Vec<String>,
     native_query: Option<NativeQuery>,
+    numbered_scroll: [Option<u64>; 10],
 }
 
 /// Presentation-only text from the user's explicit F7 draft. It cannot
@@ -122,6 +123,32 @@ impl SemanticFrame {
 
     pub fn directly_visible(&self, target_id: u64) -> bool {
         self.direct.contains(&target_id)
+    }
+
+    /// Decorate only directly painted badges in the current spatial order.
+    /// Keeping overflow rows unnumbered prevents hidden target selection.
+    pub fn number_scroll_stops(&mut self) {
+        let mut stops: Vec<_> = self
+            .direct
+            .iter()
+            .zip(&self.frame.cells)
+            .enumerate()
+            .map(|(index, (&id, cell))| (cell.rect.y, cell.rect.x, id, index))
+            .collect();
+        stops.sort_unstable();
+        for (rank, &(_, _, id, index)) in stops.iter().take(10).enumerate() {
+            let digit = super::scroll::scroll_digit_at(rank).expect("at most ten scroll stops");
+            self.numbered_scroll[rank] = Some(id);
+            let label = &mut self.frame.cells[index].label;
+            label.clear();
+            label.push(char::from(digit));
+        }
+    }
+
+    pub fn scroll_stop_for_digit(&self, digit: u8) -> Option<u64> {
+        super::scroll::scroll_digit_index(digit)
+            .and_then(|index| self.numbered_scroll[index])
+            .filter(|id| self.directly_visible(*id))
     }
 
     pub fn overflow(&self) -> &[String] {
@@ -535,6 +562,7 @@ pub fn semantic_frame_with_status<'a>(
         direct,
         overflow,
         native_query: None,
+        numbered_scroll: [None; 10],
     })
 }
 
@@ -762,6 +790,7 @@ pub enum SemanticStatus {
     Scanning,
     Empty,
     Unavailable,
+    SecondClickStopped,
     SearchChanged,
     SearchExcluded,
     SearchPolicyUnavailable,
@@ -777,6 +806,7 @@ pub fn status_frame(
         SemanticStatus::Scanning => "scanning / esc",
         SemanticStatus::Empty => "no targets / esc",
         SemanticStatus::Unavailable => "unavailable / esc",
+        SemanticStatus::SecondClickStopped => "second click stopped / esc",
         SemanticStatus::SearchChanged => "result changed / reopen hints",
         SemanticStatus::SearchExcluded => "name search excluded / labels still work",
         SemanticStatus::SearchPolicyUnavailable => {
@@ -791,6 +821,75 @@ pub fn status_frame(
 mod tests {
     use super::*;
     use crate::hints::{HintSession, Target, search::QueryEdit};
+
+    #[test]
+    fn scroll_numbers_follow_painted_order_and_never_create_target_authority() {
+        use super::*;
+        let monitor = Rect::new(0, 0, 1200, 400);
+        let targets: Vec<_> = (1..=12)
+            .rev()
+            .map(|id| Hint {
+                target: crate::hints::Target {
+                    id,
+                    bounds: Rect::new(12 + id as i64 * 80, 75, 72, 60),
+                },
+                label: "a".into(),
+            })
+            .collect();
+        let mut frame =
+            semantic_frame_with_status(targets.iter(), &[monitor], false, Some("scroll")).unwrap();
+        let original: Vec<_> = frame.frame().cells.iter().map(|cell| cell.rect).collect();
+        assert!(frame.scroll_stop_for_digit(b'1').is_none());
+        frame.number_scroll_stops();
+        for (digit, id) in b"1234567890".iter().copied().zip(1..=10) {
+            assert_eq!(frame.scroll_stop_for_digit(digit), Some(id));
+            let index = frame
+                .direct
+                .iter()
+                .position(|&candidate| candidate == id)
+                .unwrap();
+            assert_eq!(
+                frame.frame().cells[index].label,
+                char::from(digit).to_string()
+            );
+        }
+        assert!(frame.scroll_stop_for_digit(b'a').is_none());
+        assert_eq!(frame.focused_target(), None);
+        assert_eq!(
+            frame
+                .frame()
+                .cells
+                .iter()
+                .map(|c| c.rect)
+                .collect::<Vec<_>>(),
+            original
+        );
+        assert!(frame.directly_visible(11));
+        assert!(frame.frame().cells.iter().any(|c| c.label == "a"));
+    }
+
+    #[test]
+    fn overflow_and_missing_digits_never_jump() {
+        use super::*;
+        let monitor = Rect::new(0, 0, 640, 500);
+        let targets: Vec<_> = (1..=6)
+            .map(|id| Hint {
+                target: crate::hints::Target {
+                    id,
+                    bounds: Rect::new(100, 150, 20, 20),
+                },
+                label: "a".into(),
+            })
+            .collect();
+        let mut frame =
+            semantic_frame_with_status(targets.iter(), &[monitor], false, Some("scroll")).unwrap();
+        assert!(!frame.overflow().is_empty());
+        let count = frame.direct.len();
+        frame.number_scroll_stops();
+        let assumed = super::super::scroll::scroll_digit_at(count).unwrap();
+        assert!(frame.scroll_stop_for_digit(assumed).is_none());
+        assert_eq!(frame.focused_target(), None);
+    }
 
     #[test]
     fn search_privacy_status_never_draws_eligible_buttons() {

@@ -274,3 +274,102 @@ Windows uses readable system glyphs for supported Latin accents, Cyrillic and Gr
 The GDI renderer first proves the glyphs exist and the text fits. It draws into a private bitmap without reading the desktop. Only an opaque, inset query row can accept the grayscale mask; colored, blank, clipped or invalid masks leave the deterministic raster fallback untouched. Microsoft documents [font glyph indices](https://learn.microsoft.com/windows/win32/api/wingdi/nf-wingdi-getglyphindicesw), [text bounds](https://learn.microsoft.com/windows/win32/api/wingdi/nf-wingdi-gettextextentpoint32w), [DIB synchronization](https://learn.microsoft.com/windows/win32/api/wingdi/nf-wingdi-createdibsection), and [layered windows](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-updatelayeredwindow).
 
 The isolated Cyrillic WinForms workflow now captures only the verified daemon-owned opaque query row, checks the actual composited compact glyph extent, and still checks that typing did not submit, leak to the test app, or dispatch any desktop action. Native runtime has not been established by cross-compilation.
+
+### Explicit, independently checked double-click
+
+This local stack adds an opt-in double-click operation to an already painted
+ordinary or ranked hint. Focus a hint with Tab, press **F2** to arm, then
+press **Enter** separately. F2 in the name editor still erases a word.
+Escape cancels; changing the selection disarms. Saved labels, Scroll,
+protected text controls and Follow are not new double-click entry points.
+
+The pointer is positioned only once. Each tap is preceded by a fresh check
+of the same provider target, active foreground, input desktop, root and
+window geometry. The second tap is bounded by both the original action
+deadline and the Windows double-click interval. It is not delivered if
+the cursor, physical button mapping, capture ownership, or target no longer
+match. If the first tap was already delivered and the second becomes
+unsafe, there is no retry or rollback of the first; the user sees a
+passive notice. No modifier or mouse button is intentionally held between
+the two separate native down/up pairs.
+
+The exact Windows fixture requires one real WM_LBUTTONDBLCLK message, no
+decoy output or held button, and no second tap when the first changes the
+target geometry. Compiler and model proof are not a native pass. Modified
+click and drag remain outside this stack: they need input ownership and
+abort designs backed by independent native evidence.
+
+### Scoped physical Control-click candidate
+
+Highlight an ordinary or ranked result, arm primary with F1, hold the physical
+left Ctrl key, and press Enter. The modifier is never synthesized or released
+by Clickless. A release observed during pending verification stops the
+attempt. Releasing before confirmation disarms the painted result: bare
+Enter closes it without sending app Enter or clicking; F1 can re-arm it. Windows does
+not provide an atomic physical-key-state query and input insertion; keep Ctrl
+held until the click lands. A fresh same-window provider
+point, uncaptured native hit, exact cursor readback, and original deadline
+still apply. Shift/Alt/right Ctrl are not added, nor is drag. Follow, saved
+labels, scrolling and text/password targets do not get this action.
+
+The exact-image WinForms fixture drives nonce-tagged `keybd_event` through
+Windows, enabled only for the isolated fixture executable. It does not
+simulate a physical keyboard as evidence. It checks actual button
+`MK_CONTROL` down/up bits and that the driver still owns Ctrl after the
+click. It also checks that release before Enter sends no dialog Enter or
+mouse output, that release or foreground loss with a pending receipt
+sends no pointer/button output, and that the legacy free-move tap did not
+fire. Native execution of this fixture is required; a physical-input
+production run remains independently unproven.
+
+
+### Two-target selection preview (no drag output)
+
+The local preview model can record two distinct painted targets without arming
+the regular action controller. Explicit confirmation starts one 500 ms
+budget that includes hiding the overlay. The two exact provider points must
+then be freshly verified in the same window/generation with independent
+native hit and occlusion evidence. A held button, Escape, foreground or
+pointer revision change, stale receipt, or an out-of-range span ends the
+preview. The terminal value exposes only target IDs. This deliberately has no
+native dispatch or user hotkey: the mouse-button ownership and cleanup
+protocol for a genuine drag is not established.
+
+`semantic-homerow-stack.ps1` runs the two existing native WinForms action
+fixtures independently from the same immutable binary and checkout and rejects
+stale hashes, incomplete receipts, and mismatched native button messages.
+`-SelfTest` checks synthetic receipt and PR ancestry contracts only. No
+physical keyboard or drag proof may be attributed to these results.
+
+The dedicated Windows evidence workflow only accepts the same-repository
+`proof/homerow-native` draft #45 based on `main`. It does
+not wait for another CI job, does not package a release, and uploads only
+receipts and fixture evidence. The combined receipt binds the runner attempt,
+GitHub's immutable test merge and actual parents, its tree (which must equal
+the pushed head tree), and the immutable executable digest. It records the
+event base separately and rejects an advanced merge base unless local Git
+proves it descends from that event base. Ordinary repository CI still applies
+to drafts independently. Do not merge the evidence draft.
+
+
+### Scoped dash and numbered scroll regions
+
+In an undirected Scroll board, Shift+H/J/K/L chooses one large native step
+in that direction; it does not scroll until Enter confirms a visibly
+highlighted region. If a direction is already set, F3 reopens the chooser.
+F2 opens a numbered board for the first ten directly painted regions in
+top-to-bottom, left-to-right order (1–9, then 0). A number highlights its
+region and returns to the normal Scroll board. A missing number clears the
+previous focus; Enter while the numbered board remains open does nothing.
+Escape cancels. The provider still revalidates the original foreground,
+region, axis, and deadline; no pointer move, wheel fallback, or click is
+added.
+
+The Windows-only draft proof runs `semantic-scroll-chain.ps1 -ShortcutsOnly`
+in a separate step from double-/Control-click using the same immutable
+staged executable. Its receipt binds both PR parents, the actual checkout
+tree, run attempt, and executable hash. Tagged Windows keyboard injection
+and independent WPF offset/pixel observations check that an unused number
+and Escape followed by Enter produce no scroll, then a fresh selection and
+Enter move only the chosen region by one viewport. This is not physical
+keyboard proof. Earlier native runs are not proof of these new shortcuts.
