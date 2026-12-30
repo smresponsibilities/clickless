@@ -1,6 +1,8 @@
 pub mod linux;
 pub mod macos;
 pub mod output_enigo;
+#[cfg(any(test, feature = "provider-preview"))]
+pub mod provider_preview;
 #[cfg(windows)]
 pub mod windows;
 

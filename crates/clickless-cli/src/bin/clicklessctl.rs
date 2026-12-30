@@ -4,6 +4,9 @@
 
 use std::process;
 
+#[path = "../semantic_ctl.rs"]
+mod semantic_ctl;
+
 fn main() {
     #[cfg(all(windows, feature = "semantic-hints"))]
     if let Some(result) = clickless_platform::windows::hint_probe::transport::worker_entry() {
@@ -17,6 +20,18 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "semantic") {
+        let listing = semantic_ctl::parse(&args[1..])?;
+        #[cfg(all(windows, feature = "semantic-hints"))]
+        return supervise_probe(listing);
+        #[cfg(not(all(windows, feature = "semantic-hints")))]
+        {
+            let _ = listing;
+            return Err(
+                "Semantic listing requires Windows and the semantic-hints build feature.".into(),
+            );
+        }
+    }
     if args.iter().any(|arg| arg == "--check-semantic-aliases") {
         if let [flag, path] = args.as_slice()
             && flag == "--check-semantic-aliases"
@@ -37,8 +52,22 @@ fn run() -> Result<(), String> {
         #[cfg(not(all(windows, feature = "semantic-hints")))]
         return Err("Saved label preview requires a Windows semantic-hints build.".into());
     }
+    #[cfg(all(windows, feature = "semantic-hints"))]
+    if args.as_slice() == ["--inspect-hints-json-worker"] {
+        clickless_platform::windows::hint_probe::verify_startup_dpi()?;
+        let stats = clickless_platform::windows::hint_probe::inspect()?;
+        println!(
+            "{{\"schema\":1,\"scope\":\"foreground\",\"visited\":{},\"candidates\":{}}}",
+            stats.visited, stats.candidates
+        );
+        return Ok(());
+    }
     if args.as_slice() == ["--help"] || args.as_slice() == ["-h"] {
         clickless_cli::run()?;
+        #[cfg(all(windows, feature = "semantic-hints"))]
+        println!(
+            "    semantic list [--json]          Inspect aggregate counts in the current window; never dispatches input"
+        );
         println!(
             "    --check-semantic-aliases FILE    Validate an offline alias draft; never activates labels"
         );
@@ -71,7 +100,7 @@ fn run() -> Result<(), String> {
                 );
                 return Ok(());
             }
-            return supervise_probe();
+            return supervise_probe(semantic_ctl::Listing::Human);
         }
         #[cfg(not(all(windows, feature = "semantic-hints")))]
         return Err(
@@ -208,15 +237,18 @@ fn preview_semantic_aliases() -> Result<(), String> {
 }
 
 #[cfg(all(windows, feature = "semantic-hints"))]
-fn supervise_probe() -> Result<(), String> {
+fn supervise_probe(listing: semantic_ctl::Listing) -> Result<(), String> {
     use std::process::Command;
     use std::time::{Duration, Instant};
 
-    println!("Switch to the window to inspect within three seconds. No input will be injected.");
+    eprintln!("Switch to the window to inspect within three seconds. No input will be injected.");
     std::thread::sleep(Duration::from_secs(3));
     let exe = std::env::current_exe().map_err(|_| "Cannot resolve diagnostic executable")?;
     let mut child = Command::new(exe)
-        .arg("--inspect-hints-worker")
+        .arg(match listing {
+            semantic_ctl::Listing::Human => "--inspect-hints-worker",
+            semantic_ctl::Listing::Json => "--inspect-hints-json-worker",
+        })
         .spawn()
         .map_err(|_| "Cannot start hint diagnostic worker")?;
     let start = Instant::now();
