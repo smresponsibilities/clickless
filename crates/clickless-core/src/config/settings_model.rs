@@ -137,7 +137,7 @@ pub const SETTINGS: &[SettingDescriptor] = &[
         key: "semantic_hotkey",
         page: SettingsPage::General,
         title: "Semantic navigation",
-        description: "Find controls by name, move to them, explicitly click, or scroll. Off by default.",
+        description: "Choose a shortcut that opens hints or search first. Selecting or clicking a control always requires a separate action. Off by default.",
         example: "Off",
         kind: SettingKind::Choice,
     },

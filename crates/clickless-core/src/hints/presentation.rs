@@ -1,6 +1,7 @@
 //! Semantic badge presentation. Geometry only: never a pointer destination.
 use super::geometry::{intersection, place_badge_with};
 use super::search::{MAX_TYPED_QUERY, QueryDraft, UnicodeEntry, is_query_character, swap_preview};
+use super::snapshot::{Candidate, SemanticRole};
 use super::{Hint, MAX_TARGETS};
 use crate::backend::overlay::{LABEL_RGB, PANEL_RGB, RenderTarget, frame_bounds};
 use crate::grid::{OverlayCell, OverlayFrame, Rect};
@@ -661,6 +662,39 @@ fn search_rows(
     Ok(frame)
 }
 
+/// A read-only tooltip for a label already visible in the current board.
+/// Only the closed role enum and protection bit may reach the panel.
+pub fn label_tutor_frame(
+    monitors: &[Rect],
+    candidate: Candidate,
+) -> Result<SemanticFrame, &'static str> {
+    if !candidate.has_ordinary_layout() {
+        return Err("Tutor requires an ordinary label");
+    }
+    let category = if candidate.is_password {
+        "protected field"
+    } else {
+        match candidate.role {
+            SemanticRole::Button => "button",
+            SemanticRole::Link => "link",
+            SemanticRole::Toggle => "toggle",
+            SemanticRole::ComboBox => "choice",
+            SemanticRole::MenuItem => "menu item",
+            SemanticRole::Tab => "tab",
+            SemanticRole::ListItem => "list item",
+            SemanticRole::TreeItem => "tree item",
+            SemanticRole::Edit => "text field",
+            SemanticRole::Document => "document",
+            SemanticRole::Other => return Err("Tutor requires a recognized role"),
+        }
+    };
+    search_rows(
+        monitors,
+        "label tutor / read only",
+        Some((category, "f3 returns to labels / esc cancels")),
+    )
+}
+
 /// Text drawn here is limited to the user's explicit in-memory query. The
 /// frames never contain provider names or selectable targets.
 pub fn search_frame(
@@ -710,7 +744,7 @@ pub fn search_edit_frame(
             let preview = query_preview(&corrected);
             let mut frame = search_rows(
                 monitors,
-                "no matches / possible swap / esc",
+                "possible swap / f10 labels / esc",
                 Some((&preview, "tab edits draft / then enter")),
             )?;
             let row = frame.frame.cells[1].rect;
@@ -723,16 +757,16 @@ pub fn search_edit_frame(
         let help = format!("tab uses {corrected} / then enter");
         return search_rows(
             monitors,
-            "no matches / possible swap / esc",
+            "possible swap / f10 labels / esc",
             Some((&query_at_caret(draft), &help)),
         );
     }
     let title = if panel == SearchPanel::UnsupportedKey {
-        "no direct letter / f3 unicode / esc"
+        "no direct letter / f10 labels / esc"
     } else if panel == SearchPanel::NoMatches {
-        "no matches / esc"
+        "no matches / f10 labels / esc"
     } else {
-        "search / left right home end del / esc"
+        "search / f10 labels / esc"
     };
     let help = if draft.as_str().trim().is_empty() {
         "enter shows all / f4 undo f5 redo / f3 unicode"
@@ -781,7 +815,7 @@ pub fn unicode_entry_frame(
     search_rows(
         monitors,
         title,
-        Some((&text, "enter inserts / f3 returns / esc closes")),
+        Some((&text, "enter inserts / f3 edit / f10 labels / esc")),
     )
 }
 
@@ -821,6 +855,86 @@ pub fn status_frame(
 mod tests {
     use super::*;
     use crate::hints::{HintSession, Target, search::QueryEdit};
+
+    #[test]
+    fn label_tutor_only_discloses_role_or_protection_and_never_targets() {
+        use crate::hints::{Target, snapshot::PointOrigin};
+        let monitor = Rect::new(0, 0, 640, 320);
+        let mut candidate = Candidate {
+            target: Target {
+                id: 912,
+                bounds: Rect::new(111, 115, 42, 25),
+            },
+            point: (128, 128),
+            point_origin: PointOrigin::NeedsProviderPoint,
+            role: SemanticRole::Button,
+            is_password: false,
+        };
+        for (role, title) in [
+            (SemanticRole::Button, "button"),
+            (SemanticRole::Link, "link"),
+            (SemanticRole::Edit, "text field"),
+        ] {
+            candidate.role = role;
+            let frame = label_tutor_frame(&[monitor], candidate).unwrap();
+            assert_eq!(frame.frame().cells[1].label, title);
+            assert!(frame.direct.is_empty());
+            assert!(!frame.directly_visible(candidate.target.id));
+            assert!(frame.native_query.is_none());
+        }
+        candidate.is_password = true;
+        let protected = label_tutor_frame(&[monitor], candidate).unwrap();
+        assert_eq!(protected.frame().cells[1].label, "protected field");
+        assert!(protected.direct.is_empty());
+        candidate.role = SemanticRole::Other;
+        assert!(label_tutor_frame(&[monitor], candidate).is_err());
+        candidate.role = SemanticRole::Button;
+        candidate.point_origin = PointOrigin::InferredCenter;
+        assert!(label_tutor_frame(&[monitor], candidate).is_err());
+    }
+
+    #[test]
+    fn settled_search_routes_to_labels_without_painting_dispatchable_badges() {
+        let monitor = Rect::new(0, 0, 800, 320);
+        let mut draft = QueryDraft::default();
+        for letter in "wrold".chars() {
+            draft.insert(letter);
+        }
+        for panel in [
+            SearchPanel::Edit,
+            SearchPanel::UnsupportedKey,
+            SearchPanel::NoMatches,
+            SearchPanel::OfferSwap(1),
+        ] {
+            let frame = search_edit_frame(&[monitor], &draft, panel).unwrap();
+            assert!(frame.direct.is_empty());
+            assert!(
+                frame
+                    .frame()
+                    .cells
+                    .iter()
+                    .any(|cell| cell.label.contains("f10 labels"))
+            );
+        }
+        let pending = search_edit_frame(&[monitor], &draft, SearchPanel::Pending).unwrap();
+        assert!(pending.direct.is_empty());
+        assert!(
+            pending
+                .frame()
+                .cells
+                .iter()
+                .all(|cell| !cell.label.contains("f10 labels"))
+        );
+        let unicode = unicode_entry_frame(&[monitor], &UnicodeEntry::default()).unwrap();
+        assert!(unicode.direct.is_empty());
+        assert!(
+            unicode
+                .frame()
+                .cells
+                .iter()
+                .any(|cell| cell.label.contains("f10 labels"))
+        );
+    }
 
     #[test]
     fn scroll_numbers_follow_painted_order_and_never_create_target_authority() {

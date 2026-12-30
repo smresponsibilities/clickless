@@ -123,6 +123,14 @@ fn validation_checks_real_profile_config_without_creating_or_editing_it() {
     assert!(String::from_utf8_lossy(&unresolved.stderr).contains("not set"));
 
     fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let search_first = b"semantic_hotkey = \"F8-search\"\n";
+    fs::write(&config, search_first).unwrap();
+    let output = validation_at(&scratch.0).output().unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Pointer runtime is not started."));
+    assert_eq!(fs::read(&config).unwrap(), search_first);
+    fs::remove_file(&config).unwrap();
+
     fs::create_dir(&config).unwrap();
     let unreadable = validation_at(&scratch.0).output().unwrap();
     assert!(

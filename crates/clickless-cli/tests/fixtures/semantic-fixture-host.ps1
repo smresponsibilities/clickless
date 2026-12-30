@@ -44,6 +44,7 @@ public sealed class SemanticFixtureHost : IDisposable {
     // Keep atomic access on this non-MarshalByRefObject host; legacy
     // Windows PowerShell rejects ref access through a WinForms instance.
     private int dialogEnterCount;
+    private int f8Down, f8Up, f9Down, f9Up;
     private int f12Down;
     private int f12Up;
     private bool disposed;
@@ -69,10 +70,14 @@ public sealed class SemanticFixtureHost : IDisposable {
                 window.ShowInTaskbar = false;
                 window.KeyPreview = true;
                 window.KeyDown += delegate(object sender, KeyEventArgs args) {
+                    if (args.KeyCode == Keys.F8) Interlocked.Increment(ref f8Down);
+                    if (args.KeyCode == Keys.F9) Interlocked.Increment(ref f9Down);
                     if (args.KeyCode == Keys.F12) Interlocked.Increment(ref f12Down);
                     if (args.KeyCode == Keys.F2) Interlocked.Increment(ref f2Down);
                 };
                 window.KeyUp += delegate(object sender, KeyEventArgs args) {
+                    if (args.KeyCode == Keys.F8) Interlocked.Increment(ref f8Up);
+                    if (args.KeyCode == Keys.F9) Interlocked.Increment(ref f9Up);
                     if (args.KeyCode == Keys.F12) Interlocked.Increment(ref f12Up);
                     if (args.KeyCode == Keys.F2) Interlocked.Increment(ref f2Up);
                 };
@@ -86,6 +91,11 @@ public sealed class SemanticFixtureHost : IDisposable {
             if (previous != IntPtr.Zero) SetThreadDpiAwarenessContext(previous);
         }
     }
+
+    public int F8DownCount { get { return Volatile.Read(ref f8Down); } }
+    public int F8UpCount { get { return Volatile.Read(ref f8Up); } }
+    public int F9DownCount { get { return Volatile.Read(ref f9Down); } }
+    public int F9UpCount { get { return Volatile.Read(ref f9Up); } }
 
     public void Show() {
         if (!ready.Wait(5000)) throw new TimeoutException("Fixture UI thread startup timed out");

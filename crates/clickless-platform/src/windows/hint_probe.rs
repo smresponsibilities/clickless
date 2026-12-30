@@ -60,7 +60,7 @@ mod keyboard_layout;
 mod occlusion;
 mod profile_file;
 mod saved_labels;
-mod search_policy;
+pub(super) mod search_policy;
 pub mod transport;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, RECT};

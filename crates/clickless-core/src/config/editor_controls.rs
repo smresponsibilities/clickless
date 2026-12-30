@@ -89,11 +89,12 @@ pub enum DraftValue {
 /// display order. Index 0 is the `dense` layout that `draft_value` shows.
 pub const CHOICE_OPTIONS: [(&str, &str); 2] = [("Dense", "dense"), ("Simple", "simple")];
 
-pub const SEMANTIC_HOTKEY_OPTIONS: [(&str, &str); 4] = [
+pub const SEMANTIC_HOTKEY_OPTIONS: [(&str, &str); 5] = [
     ("Off", "off"),
     ("F8", "F8"),
     ("F9", "F9"),
     ("F8 Hints / F9 Search", "F8-hints-F9-search"),
+    ("F8 Search first", "F8-search"),
 ];
 
 pub fn choice_options(key: &str) -> &'static [(&'static str, &'static str)] {

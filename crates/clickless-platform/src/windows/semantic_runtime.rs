@@ -4,7 +4,8 @@
 use super::discover_evidence::{
     Counts as DiscoverCounts, Phase as DiscoverPhase, Trace as DiscoverTrace,
 };
-use super::hint_probe::daemon_scope::{DaemonScope, DaemonWatch};
+use super::hint_probe::daemon_scope::{ActivationPermit, DaemonScope, DaemonWatch};
+use super::hint_probe::search_policy::load_activation_exclusions;
 use super::hint_probe::transport::Worker;
 use super::overlay::WindowsOverlay;
 use clickless_core::backend::{Button, OutputBackend};
@@ -17,7 +18,7 @@ use clickless_core::hints::key_ownership::{
 };
 use clickless_core::hints::lifecycle::{Controller, Request, Scope};
 use clickless_core::hints::presentation::{
-    SearchPanel, SemanticFrame, SemanticStatus, search_edit_frame, search_frame,
+    SearchPanel, SemanticFrame, SemanticStatus, label_tutor_frame, search_edit_frame, search_frame,
     semantic_frame_with_status, status_frame, unicode_entry_frame,
 };
 use clickless_core::hints::scroll::{
@@ -40,13 +41,19 @@ use windows_sys::Win32::UI::WindowsAndMessaging::KBDLLHOOKSTRUCT;
 #[cfg(test)]
 const ACTIVATION: u32 = 0x77; // F8 fixture default.
 
-fn activation_vk(hotkey: SemanticHotkey) -> u32 {
+fn activation_keys(hotkey: SemanticHotkey) -> (u32, Option<u32>) {
+    const F8: u32 = 0x77;
+    const F9: u32 = 0x78;
+    // The first key is always the primary semantic shortcut. A search
+    // binding can use that same key without activating twice.
     match hotkey {
-        SemanticHotkey::F8 | SemanticHotkey::F8HintsF9Search => 0x77,
-        SemanticHotkey::F9 => 0x78,
+        SemanticHotkey::F8 => (F8, None),
+        SemanticHotkey::F9 => (F9, None),
+        SemanticHotkey::F8HintsF9Search => (F8, Some(F9)),
+        SemanticHotkey::F8Search => (F8, Some(F8)),
     }
 }
-use clickless_core::hints::search_policy::{POLICY_UNAVAILABLE, SEARCH_BLOCKED};
+use clickless_core::hints::search_policy::{POLICY_UNAVAILABLE, SEARCH_BLOCKED, SearchPolicy};
 use clickless_core::hints::search_witness::NAME_CHANGED;
 use clickless_core::hints::wire::payload::SelectionSource;
 
@@ -55,7 +62,7 @@ const BACKSPACE: u32 = 0x08;
 const ENTER: u32 = 0x0d;
 const LEFT_CONTROL: u32 = 0xa2;
 const TAB: u32 = 0x09;
-const FOCUS: u32 = 0x79; // F10, visible hints only.
+const FOCUS: u32 = 0x79; // F10 toggles Focus on a board, or returns from the editor.
 const SAVED: u32 = 0x7a; // F11, explicitly open Windows saved labels.
 const FOLLOW: u32 = 0x7b; // F12, continue ordinary same-window hints after a click.
 const UP: u32 = 0x26;
@@ -139,6 +146,7 @@ enum Intent {
     ToggleFocus,
     ToggleClickFollow,
     StartSearch,
+    ReturnToLabels,
     OpenSavedLabels,
     QueryKey(u8),
     EditQuery(QueryEdit),
@@ -149,6 +157,7 @@ enum Intent {
     NavigateResults { backward: bool },
     ChangeSearchPage(PageTurn),
     ToggleSearchDensity,
+    ToggleLabelTutor,
     ActivateResult,
     ControlClick,
     ControlReleasedBeforeConfirmation,
@@ -229,6 +238,8 @@ struct Capture {
     scroll_keys: clickless_core::hints::scroll::ScrollDirectionKeys,
     spatial_targets: bool,
     ordinary_targets: bool,
+    tutor_ready: bool,
+    tutor_open: bool,
     follow_targets: bool,
     layout_fallback: bool,
     result_focused: bool,
@@ -261,6 +272,8 @@ impl Capture {
             scroll_keys: Default::default(),
             spatial_targets: false,
             ordinary_targets: false,
+            tutor_ready: false,
+            tutor_open: false,
             follow_targets: false,
             layout_fallback: false,
             result_focused: false,
@@ -282,6 +295,7 @@ impl Capture {
         self.active = false;
         self.ready = false;
         self.query_mode = false;
+        self.tutor_open = false;
         self.clear_results();
         self.layout_fallback = false;
         self.scroll_mode = false;
@@ -300,6 +314,7 @@ impl Capture {
         self.scroll_keys.clear();
         self.spatial_targets = false;
         self.ordinary_targets = false;
+        self.tutor_ready = false;
         self.follow_targets = false;
         self.result_focused = false;
         self.control_click_ready = false;
@@ -568,6 +583,57 @@ impl Capture {
         if modifiers.any() {
             self.cancel();
         }
+        if self.active && self.tutor_open {
+            // No ordinary action, scrolling, or name command can be minted by
+            // this panel. Leave system chords outside its modal key ownership.
+            let is_hotkey = self.is_activation_key(key.vk);
+            let tutor_key = is_hotkey
+                || matches!(
+                    key.vk,
+                    ESC | UNICODE
+                        | ENTER
+                        | TAB
+                        | BACKSPACE
+                        | LEFT
+                        | RIGHT
+                        | UP
+                        | DOWN
+                        | HOME
+                        | END
+                        | DELETE
+                        | PRIMARY_ARM
+                        | ERASE_WORD
+                        | F4
+                        | F5
+                        | SCROLL
+                        | SEARCH
+                        | FOCUS
+                        | SAVED
+                        | FOLLOW
+                )
+                || query_virtual_key(key.vk).is_some();
+            let decision = self.owners.down(
+                key.id,
+                if tutor_key {
+                    Owner::Captured
+                } else {
+                    Owner::Passthrough
+                },
+            );
+            if decision.fresh {
+                if decision.owner == Owner::Passthrough || key.vk == ESC || is_hotkey || !self.ready
+                {
+                    self.cancel();
+                } else if key.vk == UNICODE {
+                    if self.queue.is_empty() {
+                        self.queue.push_back(Intent::ToggleLabelTutor);
+                    } else {
+                        self.cancel();
+                    }
+                }
+            }
+            return (decision.owner == Owner::Captured).then_some(true);
+        }
         let activation = allowed
             && can_start
             && !self.active
@@ -643,6 +709,11 @@ impl Capture {
         } else {
             None
         };
+        let open_tutor = self.tutor_ready
+            && self.ready
+            && !self.query_mode
+            && !self.scroll_mode
+            && key.vk == UNICODE;
         let change_density =
             self.search_density && !self.query_mode && !self.scroll_mode && key.vk == UNICODE;
         let turn_page = if self.search_paged && !self.query_mode && !self.scroll_mode {
@@ -706,8 +777,9 @@ impl Capture {
                 || apply_swap
                 || turn_page.is_some()
                 || change_density
+                || open_tutor
                 || edit_query.is_some()
-                || (self.query_mode && matches!(key.vk, UNICODE | ERASE_WORD))
+                || (self.query_mode && matches!(key.vk, UNICODE | ERASE_WORD | FOCUS))
                 || if self.query_mode {
                     query_key.is_some()
                 } else {
@@ -777,6 +849,8 @@ impl Capture {
                 Intent::StartSearch
             } else if !self.query_mode && !self.scroll_mode && key.vk == SAVED {
                 Intent::OpenSavedLabels
+            } else if self.query_mode && !self.scroll_mode && key.vk == FOCUS {
+                Intent::ReturnToLabels
             } else if !self.query_mode && !self.scroll_mode && key.vk == FOCUS {
                 Intent::ToggleFocus
             } else if toggle_follow {
@@ -789,6 +863,8 @@ impl Capture {
                 }
             } else if let Some(button) = alternate_button {
                 Intent::ToggleClick(button)
+            } else if open_tutor {
+                Intent::ToggleLabelTutor
             } else if change_density {
                 Intent::ToggleSearchDensity
             } else if let Some(direction) = turn_page {
@@ -1098,8 +1174,36 @@ impl StatusLease {
     }
 }
 
+/// Exclusion lookup lives outside the hook. Until a new foreground's
+/// executable is attested, semantic activation keys belong to the app.
+struct AppBypass {
+    policy: SearchPolicy,
+    observed: Option<(usize, u64)>,
+    permit: Option<ActivationPermit>,
+}
+
+impl AppBypass {
+    fn refresh(&mut self, watch: &DaemonWatch) {
+        let current = watch.activation_stamp().ok();
+        if current != self.observed {
+            self.observed = current;
+            self.permit = current
+                .and_then(|stamp| watch.attest_activation_app(stamp))
+                .and_then(|(permit, image)| {
+                    self.policy.permits(Some(&image)).ok().map(|()| permit)
+                });
+        }
+    }
+
+    fn allows(&self, current: Option<(usize, u64)>) -> bool {
+        self.permit
+            .is_some_and(|permit| current.is_some_and(|stamp| permit.matches_current_owner(stamp)))
+    }
+}
+
 pub(super) struct Runtime {
     capture: Capture,
+    app_bypass: Option<AppBypass>,
     controller: Controller,
     watch: DaemonWatch,
     overlay: Option<WindowsOverlay>,
@@ -1137,9 +1241,7 @@ impl Runtime {
         let Some(hotkey) = hotkey else {
             return Ok(None);
         };
-        let activation = activation_vk(hotkey);
-        let search_activation =
-            (hotkey == SemanticHotkey::F8HintsF9Search).then(|| activation_vk(SemanticHotkey::F9));
+        let (activation, search_activation) = activation_keys(hotkey);
         if std::iter::once(activation)
             .chain(search_activation)
             .any(|key| super::scancode::vk_to_logical(key).is_some())
@@ -1149,10 +1251,17 @@ impl Runtime {
         let mut capture = Capture::new(activation);
         capture.search_activation = search_activation;
         super::hint_probe::verify_startup_dpi()?;
+        let policy = load_activation_exclusions()?;
+        let app_bypass = policy.needs_identity().then_some(AppBypass {
+            policy,
+            observed: None,
+            permit: None,
+        });
         #[cfg(feature = "test-fixture-target")]
         let fixture_input = fixture_input()?;
         Ok(Some(Self {
             capture,
+            app_bypass,
             controller: Controller::default(),
             watch: DaemonWatch::start()?,
             overlay: None,
@@ -1256,20 +1365,39 @@ impl Runtime {
             return Some(true);
         }
         let allowed = allowed && !layout_changed;
+        let attempted_activation = allowed
+            && down
+            && !hook_key.injected
+            && !was_active
+            && self.capture.is_activation_key(hook_key.vk);
+        let attested_stamp = if attempted_activation && self.app_bypass.is_some() {
+            self.watch.activation_stamp().ok()
+        } else {
+            None
+        };
         let outcome = if self.status_lease.is_some() {
             self.capture.key_during_status(hook_key, allowed, modifiers)
         } else {
             self.capture.key_with_modifiers(
                 hook_key,
                 allowed,
-                self.session.is_none() && self.retired.is_none(),
+                self.session.is_none()
+                    && self.retired.is_none()
+                    && self
+                        .app_bypass
+                        .as_ref()
+                        .is_none_or(|bypass| bypass.allows(attested_stamp)),
                 modifiers,
             )
         };
         if !was_active && self.capture.active {
-            // Record native foreground identity at key time, not after
-            // a later message-loop drain may have changed focus.
-            self.activation_stamp = self.watch.activation_stamp().ok();
+            // In the configured case keep the exact authorized hook-time
+            // stamp; re-sampling here could silently switch to another app.
+            self.activation_stamp = if self.app_bypass.is_some() {
+                attested_stamp
+            } else {
+                self.watch.activation_stamp().ok()
+            };
             if self.activation_stamp.is_none() {
                 self.capture.cancel();
             }
@@ -1631,6 +1759,13 @@ impl Runtime {
         if self.activation_stamp.take() != Some(local.activation_stamp()) {
             return Err("Foreground changed since semantic activation".into());
         }
+        if self.app_bypass.as_ref().is_some_and(|bypass| {
+            !bypass
+                .permit
+                .is_some_and(|permit| permit.still_matches(&local))
+        }) {
+            return Err("Semantic activation application changed or unavailable".into());
+        }
         #[cfg(feature = "test-fixture-target")]
         if self
             .fixture_input
@@ -1823,6 +1958,13 @@ impl Runtime {
                 session
                     .action
                     .click_follow_banner(show_focus_action, snapshot.truncated())
+            } else if spatial_board && show_focus_action && session.action == Action::Move {
+                let partial = if snapshot.truncated() {
+                    " / partial"
+                } else {
+                    ""
+                };
+                format!("move / enter / tab / f1 f2 click / f3 tutor{partial}")
             } else if spatial_board && layout_fallback {
                 let partial = if snapshot.truncated() {
                     " / partial"
@@ -1930,6 +2072,9 @@ impl Runtime {
         self.capture.spatial_targets = spatial_targets;
         self.capture.ordinary_targets = spatial_targets && !session.saved_board;
         self.capture.follow_targets = self.capture.ordinary_targets || ranked_targets;
+        self.capture.tutor_ready = self.capture.ordinary_targets
+            && result_focused
+            && !self.capture.control_keys.must_rearm();
         self.capture.result_focused = result_focused;
         self.capture.control_click_ready = result_focused
             && !session.saved_board
@@ -1949,6 +2094,92 @@ impl Runtime {
         let scope = session.scope.ok_or("Semantic labels are not ready")?;
         self.watch.still_current(&session.local)?;
         let now = millis(clock);
+        if self.capture.tutor_open && intent != Intent::ToggleLabelTutor {
+            return Err("Read-only Tutor cannot dispatch a semantic action".into());
+        }
+        if intent == Intent::ToggleLabelTutor {
+            if session.saved_board
+                || session.scroll_mode
+                || session.query.is_some()
+                || session.submitted_query.is_some()
+                || session.verify_until.is_some()
+                || self.controller.selection().is_some()
+                || !self.controller.touch(scope, now)
+            {
+                return Err("Tutor requires the current ordinary label board".into());
+            }
+            if self.capture.tutor_open {
+                let ids: Vec<_> = self
+                    .controller
+                    .snapshot()
+                    .ok_or("Ordinary label snapshot is missing")?
+                    .candidates()
+                    .iter()
+                    .map(|candidate| candidate.target.id)
+                    .collect();
+                if !self.controller.filter(&ids, scope, now) {
+                    return Err("Tutor cannot restore a stale label board".into());
+                }
+                self.capture.tutor_open = false;
+                self.redraw()?;
+                let session = self
+                    .session
+                    .as_ref()
+                    .ok_or("Ordinary label session is missing")?;
+                self.watch.still_current(&session.local)?;
+                if Instant::now() >= session.expires {
+                    return Err("Ordinary labels expired while leaving Tutor".into());
+                }
+                #[cfg(feature = "test-fixture-target")]
+                if self.fixture_input.is_some() {
+                    crate::gui_error::log_event(
+                        "semantic fixture: Tutor returned to unarmed labels",
+                    );
+                }
+                return Ok(());
+            }
+            let frame = session
+                .presentation
+                .as_ref()
+                .ok_or("Tutor has no acknowledged frame")?;
+            let target_id = session
+                .focused_match
+                .filter(|id| frame.focused_target() == Some(*id) && frame.directly_visible(*id))
+                .ok_or("Tutor needs a visibly highlighted ordinary label")?;
+            let candidate = self
+                .controller
+                .snapshot()
+                .and_then(|snapshot| {
+                    snapshot
+                        .candidates()
+                        .iter()
+                        .find(|c| c.target.id == target_id)
+                })
+                .copied()
+                .ok_or("Tutor target is stale")?;
+            let frame = label_tutor_frame(&session.local.monitor_rects(), candidate)?;
+            // Remove all action authority before this help panel is shown.
+            session.presentation = None;
+            session.focused_match = None;
+            session.selected_action = None;
+            session.action = Action::Move;
+            session.click_follow = false;
+            self.capture.ready = false;
+            self.capture.clear_results();
+            self.capture.tutor_open = true;
+            self.show(&frame)?;
+            let session = self.session.as_ref().ok_or("Tutor session missing")?;
+            self.watch.still_current(&session.local)?;
+            if !self.capture.active || self.capture.cancelled || Instant::now() >= session.expires {
+                return Err("Tutor presentation interrupted".into());
+            }
+            self.capture.ready = true;
+            #[cfg(feature = "test-fixture-target")]
+            if self.fixture_input.is_some() {
+                crate::gui_error::log_event("semantic fixture: read-only Tutor presented");
+            }
+            return Ok(());
+        }
         if session.saved_board
             && !(matches!(intent, Intent::Letter(_) | Intent::Backspace)
                 || self.capture.spatial_targets
@@ -2178,6 +2409,50 @@ impl Runtime {
             && matches!(intent, Intent::Letter(_))
         {
             return Err("Choose scroll direction before selecting a region".into());
+        }
+        if intent == Intent::ReturnToLabels {
+            if session.scroll_mode
+                || session.saved_board
+                || session.query.is_none()
+                || session.search_until.is_some()
+                || session.verify_until.is_some()
+                || !self.capture.query_mode
+            {
+                return Err("A settled search editor is required to return to labels".into());
+            }
+            self.controller
+                .restore_ordinary_labels(scope, now)
+                .map_err(|_| "The original label board is no longer current")?;
+            // No command to the UIA name provider and no implicit focus or
+            // selection. Discard query text, undo, composition and offers.
+            session.query = None;
+            session.unicode_entry = None;
+            session.submitted_query = None;
+            session.offered_swap = None;
+            session.ranked_matches.clear();
+            session.search_page = SearchPage::default();
+            session.focused_match = None;
+            session.action = Action::Move;
+            session.selected_action = None;
+            session.click_follow = false;
+            session.presentation = None;
+            self.capture.query_mode = false;
+            self.capture.ready = false;
+            self.capture.clear_results();
+            self.redraw()?;
+            let session = self
+                .session
+                .as_ref()
+                .ok_or("Missing ordinary label session")?;
+            self.watch.still_current(&session.local)?;
+            if Instant::now() >= session.expires {
+                return Err("Ordinary label session expired during mode switch".into());
+            }
+            #[cfg(feature = "test-fixture-target")]
+            if self.fixture_input.is_some() {
+                crate::gui_error::log_event("semantic fixture: returned to ordinary labels");
+            }
+            return Ok(());
         }
         if intent == Intent::StartSearch {
             session.click_follow = false;
@@ -2514,6 +2789,8 @@ impl Runtime {
                 return Ok(());
             }
             Intent::StartSearch
+            | Intent::ToggleLabelTutor
+            | Intent::ReturnToLabels
             | Intent::OpenSavedLabels
             | Intent::QueryKey(_)
             | Intent::EditQuery(_)
@@ -2661,6 +2938,9 @@ impl Runtime {
         clock: Instant,
         out: &mut impl OutputBackend,
     ) -> Result<(), String> {
+        if self.capture.tutor_open {
+            return Err("Unexpected provider reply while read-only Tutor is open".into());
+        }
         let session = self.session.as_mut().ok_or("No semantic session")?;
         if matches!(&reply, Reply::PointResolved(_)) != session.resolving_point {
             return Err("Unexpected point resolution phase".into());
@@ -3425,7 +3705,17 @@ impl Runtime {
             self.stop();
             return Ok(());
         }
-        if self.session.is_none() && self.status_lease.is_none() && !self.capture.active {
+        if let Some(bypass) = self.app_bypass.as_mut() {
+            bypass.refresh(&self.watch);
+        }
+        if self.session.is_none()
+            && self.status_lease.is_none()
+            && !self.capture.active
+            && self
+                .app_bypass
+                .as_ref()
+                .is_none_or(|bypass| bypass.permit.is_some())
+        {
             self.warm_worker()?;
         }
         if let Some(lease) = self.status_lease {
@@ -3960,6 +4250,60 @@ mod tests {
             },
         ] {
             assert!(!changed.permits(ReplyPhase::Verification, now));
+        }
+    }
+
+    #[test]
+    fn search_first_is_one_explicit_activation_and_keeps_existing_shortcuts() {
+        use SemanticHotkey::{F8, F8HintsF9Search, F8Search, F9};
+        for (mode, vk, expect) in [
+            (F8, 0x77, Some(Intent::Activate)),
+            (F9, 0x78, Some(Intent::Activate)),
+            (F8HintsF9Search, 0x77, Some(Intent::Activate)),
+            (F8HintsF9Search, 0x78, Some(Intent::ActivateSearch)),
+            (F8Search, 0x77, Some(Intent::ActivateSearch)),
+            (F8Search, 0x78, None),
+        ] {
+            let (primary, search) = activation_keys(mode);
+            let mut capture = Capture::new(primary);
+            capture.search_activation = search;
+            for down in [true, true, false] {
+                assert_eq!(
+                    capture.key(key(vk, down, false), true, true, false),
+                    expect.is_some().then_some(true)
+                );
+            }
+            assert_eq!(capture.queue.pop_front(), expect);
+            assert!(capture.queue.is_empty() && capture.owners.is_empty());
+        }
+    }
+
+    #[test]
+    fn app_bypass_keeps_both_activation_pairs_with_the_original_owner() {
+        let search = 0x78;
+        for (vk, expected) in [
+            (ACTIVATION, Intent::Activate),
+            (search, Intent::ActivateSearch),
+        ] {
+            let mut capture = Capture::new(ACTIVATION);
+            capture.search_activation = Some(search);
+            // The app owns the first press. A focus update between this and
+            // a repeat must not turn the held key into a new activation.
+            assert_eq!(capture.key(key(vk, true, false), true, false, false), None);
+            assert_eq!(capture.key(key(vk, true, false), true, true, false), None);
+            assert_eq!(capture.key(key(vk, false, false), true, true, false), None);
+            assert!(capture.owners.is_empty());
+            assert!(!capture.active);
+            assert!(capture.queue.is_empty());
+            assert_eq!(
+                capture.key(key(vk, true, false), true, true, false),
+                Some(true)
+            );
+            assert_eq!(
+                capture.key(key(vk, false, false), true, false, false),
+                Some(true)
+            );
+            assert_eq!(capture.queue.pop_front(), Some(expected));
         }
     }
 
@@ -4761,10 +5105,10 @@ mod tests {
     }
 
     #[test]
-    fn focus_arm_is_visible_hint_only_and_does_not_create_selection() {
+    fn focus_or_labels_key_is_context_bound_and_does_not_create_selection() {
         for (active, query, scroll, expected) in [
             (false, false, false, None),
-            (true, true, false, None),
+            (true, true, false, Some(Intent::ReturnToLabels)),
             (true, false, true, None),
             (true, false, false, Some(Intent::ToggleFocus)),
         ] {
@@ -4786,6 +5130,102 @@ mod tests {
         assert_eq!(Action::Move.toggle_focus(), Action::Focus);
         assert_eq!(Action::Focus.toggle_focus(), Action::Move);
         assert_eq!(Action::Click(Button::Left).toggle_focus(), Action::Focus);
+    }
+
+    #[test]
+    fn tutor_owns_exact_modal_keys_without_turning_them_into_actions() {
+        let mut capture = Capture::new(ACTIVATION);
+        capture.active = true;
+        capture.ready = true;
+        capture.tutor_ready = true;
+        for down in [true, true, false] {
+            assert_eq!(
+                capture.key(key(UNICODE, down, false), true, false, false),
+                Some(true)
+            );
+        }
+        assert_eq!(capture.queue.pop_front(), Some(Intent::ToggleLabelTutor));
+
+        capture.clear_results();
+        capture.tutor_open = true;
+        for vk in [ENTER, TAB, PRIMARY_ARM, SEARCH, SCROLL, u32::from(b'S')] {
+            for down in [true, true, false] {
+                assert_eq!(
+                    capture.key(key(vk, down, false), true, false, false),
+                    Some(true)
+                );
+            }
+            assert!(capture.queue.is_empty());
+            assert!(capture.tutor_open);
+        }
+        for down in [true, true, false] {
+            assert_eq!(
+                capture.key(key(UNICODE, down, false), true, false, false),
+                Some(true)
+            );
+        }
+        assert_eq!(capture.queue.pop_front(), Some(Intent::ToggleLabelTutor));
+        assert!(capture.owners.is_empty());
+
+        assert_eq!(
+            capture.key(key(ESC, true, false), true, false, false),
+            Some(true)
+        );
+        assert!(capture.cancelled);
+        assert!(!capture.tutor_open);
+        assert!(capture.queue.is_empty());
+        assert_eq!(
+            capture.key(key(ESC, false, false), true, false, false),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn tutor_does_not_steal_f3_from_search_or_unfocused_labels() {
+        let mut capture = Capture::new(ACTIVATION);
+        capture.active = true;
+        capture.ready = true;
+        capture.query_mode = true;
+        capture.key(key(UNICODE, true, false), true, false, false);
+        assert_eq!(capture.queue.pop_front(), Some(Intent::UnicodeEntry));
+
+        let mut capture = Capture::new(ACTIVATION);
+        capture.active = true;
+        capture.ready = true;
+        assert_eq!(
+            capture.key(key(UNICODE, true, false), true, false, false),
+            None
+        );
+        assert!(capture.queue.is_empty());
+    }
+
+    #[test]
+    fn return_to_labels_never_replays_a_queued_editor_edit_or_confirmation() {
+        for prior_edit in [false, true] {
+            let mut capture = Capture::new(ACTIVATION);
+            capture.active = true;
+            capture.ready = true;
+            capture.query_mode = true;
+            if prior_edit {
+                capture.queue.push_back(Intent::QueryKey(b'X'));
+            }
+            assert_eq!(
+                capture.key(key(FOCUS, true, false), true, false, false),
+                Some(true)
+            );
+            assert_eq!(capture.queue.back(), Some(&Intent::ReturnToLabels));
+            if !prior_edit {
+                assert!(capture.pending_matches_presentation(true));
+                capture.queue.push_back(Intent::SubmitSearch);
+            }
+            assert!(!capture.pending_matches_presentation(true));
+            assert_eq!(
+                capture.key(key(ESC, true, false), true, false, false),
+                Some(true)
+            );
+            assert!(capture.queue.is_empty());
+            assert!(capture.cancelled);
+        }
     }
 
     #[test]
@@ -5248,7 +5688,7 @@ mod tests {
 
     #[test]
     fn configured_f9_does_not_capture_f8() {
-        let f9 = activation_vk(SemanticHotkey::F9);
+        let f9 = activation_keys(SemanticHotkey::F9).0;
         let mut capture = Capture::new(f9);
         assert_eq!(
             capture.key(key(ACTIVATION, true, false), true, true, false),
@@ -5268,7 +5708,7 @@ mod tests {
 
     #[test]
     fn combined_hotkeys_select_distinct_modes_without_replay_or_modified_activation() {
-        let f9 = activation_vk(SemanticHotkey::F9);
+        let f9 = activation_keys(SemanticHotkey::F9).0;
         let mut ordinary = Capture::new(ACTIVATION);
         assert_eq!(ordinary.key(key(f9, true, false), true, true, false), None);
         assert!(!ordinary.active);

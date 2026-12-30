@@ -11,6 +11,18 @@ Red: no public release; historical prepublication source differs from draft rebu
 
 Start with the [compact certification roadmap](docs/semantic-parity-checkpoint.md) for the current main, draft and native evidence boundaries. The [engineering handoff](docs/semantic-engineering-handoff.md) is historical, not an instruction to open another parity branch. Keep release gates intact.
 
+## Windows semantic controls: ignored apps and read-only Tutor
+
+Native-open. The earlier two-target preview is already in the exact base, and it has no native drag dispatch. This follow-up adds exact executable-basename exclusions for semantic activation and a read-only F3 Tutor on a focused ordinary badge. Ignored applications keep both halves of F8/F9 and a held key cannot be captured mid-repeat. Switching foreground resets the known executable; the callback reads only the validated foreground owner, and discovery verifies process creation identity again. Tutor reveals only a coarse cached role, never a UIA name/value, and exits without restoring earlier action authority.
+
+The native WinForms ignore case uses the fixture process's actual basename in different case, then swaps in two valid near-matches and restarts the same exact daemon image to verify normal F8 and F9 return. The Tutor case verifies protected/no-output presentation and a clean modal exit. Both native cases must still run on an authorized isolated Windows host; local tests, cross-compilation and PowerShell parsing do not satisfy that gate. No new CI or release action has been taken.
+
+## Windows Search-first default and return to labels
+
+Off and the existing activation values are unchanged. Standalone Settings can save F8 Search first (TOML `F8-search`) and apply it on restart; F9 remains available to the native app. Before this change the one-key F8 profile could only start with ordinary labels. Held F8 cannot activate twice; leaving Search with F10 discards draft and previous action state. Neither operation requests names, trusts expired scope or restores a selected token.
+
+The isolated `-SearchFirstOnly` fixture covers the persisted profile, held F8/F10, F9 passthrough and stale F10 after a real foreground change. Local CLI/config/lifecycle/receipt checks and Windows cross-checks are separate from this native fixture, which is not yet run. Keep the exact #46 head intact while this local stack is being prepared; no drag dispatch or new workflow was added.
+
 ## Ticket 028 follow-up: unreadable default profiles
 
 The normal startup path treated any false `Path::exists()` result as first run. A missing profile environment or dangling settings link therefore selected **unpaused** defaults. A broken parent-directory link also made the original `clicklessctl --check-config` exit 0. In a disposable Linux profile the rebuilt old CLI (0cfdcb2b) exited 0; the new CLI exited 1 on the identical link, preserving it.
