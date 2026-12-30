@@ -1,7 +1,47 @@
 # Do not run on a developer desktop or against any pre-existing user window.
-param([Parameter(Mandatory)][string]$Evidence)
+[CmdletBinding(DefaultParameterSetName = 'Hosted')]
+param(
+    [Parameter(ParameterSetName = 'Hosted', Mandatory)][string]$Evidence,
+    [Parameter(ParameterSetName = 'SelfTest', Mandatory)][switch]$SelfTest
+)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+
+function Assert-PortableOcrRefusal([string]$Output, [int]$ExitCode) {
+    if ($ExitCode -ne 2 -or $Output -cne 'Unavailable: the process does not have Windows package identity') {
+        throw 'Standalone build did not give the expected no-package refusal'
+    }
+    # Only this exact negative-control response is a success. Do not leak its
+    # expected process exit to the Actions PowerShell wrapper's epilogue.
+    $global:LASTEXITCODE = 0
+}
+
+if ($SelfTest) {
+    $shell = (Get-Process -Id $PID).Path
+    function Invoke-RefusalCanary([string]$Message, [int]$Code) {
+        $command = "Write-Output '$Message'; exit $Code"
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+        $body = (& $shell -NoLogo -NoProfile -NonInteractive -EncodedCommand $encoded | Out-String).Trim()
+        Assert-PortableOcrRefusal $body $LASTEXITCODE
+    }
+    $missing = 'Unavailable: the process does not have Windows package identity'
+    Invoke-RefusalCanary $missing 2
+    # The Actions built-in PowerShell epilogue exits with LASTEXITCODE.
+    if ($LASTEXITCODE -ne 0) { throw "Expected refusal leaked process exit $LASTEXITCODE" }
+    foreach ($case in @(@($missing, 0), @('Unavailable: unrelated error', 2), @($missing, 9))) {
+        $rejected = $false
+        try { Invoke-RefusalCanary $case[0] $case[1] }
+        catch {
+            if ($_.Exception.Message -cne 'Standalone build did not give the expected no-package refusal') { throw }
+            $rejected = $true
+        }
+        if (-not $rejected -or $LASTEXITCODE -ne $case[1]) {
+            throw 'Unexpected probe result was accepted or its status was cleared'
+        }
+    }
+    Write-Output 'Probe exit boundary: exact refusal accepted; all three mismatches refused.'
+    exit 0
+}
 
 if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_OS -cne 'Windows' -or
     $env:GITHUB_EVENT_NAME -cne 'pull_request' -or -not [Environment]::UserInteractive) {
@@ -26,7 +66,7 @@ $receipt = [ordered]@{
     schema = 1; stage = 'bind checkout'; outcome = 'FAIL'; error_kind = $null
     run = $env:GITHUB_RUN_ID; attempt = $env:GITHUB_RUN_ATTEMPT
     pr = [int]$pr.number; head = $env:EXPECTED_PR_HEAD; base = $env:EXPECTED_PR_BASE
-    checkout = $env:GITHUB_SHA; tree = $null; probe_sha256 = $null
+    checkout = $env:GITHUB_SHA; tree = $null; probe_sha256 = $null; portable_probe_exit_code = $null
     monitor_model = 'NOT RUN'; native_affinity = 'NOT RUN'; portable_ocr = 'NOT RUN'
     packaged_ocr = 'NOT RUN'; native_mixed_dpi = 'NOT RUN'; renderer = 'NOT RUN'
     pixels = 'NOT REQUESTED'; input_dispatch = 'NOT IMPLEMENTED'; drag_dispatch = 'NOT IMPLEMENTED'
@@ -67,9 +107,8 @@ try {
     $probe = Join-Path $env:CARGO_TARGET_DIR 'debug\examples\vision_ocr_prerequisites.exe'
     $receipt.probe_sha256 = (Get-FileHash -LiteralPath $probe -Algorithm SHA256).Hash.ToLowerInvariant()
     $stdout = (& $probe --check-offline-prerequisites | Out-String).Trim()
-    if ($LASTEXITCODE -ne 2 -or $stdout -cne 'Unavailable: the process does not have Windows package identity') {
-        throw 'Standalone build did not give the expected no-package refusal'
-    }
+    $receipt.portable_probe_exit_code = $LASTEXITCODE
+    Assert-PortableOcrRefusal $stdout $receipt.portable_probe_exit_code
     $receipt.portable_ocr = 'PASS (expected no-package refusal)'
 
     $receipt.stage = 'native synthetic affinity boundary'

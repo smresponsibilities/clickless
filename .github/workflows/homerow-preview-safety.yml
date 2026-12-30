@@ -36,6 +36,7 @@ jobs:
           EXPECTED_PR_HEAD: ${{ github.event.pull_request.head.sha }}
           EXPECTED_PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
+          & ".\crates\clickless-cli\tests\fixtures\vision-preview-hosted.ps1" -SelfTest
           & ".\crates\clickless-cli\tests\fixtures\vision-preview-hosted.ps1" -Evidence "$env:RUNNER_TEMP\homerow-preview-safety"
       - name: Retain scoped pass or first failure
         if: ${{ !cancelled() }}
