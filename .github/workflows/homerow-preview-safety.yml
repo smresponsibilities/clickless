@@ -1,0 +1,48 @@
+name: Homerow preview safety (isolated Windows)
+
+on:
+  pull_request:
+    branches: [proof/homerow-shift-click]
+    types: [opened, synchronize, reopened]
+  # Keep this workflow out of pushes, schedules, dispatch, and release builds.
+
+permissions:
+  contents: read
+
+jobs:
+  native-preview-boundary:
+    name: Windows / exact preview boundaries and synthetic affinity
+    if: >-
+      github.repository == 'smresponsibilities/clickless' &&
+      github.event.pull_request.number > 47 &&
+      github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'proof/homerow-preview-safety' &&
+      github.base_ref == 'proof/homerow-shift-click'
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      CARGO_BUILD_JOBS: 2
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run exact-source proof without reading any pixels
+        shell: powershell
+        env:
+          EXPECTED_PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          EXPECTED_PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          & ".\crates\clickless-cli\tests\fixtures\vision-preview-hosted.ps1" -Evidence "$env:RUNNER_TEMP\homerow-preview-safety"
+      - name: Retain scoped pass or first failure
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: homerow-preview-safety-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/homerow-preview-safety/preview-safety-result.json
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 7

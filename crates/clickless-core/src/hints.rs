@@ -7,6 +7,7 @@ use std::collections::HashSet;
 // owns the clock and invalidates scope on foreground, permission or display
 // changes. The native provider must still revalidate at dispatch time.
 pub mod action;
+pub mod active_monitor_preview;
 pub mod alias_book;
 pub mod aliases;
 pub mod allocator;
