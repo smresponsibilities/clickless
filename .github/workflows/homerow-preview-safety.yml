@@ -2,7 +2,7 @@ name: Homerow preview safety (isolated Windows)
 
 on:
   pull_request:
-    branches: [proof/homerow-shift-click]
+    branches: [main]
     types: [opened, synchronize, reopened]
   # Keep this workflow out of pushes, schedules, dispatch, and release builds.
 
