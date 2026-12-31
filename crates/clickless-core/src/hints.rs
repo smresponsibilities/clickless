@@ -15,6 +15,7 @@ pub mod drag_preview;
 pub mod geometry;
 pub mod key_ownership;
 pub mod lifecycle;
+pub mod modifier_gate;
 pub mod presentation;
 pub mod scroll;
 pub mod search;

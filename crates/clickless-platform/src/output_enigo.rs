@@ -222,15 +222,6 @@ impl OutputBackend for EnigoAdapter {
 }
 
 #[cfg(all(windows, feature = "semantic-hints"))]
-pub(crate) fn only_left_control_held() -> bool {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-    (unsafe { GetAsyncKeyState(0xa2) }) < 0
-        && [0xa3, 0x10, 0x12, 0x5b, 0x5c]
-            .iter()
-            .all(|vk| unsafe { GetAsyncKeyState(*vk) } >= 0)
-}
-
-#[cfg(all(windows, feature = "semantic-hints"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NativeClickModifier {
     Control,
@@ -240,16 +231,13 @@ pub(crate) enum NativeClickModifier {
 #[cfg(all(windows, feature = "semantic-hints"))]
 impl NativeClickModifier {
     pub(crate) fn is_only_left_held(self) -> bool {
+        use clickless_core::hints::modifier_gate::{PhysicalModifier, only_armed_modifier_held};
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-        match self {
-            Self::Control => only_left_control_held(),
-            Self::Shift => {
-                (unsafe { GetAsyncKeyState(0xa0) }) < 0
-                    && [0xa1, 0x11, 0x12, 0x5b, 0x5c]
-                        .iter()
-                        .all(|vk| unsafe { GetAsyncKeyState(*vk) } >= 0)
-            }
-        }
+        let modifier = match self {
+            Self::Control => PhysicalModifier::Control,
+            Self::Shift => PhysicalModifier::Shift,
+        };
+        only_armed_modifier_held(modifier, |vk| unsafe { GetAsyncKeyState(vk) < 0 })
     }
 }
 
