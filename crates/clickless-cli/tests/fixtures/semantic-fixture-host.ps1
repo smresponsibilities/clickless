@@ -215,6 +215,9 @@ public sealed class SemanticFixtureHost : IDisposable {
     // not merely two unrelated Click callbacks.
     private sealed class DoubleButton : Button {
         private int leftDown, doubleDown, leftUp, moved, moveOnUp, controlDown, controlUp, shiftDown, shiftUp;
+        private int altDown, altUp;
+        public int AltDowns { get { return Volatile.Read(ref altDown); } }
+        public int AltUps { get { return Volatile.Read(ref altUp); } }
         public int ShiftDowns { get { return Volatile.Read(ref shiftDown); } }
         public int ShiftUps { get { return Volatile.Read(ref shiftUp); } }
         public int ControlDowns { get { return Volatile.Read(ref controlDown); } }
@@ -232,6 +235,7 @@ public sealed class SemanticFixtureHost : IDisposable {
             if (message == 0x0201) {
                 if ((m.WParam.ToInt64() & 8) != 0) Interlocked.Increment(ref controlDown);
                 if ((m.WParam.ToInt64() & 4) != 0) Interlocked.Increment(ref shiftDown);
+                if ((Control.ModifierKeys & Keys.Alt) == Keys.Alt) Interlocked.Increment(ref altDown);
                 Interlocked.Increment(ref leftDown);
             }
             if (message == 0x0203) Interlocked.Increment(ref doubleDown);
@@ -245,6 +249,7 @@ public sealed class SemanticFixtureHost : IDisposable {
                     Left += delta;
                     Volatile.Write(ref moved, 1);
                 }
+                if ((Control.ModifierKeys & Keys.Alt) == Keys.Alt) Interlocked.Increment(ref altUp);
                 Interlocked.Increment(ref leftUp);
             }
         }
@@ -258,6 +263,18 @@ public sealed class SemanticFixtureHost : IDisposable {
             result = new Target(this, button);
         });
         return result;
+    }
+
+    public Field AddAltMenuProof(Target target) {
+        Field field = AddField(325, 76, 90);
+        OnUi(delegate {
+            MenuStrip menu = new MenuStrip();
+            menu.Items.Add("&File");
+            form.MainMenuStrip = menu;
+            form.Controls.Add(menu);
+            target.button.Click += delegate { field.FocusControl(); };
+        });
+        return field;
     }
 
     public Field AddField(int x, int y, int width) {
@@ -332,6 +349,8 @@ public sealed class SemanticFixtureHost : IDisposable {
         public int MiddleUpCount { get { return Volatile.Read(ref middleUp); } }
         public int ClickCount { get { return Volatile.Read(ref targetClicks); } }
         public int NativeLeftDowns { get { return RequireDouble().LeftDowns; } }
+        public int NativeAltDowns { get { return RequireDouble().AltDowns; } }
+        public int NativeAltUps { get { return RequireDouble().AltUps; } }
         public int NativeShiftDowns { get { return RequireDouble().ShiftDowns; } }
         public int NativeShiftUps { get { return RequireDouble().ShiftUps; } }
         public int NativeControlDowns { get { return RequireDouble().ControlDowns; } }

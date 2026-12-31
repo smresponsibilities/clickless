@@ -168,6 +168,14 @@ public static class SemanticOracle {
         byte scan = (byte)MapVirtualKey(control, 0);
         keybd_event(control, scan, down ? 0u : 2u, new UIntPtr(nonce));
     }
+    public static bool LeftAltHeld() { return GetAsyncKeyState(0xa4) < 0; }
+    public static void AltPart(IntPtr hwnd, uint nonce, bool down) {
+        if (down && (GetForegroundWindow() != hwnd || LeftAltHeld()))
+            throw new InvalidOperationException("Cannot acquire isolated fixture Alt");
+        const byte alt = 0xa4;
+        byte scan = (byte)MapVirtualKey(alt, 0);
+        keybd_event(alt, scan, down ? 0u : 2u, new UIntPtr(nonce));
+    }
     public static bool LeftShiftHeld() { return GetAsyncKeyState(0xa0) < 0; }
     public static void ShiftPart(IntPtr hwnd, uint nonce, bool down) {
         if (down && (GetForegroundWindow() != hwnd || LeftShiftHeld()))
