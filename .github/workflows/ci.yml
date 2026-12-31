@@ -116,6 +116,7 @@ jobs:
         shell: pwsh
         run: |
           cargo test -p clickless-platform --locked --no-default-features --features semantic-hints,test-fixture-target --lib semantic_runtime::tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p clickless-platform --locked --no-default-features --features vision-ocr-probe --example vision_ocr_prerequisites
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p clickless-platform --locked --no-default-features --features semantic-hints,test-fixture-target --lib scroll_resume_native_tests -- --nocapture
