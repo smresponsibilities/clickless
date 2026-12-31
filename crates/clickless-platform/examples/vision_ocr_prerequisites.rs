@@ -1,9 +1,90 @@
 //! Explicit developer probe for supported offline Windows OCR prerequisites.
 //! Not part of the product binary: never shows a picker, grants permission,
-//! acquires a frame, runs recognition, downloads or retains any user data.
+//! acquires a frame, downloads or retains any user data. A separate flag
+//! recognizes only a fixed synthetic bitmap owned by this process.
 use std::process::ExitCode;
 
 const FLAG: &str = "--check-offline-prerequisites";
+const FIXTURE_FLAG: &str = "--recognize-synthetic-fixture";
+
+#[cfg(any(windows, test))]
+fn fixture() -> (i32, i32, Vec<u8>) {
+    // Fixed 5x7 uppercase test glyphs, drawn with a wide white margin.
+    const GLYPHS: [[u8; 7]; 4] = [
+        [17, 25, 21, 19, 17, 17, 17], // N
+        [14, 17, 17, 17, 17, 17, 14], // O
+        [31, 4, 4, 4, 4, 4, 4],       // T
+        [31, 16, 16, 30, 16, 16, 31], // E
+    ];
+    let (width, height) = (208, 96);
+    let mut bgra = vec![255; width * height * 4];
+    for (index, glyph) in GLYPHS.into_iter().enumerate() {
+        for (row, mask) in glyph.into_iter().enumerate() {
+            for col in 0..5 {
+                if mask & (16 >> col) != 0 {
+                    for y in (20 + row * 8)..(28 + row * 8) {
+                        for x in (12 + index * 48 + col * 8)..(20 + index * 48 + col * 8) {
+                            let offset = (y * width + x) * 4;
+                            bgra[offset..offset + 3].fill(0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (width as i32, height as i32, bgra)
+}
+
+#[cfg(windows)]
+fn recognize_fixture() -> Option<bool> {
+    use windows::Globalization::Language;
+    use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
+    use windows::Media::Ocr::OcrEngine;
+    use windows::Storage::Streams::DataWriter;
+    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
+
+    if Native.package_identity() != Identity::Packaged {
+        return None;
+    }
+    unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.ok()?;
+    struct Apartment;
+    impl Drop for Apartment {
+        fn drop(&mut self) {
+            unsafe { RoUninitialize() };
+        }
+    }
+    let _apartment = Apartment;
+    let language = Language::CreateLanguage(&windows::core::HSTRING::from("en-US")).ok()?;
+    if !OcrEngine::IsLanguageSupported(&language).ok()? {
+        return None;
+    }
+    let engine = OcrEngine::TryCreateFromLanguage(&language).ok()?;
+    let (width, height, bgra) = fixture();
+    if OcrEngine::MaxImageDimension().ok()? < width.max(height) as u32 {
+        return None;
+    }
+    let writer = DataWriter::new().ok()?;
+    writer.WriteBytes(&bgra).ok()?;
+    let buffer = writer.DetachBuffer().ok()?;
+    let bitmap =
+        SoftwareBitmap::CreateCopyFromBuffer(&buffer, BitmapPixelFormat::Bgra8, width, height)
+            .ok()?;
+    let result = engine.RecognizeAsync(&bitmap).ok()?.join().ok();
+    bitmap.Close().ok()?;
+    Some(
+        result?
+            .Text()
+            .ok()?
+            .to_string_lossy()
+            .trim()
+            .eq_ignore_ascii_case("NOTE"),
+    )
+}
+
+#[cfg(not(windows))]
+fn recognize_fixture() -> Option<bool> {
+    None
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
@@ -163,7 +244,27 @@ impl Probe for Native {
 
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
-    let explicit = args.next().is_some_and(|flag| flag == FLAG) && args.next().is_none();
+    let flag = args.next();
+    let single = args.next().is_none();
+    if single && flag.as_deref().is_some_and(|flag| flag == FIXTURE_FLAG) {
+        return match recognize_fixture() {
+            Some(true) => {
+                println!("Synthetic fixture recognized; no window capture was performed");
+                ExitCode::SUCCESS
+            }
+            Some(false) => {
+                eprintln!("Synthetic fixture was not recognized as expected");
+                ExitCode::from(1)
+            }
+            None => {
+                eprintln!(
+                    "Synthetic recognition unavailable: requires packaged Windows with local en-US OCR"
+                );
+                ExitCode::from(2)
+            }
+        };
+    }
+    let explicit = single && flag.as_deref().is_some_and(|flag| flag == FLAG);
     let status = inspect(explicit, cfg!(windows), &Native);
     println!("{}", status.message());
     if status == Status::PrerequisitesPresentNotAuthorized {
@@ -177,6 +278,19 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn fixture_is_bounded_and_opaque() {
+        let (width, height, pixels) = fixture();
+        assert_eq!(pixels.len(), (width * height * 4) as usize);
+        assert!(
+            pixels
+                .chunks_exact(4)
+                .all(|p| p == [255; 4] || p == [0, 0, 0, 255])
+        );
+        assert!(pixels.chunks_exact(4).any(|p| p[0] == 0));
+        assert!(pixels[..(width * 4) as usize].iter().all(|&v| v == 255));
+    }
 
     struct Fake {
         identity: Identity,

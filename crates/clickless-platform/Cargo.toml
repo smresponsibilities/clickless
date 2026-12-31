@@ -15,11 +15,13 @@ test-fixture-target = ["semantic-hints"]
 provider-preview = []
 default = []
 gpui-settings = []
-# Developer-only availability probe. No capture session, recognition, or runtime wiring.
+# Developer-only availability and synthetic OCR probe. No capture or runtime wiring.
 vision-ocr-probe = [
     "dep:windows",
     "windows/Globalization",
     "windows/Graphics_Capture",
+    "windows/Graphics_Imaging",
+    "windows/Storage_Streams",
     "windows/Media_Ocr",
     "windows/Win32_System_WinRT",
     "windows-sys/Win32_Storage_Packaging_Appx",
