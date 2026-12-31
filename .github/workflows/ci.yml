@@ -780,6 +780,7 @@ jobs:
             if (!(Test-Path -LiteralPath $binary -PathType Leaf)) { throw "Missing installed $name" }
             if ((Get-FileHash -LiteralPath $binary).Hash -ne (Get-FileHash -LiteralPath "release-stage/$name.exe").Hash) { throw "Installed binary mismatch: $name" }
           }
+          & ./scripts/capture_windows_desktop.ps1 -SelfTest
           & ./scripts/capture_windows_desktop.ps1 -App clickless -InstallDir $install -OutputDir $evidence
       - uses: actions/upload-artifact@v4
         id: windows_desktop_report

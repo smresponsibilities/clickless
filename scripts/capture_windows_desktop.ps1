@@ -1,10 +1,69 @@
 #Requires -Version 5.1
+[CmdletBinding(DefaultParameterSetName='Capture')]
 param(
-    [Parameter(Mandatory=$true)][ValidateSet('diypets','clickless')][string]$App,
-    [Parameter(Mandatory=$true)][string]$InstallDir,
-    [Parameter(Mandatory=$true)][string]$OutputDir
+    [Parameter(Mandatory=$true,ParameterSetName='Capture')][ValidateSet('diypets','clickless')][string]$App,
+    [Parameter(Mandatory=$true,ParameterSetName='Capture')][string]$InstallDir,
+    [Parameter(Mandatory=$true,ParameterSetName='Capture')][string]$OutputDir,
+    [Parameter(Mandatory=$true,ParameterSetName='SelfTest')][switch]$SelfTest
 )
 $ErrorActionPreference = 'Stop'
+
+function Test-InstalledProcess($Process, [int]$Session, [string]$Prefix) {
+    if ($null -eq $Process -or $Process.SessionId -ne $Session) { return $false }
+    # Get-Process resolves Path live. A just-exited process can lose its Path
+    # between a truth test and StartsWith. Compare one observation only.
+    $path = $Process.Path
+    return $path -is [string] -and $path.StartsWith($Prefix,[StringComparison]::OrdinalIgnoreCase)
+}
+
+if ($SelfTest) {
+    $fixtureSession = 12
+    $fixtureRoot = 'C:\Fixture\Clickless\'
+    $cases = @(
+        @{ name='same root, case-insensitive'; session=12; path='c:\fixture\clickless\clickless-settings.exe'; accepted=$true },
+        @{ name='different session'; session=13; path='C:\Fixture\Clickless\clickless-settings.exe'; accepted=$false },
+        @{ name='unavailable path'; session=12; path=$null; accepted=$false },
+        @{ name='empty path'; session=12; path=''; accepted=$false },
+        @{ name='similarly prefixed sibling'; session=12; path='C:\Fixture\Clickless-dev\clickless-settings.exe'; accepted=$false },
+        @{ name='different installation'; session=12; path='C:\Other\Clickless\clickless-settings.exe'; accepted=$false }
+    )
+    foreach ($case in $cases) {
+        $candidate = [pscustomobject]@{SessionId=$case.session;Path=$case.path}
+        if ((Test-InstalledProcess $candidate $fixtureSession $fixtureRoot) -ne $case.accepted) {
+            throw "Process ownership regression: $($case.name)"
+        }
+    }
+    if (Test-InstalledProcess $null $fixtureSession $fixtureRoot) { throw 'Missing process was accepted' }
+    $disappears = [pscustomobject]@{SessionId=$fixtureSession;PathReads=0}
+    $disappears | Add-Member -MemberType ScriptProperty -Name Path -Value {
+        $this.PathReads++
+        if ($this.PathReads -eq 1) { return 'C:\Fixture\Clickless\clickless-settings.exe' }
+        return $null
+    }
+    if (-not (Test-InstalledProcess $disappears $fixtureSession $fixtureRoot) -or $disappears.PathReads -ne 1) {
+        throw 'The ownership predicate must use one live path observation'
+    }
+    if ((Test-InstalledProcess $disappears $fixtureSession $fixtureRoot) -or $disappears.PathReads -ne 2) {
+        throw 'A subsequent missing path must not match a cached process'
+    }
+    Write-Output 'Installed-process predicate: nine ownership and transient-path checks passed.'
+    if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+        $self = Get-Process -Id $PID -ErrorAction Stop
+        $expected = [System.Diagnostics.Process]::GetCurrentProcess()
+        try {
+            $realRoot = [IO.Path]::GetDirectoryName($expected.MainModule.FileName).TrimEnd('\') + '\'
+            if (-not (Test-InstalledProcess $self $expected.SessionId $realRoot) -or
+                (Test-InstalledProcess $self $expected.SessionId ($realRoot + 'fixture-nonmatch\'))) {
+                throw 'Real Windows process did not obey exact installation-root ownership'
+            }
+        } finally {
+            $expected.Dispose()
+            $self.Dispose()
+        }
+        Write-Output 'Real Windows process: correct root accepted, unrelated root denied.'
+    }
+    return
+}
 $InstallDir = (Resolve-Path -LiteralPath $InstallDir).Path
 New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 $OutputDir = (Resolve-Path -LiteralPath $OutputDir).Path
@@ -97,7 +156,7 @@ $prefix = $InstallDir.TrimEnd('\') + '\'
 $names = if ($App -eq 'diypets') { @('diypets','diypets-settings','diypets-creator') } else { @('clickless','clickless-settings') }
 function Get-InstalledProcesses {
     @(Get-Process -Name $names -ErrorAction SilentlyContinue | Where-Object {
-        $_.SessionId -eq $session -and $_.Path -and $_.Path.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)
+        Test-InstalledProcess $_ $session $prefix
     })
 }
 $startedProcesses = New-Object 'System.Collections.Generic.List[System.Diagnostics.Process]'

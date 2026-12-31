@@ -13,6 +13,15 @@ build = "build.rs"
 test-fixture-target = ["semantic-hints"]
 default = []
 gpui-settings = []
+# Developer-only availability probe. No capture session, recognition, or runtime wiring.
+vision-ocr-probe = [
+    "dep:windows",
+    "windows/Globalization",
+    "windows/Graphics_Capture",
+    "windows/Media_Ocr",
+    "windows/Win32_System_WinRT",
+    "windows-sys/Win32_Storage_Packaging_Appx",
+]
 semantic-hints = [
     "dep:windows",
     "windows/Win32_Foundation",
@@ -39,6 +48,10 @@ winui3 = [
     "dep:naui-winui3",
     "dep:windows-collections",
 ]
+
+[[example]]
+name = "vision_ocr_prerequisites"
+required-features = ["vision-ocr-probe"]
 
 [dependencies]
 clickless-core = { version = "0.1.3", path = "../clickless-core" }
