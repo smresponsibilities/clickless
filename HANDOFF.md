@@ -229,3 +229,24 @@ Next native proof: run the unchanged acceptance itinerary on an interactive
 Windows desktop, establish the standalone WPF result and preserve its raw
 failure values if red; build and verify both native macOS inputs and the
 universal archive. No pushed candidate or new hosted run is claimed.
+
+## Theme color shorthand (#1)
+
+The shared parser in `crates/clickless-core/src/config/mod.rs` accepts RGB
+and RRGGBB with an optional #. The save format is unchanged. Config and
+`config/editor.rs` tests cover invalid input and six-digit round trips.
+
+On Windows x64, `cargo test --locked -p clickless-core --lib config::`
+failed on the old parser (4 new failures, 27 passed) and passed after
+the change (31 passed). With Rust 1.101.0 these checks also exited 0:
+
+- `cargo fmt --all --check`, `cargo build --locked` and workspace Clippy
+  with `--all-targets --all-features -- -D warnings`. Cargo still warns
+  about the existing unused ctrlc dependency.
+- `cargo test --locked -p clickless-core --all-targets --all-features`
+  (370 passed, one opt-in benchmark ignored) and the platform
+  `win_settings_editor` and `win_settings_help` tests (23 passed).
+- Core check and Clippy for x86_64-unknown-linux-gnu and x86_64-apple-darwin.
+
+Code-complete for #1. The full workspace test build was stopped for disk
+space. No desktop, hooks or native Linux/macOS runs. Next: check PR CI.
