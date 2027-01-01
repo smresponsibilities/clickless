@@ -235,16 +235,21 @@ impl ThemeConfig {
     }
 }
 
-/// Parses `RRGGBB` hex (with optional `#`) into an RGB triple. Public so
+/// Parses `RGB` or `RRGGBB` hex (with optional `#`) into an RGB triple. Public so
 /// the Settings editor shares the exact accepted format.
 pub fn parse_hex_rgb(name: &str, raw: &str) -> Result<(u8, u8, u8), ConfigError> {
     let digits = raw.strip_prefix('#').unwrap_or(raw);
-    if digits.len() != 6 || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
+    if !matches!(digits.len(), 3 | 6) || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(ConfigError::InvalidTheme(format!(
-            "{name} = \"{raw}\" must be RRGGBB hex"
+            "{name} = \"{raw}\" must be RGB or RRGGBB hex (optional leading #)"
         )));
     }
     let value = u32::from_str_radix(digits, 16).unwrap_or(0);
+    if digits.len() == 3 {
+        // Duplicate each nibble, e.g. 0x8 becomes 0x88.
+        let expand = |n: u32| (n & 0xF) as u8 * 0x11;
+        return Ok((expand(value >> 8), expand(value >> 4), expand(value)));
+    }
     Ok((
         ((value >> 16) & 0xFF) as u8,
         ((value >> 8) & 0xFF) as u8,
@@ -1037,6 +1042,46 @@ pub fn action_name(action: Action) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hex_rgb_accepts_short_and_full_colors_with_optional_hash() {
+        for (input, expected) in [
+            ("#f80", (255, 136, 0)),
+            ("aBc", (170, 187, 204)),
+            ("#01Ff80", (1, 255, 128)),
+            ("123456", (18, 52, 86)),
+        ] {
+            assert_eq!(parse_hex_rgb("panel", input).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn hex_rgb_rejects_partial_alpha_and_non_hex_colors() {
+        for input in [
+            "",
+            "#",
+            "ab",
+            "#abcd",
+            "abcde",
+            "#12345678",
+            "g00",
+            "12zz56",
+            "##abc",
+            "色",
+        ] {
+            let message = parse_hex_rgb("panel", input).unwrap_err().to_string();
+            assert!(message.contains("RGB or RRGGBB"), "{message}");
+        }
+    }
+
+    #[test]
+    fn short_theme_color_saves_as_six_digits() {
+        let config = Config::parse("[theme]\npanel = \"#f80\"\n").unwrap();
+        assert_eq!(config.theme.panel, (255, 136, 0));
+        let saved = config.to_toml();
+        assert!(saved.contains("panel = \"FF8800\""));
+        assert_eq!(Config::parse(&saved).unwrap(), config);
+    }
 
     #[test]
     fn settings_save_recovers_when_a_previous_writer_left_its_temp_file() {

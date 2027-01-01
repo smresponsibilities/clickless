@@ -487,6 +487,16 @@ mod tests {
     }
 
     #[test]
+    fn short_color_edits_round_trip_as_six_digits() {
+        let mut editor = SettingsEditor::new(Config::default());
+        let mut fields = fields_from_config(editor.draft());
+        fields.panel = "aBc".into();
+        editor.edit(&fields).unwrap();
+        assert_eq!(editor.draft().theme.panel, (170, 187, 204));
+        assert_eq!(fields_from_config(editor.draft()).panel, "AABBCC");
+    }
+
+    #[test]
     fn fields_from_config_uses_canonical_names() {
         let fields = fields_from_config(&Config::default());
         assert_eq!(fields.leader, "capslock");
