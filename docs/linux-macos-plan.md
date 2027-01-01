@@ -174,3 +174,36 @@ Planning ranges for one developer with target machines available: shared safety/
 - [Apple CGEvent taps](https://developer.apple.com/documentation/coregraphics/cgevent), [AppKit](https://developer.apple.com/documentation/appkit), [notarization](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution).
 
 These are implementation references, not evidence that a specific compositor or OS version already works. Verify API/version availability in each ticket.
+
+### Read-only semantic-provider contract
+
+The experimental platform library contract bounds discovery and returns only
+paint geometry. Neither macOS nor Linux has a shipped semantic provider through
+this contract. The keyboard hook, grid fallback, and pointer/action routing
+are unchanged; a rechecked rectangle is not dispatch authority.
+
+- macOS: start with already-granted accessibility trust and independent active
+  app/window identity. Apple documents
+  [AXUIElementCopyElementAtPosition](https://developer.apple.com/documentation/applicationservices/1462077-axuielementcopyelementatposition?language=objc)
+  as a topmost z-order hit test when passed the **system-wide object**. A hit
+  must match the same retained element under a freshly checked window and
+  [owner PID](https://developer.apple.com/documentation/applicationservices/1460337-axuielementgetpid),
+  not its position or child index. A PID alone is not a process-lifetime
+  witness. No accessibility prompt or action is wired into this experiment.
+- Linux: the official
+  [AT-SPI Component.GetAccessibleAtPoint](https://gnome.pages.gitlab.gnome.org/at-spi2-core/devel-docs/doc-org.a11y.atspi.Component.html)
+  returns a D-Bus owner and object-path reference for a child of the queried
+  component. Treat an application-level hit as local, **not** proof of the
+  globally topmost window. The read-only reference validator requires the
+  unique bus name, reply sender, independently observed Unix PID, current
+  connection generation, and exact object path (the AT-SPI null sentinel is
+  rejected). It binds them to the current window/process/layout scope but
+  does not perform live D-Bus calls. Independent compositor/foreground
+  evidence is still required for selection.
+  Unknown geometry/occlusion and unverified Wayland screen coordinates stay
+  unsupported rather than guessed.
+
+Native GTK-on-X11 and AX desktop receipts (foreground swap, stale and
+replacement controls, protected descendants and topmost mismatch) are still
+required before wiring any end-user overlay. The current tests use injected
+providers and do not exercise either native API.

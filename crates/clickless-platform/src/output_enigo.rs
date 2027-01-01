@@ -73,7 +73,9 @@ fn submit_verified_move(
     // Do not overwrite it, retry the move, or authorize a follow-up click.
     match read_once() {
         Ok(observed) if observed == target => Ok(()),
-        Ok(_) => Err("Physical pointer did not reach the verified point".into()),
+        Ok(observed) => Err(format!(
+            "Physical pointer did not reach the verified point (expected={target:?}, actual={observed:?})"
+        )),
         Err(code) => Err(format!("Physical pointer readback failed (Win32 {code})")),
     }
 }
@@ -108,7 +110,10 @@ impl OutputBackend for EnigoAdapter {
     fn move_abs_physical(&mut self, x: i32, y: i32) -> Result<(), String> {
         use windows_sys::Win32::Foundation::RECT;
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{GetClipCursor, SetPhysicalCursorPos};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetClipCursor, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+            SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetPhysicalCursorPos,
+        };
 
         // A move while any physical mouse button is down can be a drag.
         // Reject clipped points rather than letting Windows clamp them.
@@ -138,6 +143,20 @@ impl OutputBackend for EnigoAdapter {
             },
             read_physical_pointer,
         )
+        .map_err(|error| {
+            let (left, top, width, height) = unsafe {
+                (
+                    GetSystemMetrics(SM_XVIRTUALSCREEN),
+                    GetSystemMetrics(SM_YVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                )
+            };
+            format!(
+                "{error}; virtual_screen=({left},{top},{width}x{height}), clip=({},{},{},{})",
+                clip.left, clip.top, clip.right, clip.bottom
+            )
+        })
     }
 
     #[cfg(all(windows, feature = "semantic-hints"))]
@@ -222,15 +241,6 @@ impl OutputBackend for EnigoAdapter {
 }
 
 #[cfg(all(windows, feature = "semantic-hints"))]
-pub(crate) fn only_left_control_held() -> bool {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-    (unsafe { GetAsyncKeyState(0xa2) }) < 0
-        && [0xa3, 0x10, 0x12, 0x5b, 0x5c]
-            .iter()
-            .all(|vk| unsafe { GetAsyncKeyState(*vk) } >= 0)
-}
-
-#[cfg(all(windows, feature = "semantic-hints"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NativeClickModifier {
     Control,
@@ -240,16 +250,13 @@ pub(crate) enum NativeClickModifier {
 #[cfg(all(windows, feature = "semantic-hints"))]
 impl NativeClickModifier {
     pub(crate) fn is_only_left_held(self) -> bool {
+        use clickless_core::hints::modifier_gate::{PhysicalModifier, only_armed_modifier_held};
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-        match self {
-            Self::Control => only_left_control_held(),
-            Self::Shift => {
-                (unsafe { GetAsyncKeyState(0xa0) }) < 0
-                    && [0xa1, 0x11, 0x12, 0x5b, 0x5c]
-                        .iter()
-                        .all(|vk| unsafe { GetAsyncKeyState(*vk) } >= 0)
-            }
-        }
+        let modifier = match self {
+            Self::Control => PhysicalModifier::Control,
+            Self::Shift => PhysicalModifier::Shift,
+        };
+        only_armed_modifier_held(modifier, |vk| unsafe { GetAsyncKeyState(vk) < 0 })
     }
 }
 
@@ -324,7 +331,7 @@ mod tests {
             (
                 Ok(()),
                 Ok((-199, 50)),
-                Err("Physical pointer did not reach the verified point".into()),
+                Err("Physical pointer did not reach the verified point (expected=(-200, 50), actual=(-199, 50))".into()),
             ),
             (
                 Ok(()),
