@@ -1,0 +1,25 @@
+name: Windows packaged OCR smoke
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  synthetic-ocr:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'feat/windows-live-actions'
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build exact-head synthetic fixture
+        run: cargo build --locked -p clickless-platform --no-default-features --features vision-ocr-probe --example vision_ocr_prerequisites
+      - name: Verify standalone refusal and run packaged recognition
+        shell: pwsh
+        run: ./scripts/verify_windows_packaged_ocr.ps1 -Executable ./target/debug/examples/vision_ocr_prerequisites.exe
