@@ -247,7 +247,15 @@ fn main() -> ExitCode {
     let flag = args.next();
     let single = args.next().is_none();
     if single && flag.as_deref().is_some_and(|flag| flag == FIXTURE_FLAG) {
-        return match recognize_fixture() {
+        // WinRT initialization and cleanup belong to the same fresh MTA thread.
+        // Do not reuse UI Automation's apartment, even when called from a test host.
+        let recognized = std::thread::Builder::new()
+            .name("clickless-ocr-fixture".into())
+            .spawn(recognize_fixture)
+            .ok()
+            .and_then(|thread| thread.join().ok())
+            .flatten();
+        return match recognized {
             Some(true) => {
                 println!("Synthetic fixture recognized; no window capture was performed");
                 ExitCode::SUCCESS

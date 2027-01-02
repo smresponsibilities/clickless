@@ -54,7 +54,7 @@ try {
   <Dependencies><TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0" /></Dependencies>
   <Resources><Resource Language="en-us" /></Resources>
   <Applications>
-    <Application Id="Fixture" Executable="Fixture.exe" EntryPoint="Windows.FullTrustApplication">
+    <Application Id="Fixture" Executable="Fixture.exe" EntryPoint="Windows.FullTrustApplication" desktop4:SupportsMultipleInstances="true">
       <uap:VisualElements DisplayName="Clickless OCR CI Fixture" Description="Synthetic OCR fixture only"
         BackgroundColor="transparent" Square150x150Logo="Logo150.png" Square44x44Logo="Logo44.png" />
       <Extensions>
