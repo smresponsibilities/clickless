@@ -1,0 +1,43 @@
+# Documentation only. Do not move or enable until the Foundation accepts the
+# project, agrees the trusted-build/artifact policy, and the owner authorizes it.
+name: SignPath Windows signing candidate (disabled)
+"on":
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  sign:
+    if: ${{ false }}
+    runs-on: windows-2025
+    environment: clickless-signing
+    steps:
+      # Insert the approved same-run, exact-SHA Windows build and verification here.
+      # Copy ONLY the first-party tested executables into sign-input/ and verify
+      # ProductName and consistent ProductVersion with the approved artifact policy.
+      - name: Stage the approved Windows input for SignPath
+        id: unsigned
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: clickless-unsigned-for-signpath
+          path: |
+            sign-input/clickless.exe
+            sign-input/clicklessctl.exe
+            sign-input/clickless-settings.exe
+          if-no-files-found: error
+          retention-days: 3
+      - name: Request manual SignPath approval
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
+          github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed
+      # Verify the three returned publisher signatures and timestamps before
+      # rebuilding the ZIP and package digests. No publication step in this sketch.
