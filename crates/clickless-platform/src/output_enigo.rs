@@ -219,6 +219,23 @@ impl OutputBackend for EnigoAdapter {
         )
     }
 
+    #[cfg(all(windows, feature = "semantic-hints"))]
+    fn click_verified_alt_until(
+        &mut self,
+        x: i32,
+        y: i32,
+        expected_swapped: bool,
+        deadline: std::time::Instant,
+    ) -> Result<(), String> {
+        verified_mouse_pair(
+            x,
+            y,
+            Button::Left,
+            Some((expected_swapped, deadline)),
+            Some(NativeClickModifier::Alt),
+        )
+    }
+
     fn button(&mut self, b: Button, d: Dir) -> Result<(), String> {
         self.enigo
             .button(map_button(b), map_dir(d))
@@ -245,6 +262,7 @@ impl OutputBackend for EnigoAdapter {
 pub(crate) enum NativeClickModifier {
     Control,
     Shift,
+    Alt,
 }
 
 #[cfg(all(windows, feature = "semantic-hints"))]
@@ -255,6 +273,7 @@ impl NativeClickModifier {
         let modifier = match self {
             Self::Control => PhysicalModifier::Control,
             Self::Shift => PhysicalModifier::Shift,
+            Self::Alt => PhysicalModifier::Alt,
         };
         only_armed_modifier_held(modifier, |vk| unsafe { GetAsyncKeyState(vk) < 0 })
     }

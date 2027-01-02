@@ -62,6 +62,7 @@ const ESC: u32 = 0x1b;
 const BACKSPACE: u32 = 0x08;
 const ENTER: u32 = 0x0d;
 const LEFT_CONTROL: u32 = 0xa2;
+const LEFT_ALT: u32 = 0xa4;
 const LEFT_SHIFT: u32 = 0xa0;
 const SPACE: u32 = 0x20;
 const TAB: u32 = 0x09;
@@ -164,6 +165,7 @@ enum Intent {
     ActivateResult,
     ControlClick,
     ShiftClick,
+    AltClick,
     ToggleShiftClick,
     ControlReleasedBeforeConfirmation,
     StartScroll,
@@ -205,6 +207,7 @@ struct Modifiers {
     other: bool,
     left_control_only: bool,
     left_shift_only: bool,
+    left_alt_only: bool,
 }
 
 impl Modifiers {
@@ -257,6 +260,7 @@ struct Capture {
     shift_click_ready: bool,
     shift_click_offer: bool,
     tracked_shift: bool,
+    tracked_alt: bool,
     control_keys: ControlClickKeys,
 }
 
@@ -292,6 +296,7 @@ impl Capture {
             shift_click_ready: false,
             shift_click_offer: false,
             tracked_shift: false,
+            tracked_alt: false,
             control_keys: ControlClickKeys::default(),
         }
     }
@@ -451,6 +456,7 @@ impl Capture {
             let release = self.control_keys.release(key.id, unconfirmed);
             if release != ControlRelease::NotTracked {
                 self.tracked_shift = false;
+                self.tracked_alt = false;
             }
             match release {
                 ControlRelease::NotTracked => {}
@@ -509,7 +515,13 @@ impl Capture {
                             && modifiers.left_shift_only
                         {
                             Some(Intent::ShiftClick)
+                        } else if self.tracked_alt
+                            && self.control_click_ready
+                            && modifiers.left_alt_only
+                        {
+                            Some(Intent::AltClick)
                         } else if !self.tracked_shift
+                            && !self.tracked_alt
                             && self.control_click_ready
                             && modifiers.left_control_only
                         {
@@ -534,7 +546,7 @@ impl Capture {
             }
             return None; // Unrelated user chord retains its ordinary ownership.
         }
-        if ((key.vk == LEFT_CONTROL && self.control_click_ready)
+        if ((matches!(key.vk, LEFT_CONTROL | LEFT_ALT) && self.control_click_ready)
             || (key.vk == LEFT_SHIFT && self.shift_click_ready))
             && self.active
             && self.queue.is_empty()
@@ -545,6 +557,7 @@ impl Capture {
             if decision.fresh {
                 self.control_keys.track(key.id);
                 self.tracked_shift = key.vk == LEFT_SHIFT;
+                self.tracked_alt = key.vk == LEFT_ALT;
                 return Some(false); // Preserve both native edges; synthesize no modifier.
             }
         }
@@ -1339,11 +1352,16 @@ impl Runtime {
                     left_control_only: key.vkCode == ENTER
                         && self.capture.control_keys.held().is_some()
                         && !self.capture.tracked_shift
+                        && !self.capture.tracked_alt
                         && NativeClickModifier::Control.is_only_left_held(),
                     left_shift_only: key.vkCode == ENTER
                         && self.capture.control_keys.held().is_some()
                         && self.capture.tracked_shift
                         && NativeClickModifier::Shift.is_only_left_held(),
+                    left_alt_only: key.vkCode == ENTER
+                        && self.capture.control_keys.held().is_some()
+                        && self.capture.tracked_alt
+                        && NativeClickModifier::Alt.is_only_left_held(),
                 }
             } else {
                 Modifiers::default()
@@ -2794,10 +2812,14 @@ impl Runtime {
                 self.capture.clear_results();
                 return self.redraw_with_focus(edge_focus, None);
             }
-            Intent::ActivateResult | Intent::ControlClick | Intent::ShiftClick => {
+            Intent::ActivateResult
+            | Intent::ControlClick
+            | Intent::ShiftClick
+            | Intent::AltClick => {
                 if let Some(modifier) = match intent {
                     Intent::ControlClick => Some(NativeClickModifier::Control),
                     Intent::ShiftClick => Some(NativeClickModifier::Shift),
+                    Intent::AltClick => Some(NativeClickModifier::Alt),
                     _ => None,
                 } {
                     let shift = modifier == NativeClickModifier::Shift;
@@ -2807,6 +2829,7 @@ impl Runtime {
                         || session.click_follow
                         || session.shift_armed != shift
                         || self.capture.tracked_shift != shift
+                        || self.capture.tracked_alt != (modifier == NativeClickModifier::Alt)
                         || (shift && session.submitted_query.is_some())
                         || self.capture.control_keys.held().is_none()
                         || !modifier.is_only_left_held()
@@ -3684,11 +3707,19 @@ impl Runtime {
                                 || self.capture.control_keys.held().is_none()
                                 || self.capture.tracked_shift
                                     != (modifier == NativeClickModifier::Shift)
+                                || self.capture.tracked_alt
+                                    != (modifier == NativeClickModifier::Alt)
                             {
                                 return Err("Modified click intent changed before delivery".into());
                             }
                             match modifier {
                                 NativeClickModifier::Control => out.click_verified_control_until(
+                                    point.0,
+                                    point.1,
+                                    swap_buttons(),
+                                    until,
+                                )?,
+                                NativeClickModifier::Alt => out.click_verified_alt_until(
                                     point.0,
                                     point.1,
                                     swap_buttons(),
@@ -4969,6 +5000,7 @@ mod tests {
             let modifiers = Modifiers {
                 shift: true,
                 left_shift_only: native_shift,
+                left_alt_only: false,
                 ..Modifiers::default()
             };
             assert_eq!(
@@ -5080,6 +5112,93 @@ mod tests {
         );
         assert_eq!(
             cap.key(key(LEFT_CONTROL, false, false), true, false, false),
+            Some(false)
+        );
+        assert_eq!(
+            cap.queue.pop_front(),
+            Some(Intent::ControlReleasedBeforeConfirmation)
+        );
+        assert!(cap.active && cap.control_keys.must_rearm());
+        assert_eq!(
+            cap.key(key(ENTER, true, false), true, false, false),
+            Some(true)
+        );
+        assert_eq!(
+            cap.key(key(ENTER, false, false), true, false, false),
+            Some(true)
+        );
+        assert!(cap.cancelled && cap.queue.is_empty() && cap.owners.is_empty());
+    }
+
+    #[test]
+    fn armed_alt_click_passthrough_bypasses_legacy_tap_and_requires_exact_modifier() {
+        let eligible = || {
+            let mut cap = Capture::new(ACTIVATION);
+            cap.active = true;
+            cap.ready = true;
+            cap.control_click_ready = true;
+            cap
+        };
+        let sole_left = Modifiers {
+            other: true,
+            left_alt_only: true,
+            ..Modifiers::default()
+        };
+        let mut cap = eligible();
+        assert_eq!(
+            cap.key(key(LEFT_ALT, true, false), true, false, false),
+            Some(false)
+        );
+        assert_eq!(
+            cap.key(key(LEFT_ALT, true, false), true, false, true),
+            Some(false)
+        );
+        for pressed in [true, true, false] {
+            assert_eq!(
+                cap.key_with_modifiers(key(ENTER, pressed, false), true, false, sole_left),
+                Some(true)
+            );
+        }
+        assert_eq!(cap.queue.pop_front(), Some(Intent::AltClick));
+        assert!(cap.queue.is_empty());
+        assert_eq!(
+            cap.key(key(LEFT_ALT, false, false), true, false, false),
+            Some(false)
+        );
+        assert!(cap.cancelled && cap.owners.is_empty() && cap.control_keys.held().is_none());
+
+        let mut cap = eligible();
+        assert_eq!(
+            cap.key(key(LEFT_ALT, true, false), true, false, false),
+            Some(false)
+        );
+        assert_eq!(
+            cap.key(key(ENTER, true, false), true, false, true),
+            Some(true)
+        );
+        assert!(cap.cancelled && cap.queue.is_empty()); // a competing modifier does not replace the owned left Alt
+        assert_eq!(
+            cap.key(key(LEFT_ALT, false, false), true, false, false),
+            Some(false)
+        );
+        assert_eq!(
+            cap.key(key(ENTER, false, false), true, false, false),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn alt_release_before_enter_disarms_and_cannot_click_or_leak_enter() {
+        let mut cap = Capture::new(ACTIVATION);
+        cap.active = true;
+        cap.ready = true;
+        cap.control_click_ready = true;
+        assert_eq!(
+            cap.key(key(LEFT_ALT, true, false), true, false, false),
+            Some(false)
+        );
+        assert_eq!(
+            cap.key(key(LEFT_ALT, false, false), true, false, false),
             Some(false)
         );
         assert_eq!(

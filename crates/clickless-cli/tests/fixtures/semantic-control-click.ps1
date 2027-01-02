@@ -1,14 +1,16 @@
 # Observe native MK_CONTROL or MK_SHIFT from a real Win32 mouse message. The keyboard driver here is
 # the test-only nonce-tagged keybd_event injector, not a physical keyboard.
 function Invoke-SemanticControlClickFixture {
-    param([switch]$Shift)
+    param([switch]$Shift, [switch]$Alt)
     $modifier = if ($Shift) { 'Shift' } else { 'Ctrl' }
     function Driver-Part([bool]$Down) {
         if ($Shift) { [SemanticOracle]::ShiftPart($form.Handle, $nonce, $Down) }
+        elseif ($Alt) { [SemanticOracle]::AltPart($form.Handle, $nonce, $Down) }
         else { [SemanticOracle]::ControlPart($form.Handle, $nonce, $Down) }
     }
     function Driver-Held {
         if ($Shift) { return [SemanticOracle]::LeftShiftHeld() }
+        if ($Alt) { return [SemanticOracle]::LeftAltHeld() }
         return [SemanticOracle]::LeftControlHeld()
     }
     $proof = [ordered]@{
@@ -25,6 +27,7 @@ function Invoke-SemanticControlClickFixture {
     }
     function Control-Counts {
         $edges = if ($Shift) { @($button.NativeShiftDowns, $button.NativeShiftUps) }
+            elseif ($Alt) { @($button.NativeAltDowns, $button.NativeAltUps) }
             else { @($button.NativeControlDowns, $button.NativeControlUps) }
         @($button.NativeLeftDowns, $button.NativeDoubleDowns, $button.NativeLeftUps) + $edges
     }
@@ -86,6 +89,14 @@ function Invoke-SemanticControlClickFixture {
         Until 'worker ready after the driver Ctrl release' 3000 {
             (Control-LogCount 'semantic fixture: worker prepared') -gt $priorWorker -and
                 -not (Driver-Held)
+        }
+        if ($Alt) {
+            if ($button.ClickCount -ne 1) { throw 'Alt-click did not activate the target exactly once' }
+            [SemanticOracle]::Key($form.Handle, 0x58, $nonce)
+            Until 'post-Alt x reaches the focused textbox, not the menu' 1000 {
+                $altField.Focused -and $altField.Text -ceq 'x'
+            }
+            $proof.post_alt_key_reached_textbox = $true
         }
         if ($Shift) {
             Until 'target receives only the driver Shift key-up' 1000 {
@@ -200,7 +211,7 @@ function Invoke-SemanticControlClickFixture {
         $proof.no_stuck_inputs = $true
         $proof.stage = 'done'
     } finally {
-        $fileName = if ($Shift) { 'shift-click-result.json' } else { 'control-click-result.json' }
+        $fileName = if ($Shift) { 'shift-click-result.json' } elseif ($Alt) { 'alt-click-result.json' } else { 'control-click-result.json' }
         $proof | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Evidence $fileName)
     }
 }

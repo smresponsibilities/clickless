@@ -95,6 +95,16 @@ pub trait OutputBackend {
         Err("Verified Shift-click unsupported".into())
     }
 
+    fn click_verified_alt_until(
+        &mut self,
+        _x: i32,
+        _y: i32,
+        _expected_swapped: bool,
+        _deadline: std::time::Instant,
+    ) -> Result<(), String> {
+        Err("Verified Alt-click unsupported".into())
+    }
+
     fn button(&mut self, b: Button, d: Dir) -> Result<(), String>;
     fn click(&mut self, b: Button) -> Result<(), String> {
         self.button(b, Dir::Down)?;
@@ -152,6 +162,16 @@ impl<T: OutputBackend + ?Sized> OutputBackend for Box<T> {
         deadline: std::time::Instant,
     ) -> Result<(), String> {
         (**self).click_verified_shift_until(x, y, expected_swapped, deadline)
+    }
+
+    fn click_verified_alt_until(
+        &mut self,
+        x: i32,
+        y: i32,
+        expected_swapped: bool,
+        deadline: std::time::Instant,
+    ) -> Result<(), String> {
+        (**self).click_verified_alt_until(x, y, expected_swapped, deadline)
     }
 
     fn button(&mut self, b: Button, d: Dir) -> Result<(), String> {
